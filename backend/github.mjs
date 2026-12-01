@@ -1,6 +1,16 @@
 import { execFile } from 'node:child_process';
 import { posix } from 'node:path';
 import { promisify } from 'node:util';
+import { miseRecipe } from './mise.mjs';
+
+// ponytail: recognize literal fields in conventional root manifests; use a TOML parser for workspace/dynamic fields.
+const section = (text, name) => text.split(/^\s*\[/m).find(part => part.startsWith(`${name}]`))?.split('\n').slice(1).join('\n') ?? '';
+const field = (text, name) => new RegExp(`^${name}\\s*=\\s*['"]([^'"\\r\\n]+)['"]\\s*(?:#.*)?$`, 'm').exec(text)?.[1];
+const commands = text => [...text.matchAll(/^[ \t]*['"]?([\w.+-]+)['"]?[ \t]*=[ \t]*['"][^'"\r\n]+['"]/gm)].map(match => match[1]);
+const releaseArchive = name => {
+  const arch = { x64: /(?:^|[-_.])(?:x86_64|amd64|x64)(?:[-_.]|$)/i, arm64: /(?:^|[-_.])(?:aarch64|arm64)(?:[-_.]|$)/i }[process.arch];
+  return process.platform === 'linux' && typeof name === 'string' && arch?.test(name) && /[-_.]linux[-_.]/i.test(name) && /\.(?:tar\.(?:gz|xz|bz2|zst)|tgz|zip)$/i.test(name);
+};
 
 const invalid = () => Object.assign(new Error('Use a GitHub repository URL such as https://github.com/owner/repo.'), { code: 'INVALID_INPUT' });
 const nonempty = value => typeof value === 'string' && Boolean(value.trim());
@@ -116,6 +126,8 @@ export function createGithub({ fetchRemote = globalThis.fetch, run = promisify(e
     if (detectedTopics?.some(topic => ['mcp', 'mcp-server', 'model-context-protocol'].includes(topic))) badges.push('MCP');
     const webApp = paths.has('index.html') || paths.has('public/index.html');
     const plugin = [...paths].some(file => /^\.(?:claude|codex)-plugin\/(?:plugin|marketplace)\.json$/.test(file));
+    const recipes = [];
+    const source = { githubUrl: `https://github.com/${repo}`, ref, subpath: '' };
     let library = false, npmApp = false;
     const pkg = paths.has('package.json') ? await probe(manifest('package.json'), 'package.json') : null;
     if (pkg) {
@@ -123,9 +135,16 @@ export function createGithub({ fetchRemote = globalThis.fetch, run = promisify(e
       const binDirectory = typeof pkg.directories?.bin === 'string' ? npmBinPath(pkg.directories.bin).replace(/\/+$/, '') : '';
       const binPaths = new Set(bins.filter(nonempty).map(npmBinPath).filter(Boolean));
       const builds = ['build', 'prepare', 'prepack'].some(script => nonempty(pkg.scripts?.[script]));
-      const generatedBin = [...binPaths].some(file => (builds || /^(lib|dist|build|out)\//.test(file)) && !tree.some(({ path }) => path === file));
-      if (generatedBin || files.some(({ path, size }) => size !== 0 && (binPaths.has(path) || binDirectory && path.startsWith(`${binDirectory}/`)))) {
+      const runnable = file => file && (files.some(entry => entry.path === file && entry.size !== 0) ||
+        (builds || /^(lib|dist|build|out)\//.test(file)) && !tree.some(entry => entry.path === file));
+      if ([...binPaths].some(runnable) || binDirectory && files.some(entry => entry.size !== 0 && entry.path.startsWith(`${binDirectory}/`))) {
         badges.push('npm CLI');
+        const entries = typeof pkg.bin === 'string' && typeof pkg.name === 'string' ? [[pkg.name.split('/').at(-1), pkg.bin]] : Object.entries(pkg.bin ?? {});
+        if (!pkg.private) for (const [command, target] of entries) {
+          if (!nonempty(target) || !runnable(npmBinPath(target))) continue;
+          const recipe = miseRecipe(source, 'npm', pkg.name, pkg.version, command);
+          if (recipe) recipes.push(recipe);
+        }
       }
       npmApp = nonempty(pkg.scripts?.start) || paths.has('server.js') || webApp && nonempty(pkg.scripts?.dev);
       library = !npmApp && nonempty(pkg.name) && !pkg.private && !pkg.workspaces &&
@@ -134,12 +153,47 @@ export function createGithub({ fetchRemote = globalThis.fetch, run = promisify(e
       npmApp ||= !library && (paths.has('index.js') || nonempty(pkg.main) && paths.has(posix.normalize(pkg.main)));
       if (pkg.dependencies?.['@modelcontextprotocol/sdk'] && !badges.includes('MCP')) badges.push('MCP');
     }
+    const offer = (type, name, version, binary) => {
+      const recipe = miseRecipe(source, type, name, version, binary);
+      if (recipe) recipes.push(recipe);
+    };
+    const cargo = paths.has('Cargo.toml') ? await probe(text('Cargo.toml'), 'Cargo.toml') : '';
+    if (cargo) {
+      const project = section(cargo, 'package');
+      const name = field(project, 'name');
+      const version = field(project, 'version');
+      const binaries = [...cargo.matchAll(/^\s*\[\[bin\]\][^\S\n]*\n([^[]*)/gm)].map(match => field(match[1], 'name'));
+      if (paths.has('src/main.rs')) binaries.push(name);
+      for (const binary of new Set(binaries)) offer('cargo', name, version, binary);
+    }
+    const python = paths.has('pyproject.toml') ? await probe(text('pyproject.toml'), 'pyproject.toml') : '';
+    if (python) {
+      const project = section(python, 'project');
+      for (const binary of commands(section(python, 'project.scripts'))) offer('pipx', field(project, 'name'), field(project, 'version'), binary);
+    }
+    const stable = release && !release.draft && !release.prerelease ? release : null;
+    if (stable && paths.has('go.mod') && [...paths].some(file => /^[^/]+\.go$|^cmd\/[^/]+\/main\.go$/.test(file) && !file.endsWith('_test.go'))) {
+      const mod = await probe(text('go.mod'), 'go.mod');
+      const module = /^module[ \t]+(github\.com\/[^\s]+)[ \t]*$/m.exec(mod ?? '')?.[1];
+      if (module && module.slice('github.com/'.length).toLowerCase().replace(/\/v(?:[2-9]|[1-9]\d+)$/, '') === repo) {
+        const mainFiles = [...paths].filter(file => /^(?:cmd\/[^/]+\/)?main\.go$/.test(file));
+        for (const file of mainFiles) {
+          const command = file === 'main.go' ? '' : file.slice(0, -'/main.go'.length);
+          offer('go', module + (command ? '/' + command : ''), stable.tag_name, command ? posix.basename(command) : repo.split('/')[1]);
+        }
+      }
+    }
+    // ponytail: release names are only a Linux/architecture signal; variant selection belongs to #46.
+    if (stable && Array.isArray(stable.assets) && stable.assets.some(asset => releaseArchive(asset?.name))) {
+      offer('github', repo, stable.tag_name, field(cargo ? section(cargo, 'package') : '', 'name') ?? repo.split('/')[1]);
+    }
+    if (recipes.some(recipe => recipe.source.type !== 'npm') && !badges.includes('npm CLI')) badges.push('CLI');
     if (!badges.length && release !== undefined) {
       if (!plugin && !npmApp && paths.has('Cargo.toml')) {
-        library = paths.has('src/lib.rs') && cargoLibrary(paths, await probe(text('Cargo.toml'), 'Cargo.toml') ?? '');
+        library = paths.has('src/lib.rs') && cargoLibrary(paths, cargo ?? '');
       }
       if (!plugin && !npmApp && !paths.has('Cargo.toml') && paths.has('pyproject.toml')) {
-        library = Boolean(pythonLibrary(paths, await probe(text('pyproject.toml'), 'pyproject.toml') ?? ''));
+        library = Boolean(pythonLibrary(paths, python ?? ''));
       }
       let hook = false;
       if (flakeCli !== 'candidate' && pkg !== undefined && !plugin && !library && !npmApp && [...paths].every(file => hookRepoFile.test(file))) {
@@ -153,8 +207,7 @@ export function createGithub({ fetchRemote = globalThis.fetch, run = promisify(e
     }
     if (flakeCli === 'candidate' && !badges.includes('Library')) badges.push('Nix flake');
     const error = warnings.join(' ');
-    // ponytail: badges describe repository signals; ranked Recipes belong to each Backend's follow-up issue.
-    return { detection: { checkedAt: new Date(now()).toISOString(), commit: version, badges: badges.length ? badges : ['Unknown'], skillPaths, ...(error && { error }) }, latestReleaseAt: releaseDate(release), warnings };
+    return { detection: { checkedAt: new Date(now()).toISOString(), commit: version, badges: badges.length ? badges : ['Unknown'], skillPaths, ...(error && { error }) }, recipes, latestReleaseAt: releaseDate(release), warnings };
   }
   async function inspectRepo(repo, credential, onRateLimit) {
     const metadata = await request(`/repos/${repo}`, credential);
@@ -176,7 +229,7 @@ export function createGithub({ fetchRemote = globalThis.fetch, run = promisify(e
       result = { detection: { checkedAt: new Date(now()).toISOString(), commit: null, badges: ['Unknown'], skillPaths: [], error: error.message }, latestReleaseAt: releaseDate(release) };
     }
     const badges = result.detection.badges;
-    const category = badges.includes('Skill') ? 'Skills' : badges.includes('MCP') ? 'MCP servers' : badges.includes('AppImage') ? 'Desktop apps' : badges.includes('npm CLI') || badges.includes('Nix flake') ? 'Developer tools' : badges.includes('Hook') ? 'Hooks' : badges.includes('Library') ? 'Libraries' : topics[0] || 'Other';
+    const category = badges.includes('Skill') ? 'Skills' : badges.includes('MCP') ? 'MCP servers' : badges.includes('AppImage') ? 'Desktop apps' : badges.some(badge => ['CLI', 'npm CLI', 'Nix flake'].includes(badge)) ? 'Developer tools' : badges.includes('Hook') ? 'Hooks' : badges.includes('Library') ? 'Libraries' : topics[0] || 'Other';
     return {
       id: repo.replace('/', '--'), name: repo.split('/')[1], ...repoSummary(repo, metadata),
       category, categoryLabel: category, tags: topics, primaryLanguage: metadata.language || 'Unknown',

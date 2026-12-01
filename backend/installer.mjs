@@ -1,4 +1,5 @@
 import { createGithub, githubKey, referenceBadge } from './github.mjs';
+import { miseEnv, miseRecipe, nixpkgs, validBinary } from './mise.mjs';
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
@@ -6,7 +7,7 @@ import { cp, lstat, mkdir, mkdtemp, open, readFile, readdir, readlink, realpath,
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { promisify } from 'node:util';
+import { isDeepStrictEqual, promisify } from 'node:util';
 
 export class InstallerError extends Error {
   constructor(code, message) { super(message); this.code = code; }
@@ -15,7 +16,7 @@ export class InstallerError extends Error {
 const conflict = target => { throw new InstallerError('CONFLICT', `Path is not owned by this Component: ${target}`); };
 const optionalStat = target => lstat(target).catch(error => { if (error.code === 'ENOENT') return null; throw error; });
 // ponytail: keep the defaults for existing requests; add an explicit Kind when a Backend is shared.
-const legacyInstallKinds = new Map([['files', 'skill'], ['nix', 'cli']]);
+const legacyInstallKinds = new Map([['files', 'skill'], ['nix', 'cli'], ['mise', 'cli']]);
 
 function source(value) {
   if (!value || typeof value.githubUrl !== 'string' || !/^https:\/\/github\.com\/[\w-]+\/[\w.-]+\/?$/.test(value.githubUrl)) throw new InstallerError('INVALID_INPUT', 'Use a GitHub repository URL.');
@@ -39,7 +40,7 @@ export function createInstaller({ directory, home = homedir(), run = promisify(e
   let executing = false;
   const componentId = (value, identity) => createHash('sha256').update(`${value.githubUrl}\n${identity}`).digest('hex').slice(0, 24);
   const storeVersionPath = (store, id, version, outputName = 'out') => path.join(directory, store, id, version + (outputName === 'out' ? '' : `-${outputName}`));
-  const validName = name => typeof name === 'string' && /^[\w.+-]{1,100}$/.test(name) && !['.', '..'].includes(name);
+  const validName = validBinary;
 
   async function checkParents(target) {
     let cursor = path.parse(target).root;
@@ -304,8 +305,8 @@ export function createInstaller({ directory, home = homedir(), run = promisify(e
 
   async function plan(body, detection, origin = 'ui') {
     if (!body || !['install', 'enable', 'disable', 'uninstall'].includes(body.action)) throw new InstallerError('INVALID_INPUT', 'Invalid installer action.');
-    if (origin === 'mcp' && (body.action !== 'install' || body.recipe || typeof body.subpath !== 'string')) {
-      throw new InstallerError('INVALID_INPUT', 'Choose a skill directory for an install Plan.');
+    if (origin === 'mcp' && (body.action !== 'install' || (body.recipe ? !['mise', 'nix'].includes(body.recipe.backend) : typeof body.subpath !== 'string'))) {
+      throw new InstallerError('INVALID_INPUT', 'Choose a detected Recipe or skill directory for an install Plan.');
     }
     const saved = await state();
     let receipt, kind, activationKey;
@@ -314,7 +315,7 @@ export function createInstaller({ directory, home = homedir(), run = promisify(e
       const backend = body.recipe ? body.recipe.backend : 'files';
       kind = kinds.get(legacyInstallKinds.get(backend));
       if (!kind) throw new InstallerError('INVALID_INPUT', 'Unsupported Backend.');
-      receipt = await kind.planInstall({ value, recipe: body.recipe, detection, receipts: saved.receipts });
+      receipt = await kind.planInstall({ value, recipe: body.recipe, detection, receipts: saved.receipts, origin });
       await checkUnmanagedInstall(value, receipt.kind, saved.receipts, receipt.id);
     } else {
       receipt = saved.receipts.find(receipt => receipt.id === body.componentId);
@@ -329,9 +330,10 @@ export function createInstaller({ directory, home = homedir(), run = promisify(e
     await checkStore(receipt, kind, body.action === 'install');
     const id = randomUUID();
     const { githubUrl, subpath } = receipt.recipe.source;
-    const description = origin === 'mcp'
-      ? `Install ${receipt.name} from ${githubUrl} (${subpath || 'repository root'}) for Codex and Claude.`
-      : `${body.action} ${receipt.name}`;
+    const cliPackage = receipt.recipe.source.package;
+    const description = origin !== 'mcp' ? `${body.action} ${receipt.name}` : receipt.kind === 'cli'
+      ? `Install ${receipt.name} ${receipt.version} via ${receipt.recipe.backend}${cliPackage ? ` (${receipt.recipe.source.type}:${cliPackage})` : ''} from ${githubUrl}${receipt.recipe.requirements?.length ? ` (${receipt.recipe.requirements.join(', ')} via Nix)` : ''}.`
+      : `Install ${receipt.name} from ${githubUrl} (${subpath || 'repository root'}) for Codex and Claude.`;
     const proposal = { id, link: `/#plan-${id}`, source: origin, status: 'pending', action: body.action, description,
       componentId: receipt.id, version: receipt.version, expiresAt: now() + planLifetime[origin] };
     // ponytail: keep recent statuses in memory; add persistence only if Plans must survive restarts.
@@ -353,7 +355,7 @@ export function createInstaller({ directory, home = homedir(), run = promisify(e
     const info = await optionalStat(target);
     if (!info) return;
     if (!await kind.ownsStore(receipt, target, info)) conflict(target);
-    await kind.removeStore(target);
+    await kind.removeStore(target, receipt);
   }
 
   async function createActivation(receipt, kind, target) {
@@ -549,7 +551,13 @@ export function createInstaller({ directory, home = homedir(), run = promisify(e
   }
   const cliDirectory = () => path.join(home, onPath(path.join(home, '.local/bin')) ? '.local/bin' : '.dotcode/bin');
   const shellQuote = value => "'" + value.replaceAll("'", "'\\''") + "'";
-  const wrapper = receipt => `#!/bin/sh\n# managed-by: dotcode\n# component: ${receipt.id}\nexec ${shellQuote(path.join(receipt.storePath, 'bin', receipt.name))} "$@"\n`;
+  const requirementsDir = receipt => path.join(receipt.storePath, 'requirements');
+  const binaryPath = receipt => path.join(receipt.storePath, 'bin', receipt.name);
+  const wrapper = receipt => {
+    const requirements = receipt.recipe.requirements?.map(name => path.join(requirementsDir(receipt), name, 'bin')) ?? [];
+    const scopedPath = requirements.length ? `export PATH=${shellQuote(requirements.join(':'))}\${PATH:+:$PATH}\n` : '';
+    return `#!/bin/sh\n# managed-by: dotcode\n# component: ${receipt.id}\n${scopedPath}exec ${shellQuote(binaryPath(receipt))} "$@"\n`;
+  };
 
   const nixJSON = async args => JSON.parse((await run('nix', args, { timeout: 120000, maxBuffer: 4 * 1024 * 1024 })).stdout);
   const nixPackage = (reference, flake) => nixJSON(['eval', '--json', reference, '--apply',
@@ -578,10 +586,11 @@ export function createInstaller({ directory, home = homedir(), run = promisify(e
 
   const installable = receipt => `${receipt.recipe.source.type === 'flake' ? 'github:' + receipt.recipe.source.githubUrl.slice('https://github.com/'.length) : 'github:NixOS/nixpkgs'}/${receipt.version}#${receipt.recipe.source.attribute}`;
 
-  async function detect(body) {
+  async function detect(body, expectedCommit) {
     const value = source(body);
-    const { detection: { badges, commit: version, error }, warnings } = await github.detect(value.githubUrl, undefined, value.ref);
-    const candidates = [];
+    const { detection: { badges, commit: version, error }, recipes, warnings } = await github.detect(value.githubUrl, undefined, value.ref);
+    if (expectedCommit && version !== expectedCommit) throw new InstallerError('CONFLICT', 'Detector result changed. Start a new Install chat turn.');
+    const candidates = value.subpath ? [] : recipes.map(recipe => ({ kind: 'cli', recipe, reason: `Compatible ${recipe.source.type} Recipe; prefer mise over Nix for this CLI.` }));
     if (!error && referenceBadge(badges)) return { candidates, version, warnings };
     const candidate = (type, attribute, reason) => ({ kind: 'cli', recipe: { backend: 'nix', source: { ...value, type, attribute } }, reason });
     // ponytail: flake detection offers the default package; enumerate variants when selection is supported.
@@ -618,22 +627,89 @@ export function createInstaller({ directory, home = homedir(), run = promisify(e
     }
   }
 
-  const cli = {
-    backend: 'nix',
-    activationKeys: ['cli'],
-    activationKey: () => 'cli',
+  const miseId = recipe => componentId(recipe.source, `cli\nmise\n${recipe.source.type}\n${recipe.source.package}\n${recipe.binary}`);
+  const miseStorePath = (id, version) => storeVersionPath('store/mise', id, version);
+  const storeMarker = receipt => `${receipt.id}\n${receipt.version}\n`;
+  const mise = {
+    validReceipt(receipt, value, ids) {
+      const { recipe, version, id } = receipt;
+      const normalized = miseRecipe(value, recipe.source.type, recipe.source.package, recipe.version, recipe.binary);
+      return normalized && !value.subpath && isDeepStrictEqual(recipe, normalized) && version === normalized.version
+        && receipt.name === normalized.binary && id === miseId(normalized) && !ids.has(id) && receipt.storePath === miseStorePath(id, version);
+    },
+    async planInstall({ value, recipe, receipts, detection, origin }) {
+      const { candidates } = await detect(value, origin === 'mcp' ? detection?.commit : undefined);
+      const selected = candidates.find(candidate => isDeepStrictEqual(candidate.recipe, recipe))?.recipe;
+      if (!selected) throw new InstallerError('INVALID_INPUT', 'Choose a detected mise Recipe for this Card.');
+      const id = availableId(receipts, miseId(selected));
+      const { version, binary: name } = selected;
+      return { id, name, kind: 'cli', recipe: selected, version, storePath: miseStorePath(id, version),
+        installedAt: new Date(now()).toISOString(), activations: { cli: { path: path.join(cliDirectory(), name) } } };
+    },
+    async installStore(receipt) {
+      const { storePath, recipe, version } = receipt;
+      const miseDirectory = path.join(directory, 'mise');
+      // Check all installer-owned parents before invoking external tools.
+      for (const name of ['data', 'config', 'cache', 'state', 'cache/npm', 'cache/uv', 'cache/cargo', 'cache/go-build', 'cache/go-mod', 'home']) {
+        const target = path.join(miseDirectory, name);
+        await checkParents(path.join(target, '_'));
+        await mkdir(target, { recursive: true, mode: 0o700 });
+      }
+      await mkdir(path.dirname(storePath), { recursive: true, mode: 0o700 });
+      await mkdir(storePath, { mode: 0o700 });
+      try {
+        await writeFile(path.join(storePath, '.dotcode'), storeMarker(receipt), { flag: 'wx', mode: 0o600 });
+        const options = { timeout: 10 * 60 * 1000, maxBuffer: 4 * 1024 * 1024 };
+        const build = (name, args) => run('nix', ['build', `${nixpkgs}#${name}`, ...args], options);
+        const miseOutput = (await build('mise', ['--no-link', '--print-out-paths'])).stdout.trim();
+        if (!path.isAbsolute(miseOutput) || !fromNix(miseOutput)) throw new Error('Nix returned an invalid mise output.');
+        await mkdir(requirementsDir(receipt));
+        const paths = [];
+        for (const name of recipe.requirements) {
+          const target = path.join(requirementsDir(receipt), name);
+          await build(name, ['--out-link', target]);
+          if (!fromNix(await resolved(target))) throw new Error(`Nix returned an invalid ${name} Requirement.`);
+          paths.push(target);
+        }
+        const cwd = path.join(miseDirectory, 'home');
+        const { type, package: name } = recipe.source;
+        const tool = path.join(storePath, 'tool');
+        const scopedEnv = miseEnv(directory, cwd, paths, env);
+        if (type === 'pipx') scopedEnv.UV_PYTHON = path.join(requirementsDir(receipt), 'python3/bin/python3');
+        await run(path.join(miseOutput, 'bin/mise'), ['--no-config', 'install-into', `${type}:${name}@${version}`, tool],
+          { ...options, cwd, env: scopedEnv });
+        // GitHub archives can put the executable at the extraction root rather than in bin/.
+        const binary = await resolved(path.join(tool, 'bin', receipt.name))
+          ?? (type === 'github' ? await resolved(path.join(tool, receipt.name)) : null);
+        if (!binary || !contains(tool, binary) || !isExecutable(await stat(binary))) {
+          throw new InstallerError('INVALID_SOURCE', 'mise output does not contain the selected executable CLI.');
+        }
+        await mkdir(path.dirname(binaryPath(receipt)));
+        await symlink(path.relative(path.dirname(binaryPath(receipt)), binary), binaryPath(receipt));
+      } catch (error) {
+        await removeStore(receipt, cli);
+        throw error;
+      }
+    },
+    async ownsStore(receipt, target, info) {
+      if (!info.isDirectory()) return false;
+      const marker = path.join(target, '.dotcode');
+      return (await optionalStat(marker))?.isFile() && await readFile(marker, 'utf8') === storeMarker(receipt);
+    },
+    removeStore: target => rm(target, { recursive: true }),
+  };
+  const nix = {
     validReceipt(receipt, _value, ids) {
       const recipeSource = nixSource(receipt.recipe.source);
-      const validActivation = [path.join(home, '.local/bin', receipt.name), path.join(home, '.dotcode/bin', receipt.name)].includes(receipt.activations?.cli?.path);
-      return receipt.recipe.backend === cli.backend && receipt.recipe.binary === receipt.name
+      return receipt.recipe.binary === receipt.name && receipt.recipe.requirements === undefined
         && validName(receipt.outputName) && typeof receipt.outputPath === 'string' && path.isAbsolute(receipt.outputPath)
         && validReceiptIdentity(receipt, cliId(recipeSource), ids)
-        && receipt.storePath === cliStorePath(receipt.id, receipt.version, receipt.outputName) && validActivation;
+        && receipt.storePath === cliStorePath(receipt.id, receipt.version, receipt.outputName);
     },
-    async planInstall({ value, recipe, receipts }) {
+    async planInstall({ value, recipe, receipts, detection, origin }) {
       const selected = nixSource(recipe.source);
       if (JSON.stringify(source(selected)) !== JSON.stringify(value)) throw new InstallerError('INVALID_INPUT', 'Recipe must belong to the selected Card.');
-      const { candidates, version: repoVersion, warnings } = await detect(value);
+      const { candidates, version: repoVersion, warnings } = await detect(value, origin === 'mcp' ? detection?.commit : undefined);
       if (!candidates.some(candidate => JSON.stringify(candidate.recipe.source) === JSON.stringify(selected))) {
         if (warnings.length) throw new InstallerError('SOURCE_ERROR', warnings.join('\n'));
         throw new InstallerError('INVALID_INPUT', 'Choose a detected Nix Recipe.');
@@ -641,7 +717,7 @@ export function createInstaller({ directory, home = homedir(), run = promisify(e
       const id = availableId(receipts, cliId(selected));
       const version = selected.type === 'flake' ? repoVersion : (await nixJSON(['flake', 'metadata', '--json', 'nixpkgs'])).locked?.rev;
       if (!/^[\da-f]{40}$/.test(version)) throw new InstallerError('SOURCE_ERROR', 'Nix returned an invalid revision.');
-      const receipt = { id, kind: 'cli', recipe: { backend: cli.backend, source: selected }, version, storePath: cliStorePath(id, version), installedAt: new Date(now()).toISOString() };
+      const receipt = { id, kind: 'cli', recipe: { backend: 'nix', source: selected }, version, storePath: cliStorePath(id, version), installedAt: new Date(now()).toISOString() };
       const metadata = await nixPackage(installable(receipt), selected.type === 'flake');
       const name = metadata.mainProgram ?? metadata.pname ?? value.githubUrl.split('/').at(-1);
       if (!validName(name)) throw new InstallerError('INVALID_SOURCE', 'Nix package has an invalid CLI name.');
@@ -658,6 +734,19 @@ export function createInstaller({ directory, home = homedir(), run = promisify(e
     installStore: buildNix,
     ownsStore: async (receipt, target, info) => info.isSymbolicLink() && await readlink(target) === receipt.outputPath,
     removeStore: unlink,
+  };
+  const cliBackends = new Map([['mise', mise], ['nix', nix]]);
+  const cli = {
+    activationKeys: ['cli'],
+    activationKey: () => 'cli',
+    validReceipt(receipt, value, ids) {
+      return [path.join(home, '.local/bin', receipt.name), path.join(home, '.dotcode/bin', receipt.name)].includes(receipt.activations?.cli?.path)
+        && cliBackends.get(receipt.recipe.backend)?.validReceipt(receipt, value, ids);
+    },
+    planInstall: input => cliBackends.get(input.recipe.backend).planInstall(input),
+    installStore: receipt => cliBackends.get(receipt.recipe.backend).installStore(receipt),
+    ownsStore: (receipt, target, info) => cliBackends.get(receipt.recipe.backend).ownsStore(receipt, target, info),
+    removeStore: (target, receipt) => cliBackends.get(receipt.recipe.backend).removeStore(target),
     createActivation: (receipt, target) => writeFile(target, wrapper(receipt), { flag: 'wx', mode: 0o755 }),
     ownsActivation: async (receipt, target, info) => info.isFile() && await readFile(target, 'utf8') === wrapper(receipt),
     snapshotFields: receipt => ({ needsPath: !onPath(path.dirname(receipt.activations.cli.path)) }),

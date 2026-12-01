@@ -1,4 +1,4 @@
-import { mergeInstallerReceipts, type SkillReceipt } from "./installer";
+import { mergeInstallerReceipts, type Receipt } from "./installer";
 import { useEffect, useRef, useState } from "react";
 import type { ManageableItem } from "./data/items";
 import { applyReleaseCheck, mergeInventory, type Installation, type CategoryAssignment, type ReleaseCheck } from "./inventory";
@@ -45,7 +45,7 @@ export function useCatalog() {
         fetch("/api/inventory").then(readApiJson),
         fetch("/api/installer").then(readApiJson),
       ]);
-      setItems(previous => mergeInstallerReceipts(mergeInventory(previous, data.installations as Installation[], data.categories as CategoryAssignment[] | undefined, [...releaseChecks.current.values()]), installer.receipts as SkillReceipt[]));
+      setItems(previous => mergeInstallerReceipts(mergeInventory(previous, data.installations as Installation[], data.categories as CategoryAssignment[] | undefined, [...releaseChecks.current.values()]), installer.receipts as Receipt[]));
       setInventoryError("");
     } catch (error) {
       setInventoryError(error instanceof Error ? error.message : "Inventory unavailable.");

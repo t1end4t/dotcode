@@ -191,7 +191,7 @@ test('a shared Receipt file keeps the Store and Activation rules for each Kind',
   const implicit = await installer.plan(request);
   const explicit = await installer.plan({ ...request, recipe: { backend: 'files' } });
   assert.equal(explicit.componentId, implicit.componentId);
-  await assert.rejects(installer.plan({ ...request, recipe: { backend: 'mise' } }), { code: 'INVALID_INPUT', message: 'Unsupported Backend.' });
+  await assert.rejects(installer.plan({ ...request, recipe: { backend: 'unknown' } }), { code: 'INVALID_INPUT', message: 'Unsupported Backend.' });
   await installer.execute(explicit.id);
   await install();
 

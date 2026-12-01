@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { chmod, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { createServer as createTcpServer } from 'node:net';
 import { once } from 'node:events';
@@ -194,6 +194,80 @@ test('an external MCP Plan saves the refreshed Detector result and links to the 
   const [saved] = (await (await fetch(origin + '/api/catalog')).json()).items;
   assert.equal(saved.detection.commit, latest);
   assert.deepEqual(saved.detection.skillPaths, ['skills/tool']);
+});
+
+test('Card Install can propose the preferred mise CLI Recipe but cannot approve it', async t => {
+  const revision = 'a'.repeat(40);
+  const card = { id: 'example--tool', name: 'Tool', repo: 'example/tool', githubUrl, category: 'Developer tools', categoryLabel: 'Developer tools',
+    description: '', primaryLanguage: 'JavaScript', tags: [], defaultInstallCommand: '', customCommand: '', customNotes: '',
+    detection: { checkedAt: new Date().toISOString(), commit: revision, badges: ['npm CLI', 'Nix flake'], skillPaths: [] } };
+  let proposal, builds = 0;
+  const home = await mkdtemp(path.join(tmpdir(), 'dotcode-cli-home-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const output = path.join(home, 'nix-output');
+  await mkdir(output);
+  const { directory, origin, post, assistantToken } = await serve(t, ({ config, env }) => ({ startThread: () => ({ run: async () => {
+    assert.match(config.developer_instructions, /prefer mise/i);
+    const call = async (name, args) => {
+      const { result } = await (await fetch(config.mcp_servers.dotcode.url, { method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${env.DOTCODE_MCP_TOKEN}` },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+      })).json();
+      return { ...result, value: JSON.parse(result.content[0].text) };
+    };
+    const { value: { candidates } } = await call('detect', { githubUrl });
+    assert.deepEqual(candidates.map(({ recipe }) => recipe.backend), ['mise', 'nix']);
+    const request = { action: 'install', githubUrl, recipe: candidates[0].recipe };
+    assert.ok((await call('plan', { ...request, recipe: { ...request.recipe, version: '9.9.9' } })).isError);
+    const result = await call('plan', request);
+    assert.ok(!result.isError, JSON.stringify(result.value));
+    proposal = result.value;
+    assert.equal(proposal.status, 'pending');
+    assert.match(proposal.description, /tool.*1\.2\.3.*mise/i);
+    return { finalResponse: 'Plan ready for approval.' };
+  } }) }), '127.0.0.1', {
+    home, searchPath: '', nixRoots: [output],
+    run: async (program, args) => {
+      if (args[0] === 'build') {
+        builds++;
+        if (args.includes('--out-link')) await symlink(output, args.at(-1));
+        return { stdout: output };
+      }
+      if (program === path.join(output, 'bin/mise')) {
+        const bin = path.join(args.at(-1), 'bin');
+        await mkdir(bin, { recursive: true });
+        await writeFile(path.join(bin, 'tool'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+        return { stdout: '' };
+      }
+      return { stdout: program === 'gh' ? '' : args[0] === 'search' ? '{"tool":{}}' : JSON.stringify({ homepage: githubUrl }) };
+    },
+    fetchRemote: async url => {
+      if (url.includes('/commits/')) return Response.json({ sha: revision });
+      if (url.includes('/git/trees/')) return Response.json({ tree: ['package.json', 'cli.js'].map(path => ({ path, type: 'blob', mode: '100644' })) });
+      if (url.includes('/contents/package.json')) return Response.json({ content: Buffer.from('{"name":"tool","version":"1.2.3","bin":"cli.js"}').toString('base64') });
+      if (url.endsWith('/releases/latest')) return new Response(null, { status: 404 });
+      return Response.json({});
+    },
+  });
+  await writeFile(path.join(directory, 'catalog.json'), JSON.stringify([card]));
+  const response = await post({ message: 'Prepare an install Plan.', installCardId: card.id });
+  assert.equal(response.status, 200);
+  assert.equal((await response.json()).plans[0].id, proposal.planId);
+  const execute = (route, token) => fetch(`${origin}/api/installer/${route}`, { method: 'POST', headers: {
+    'content-type': 'application/json', ...(token && { authorization: `Bearer ${token}` }),
+  }, body: JSON.stringify({ planId: proposal.planId }) });
+  assert.equal((await execute('execute')).status, 400);
+  assert.equal((await execute('approve')).status, 401);
+  assert.equal(builds, 0);
+  assert.deepEqual(await (await fetch(origin + '/api/installer')).json(), { receipts: [] });
+  await assert.rejects(stat(path.join(directory, 'store')), { code: 'ENOENT' });
+  assert.equal((await execute('approve', await assistantToken())).status, 200);
+  assert.equal((await execute('approve', await assistantToken())).status, 400);
+  const { receipts: [receipt] } = await (await fetch(origin + '/api/installer')).json();
+  assert.equal(receipt.recipe.backend, 'mise');
+  assert.equal(receipt.version, '1.2.3');
+  assert.equal(receipt.status, 'enabled');
+  assert.equal(builds, 2, 'mise and Node.js are realized once');
 });
 
 test('chat refuses a pairing token that other local users can read', async t => {

@@ -1,31 +1,42 @@
 import React, { useState } from 'react';
 import type { ManageableItem } from './data/items';
 
-export type SkillReceipt = {
+type ReceiptFields = {
   id: string;
   name: string;
-  kind: 'skill';
-  recipe: { backend: 'files'; source: { githubUrl: string; subpath: string; ref: string } };
   version: string;
   storePath: string;
   status: 'enabled' | 'disabled' | 'conflict';
   error?: string;
-  activations: Record<'codex' | 'claude', { path: string; enabled: boolean }>;
+};
+type Source = { githubUrl: string; subpath: string; ref: string };
+type Activation = { path: string; enabled: boolean };
+export type SkillReceipt = ReceiptFields & {
+  kind: 'skill';
+  recipe: { backend: 'files'; source: Source };
+  activations: Record<'codex' | 'claude', Activation>;
+};
+export type Receipt = SkillReceipt | ReceiptFields & {
+  kind: 'cli';
+  recipe: { backend: 'mise' | 'nix'; source: Source };
+  activations: { cli: Activation };
+  needsPath?: boolean;
 };
 
-export function mergeInstallerReceipts(items: ManageableItem[], receipts: SkillReceipt[]): ManageableItem[] {
+export function mergeInstallerReceipts(items: ManageableItem[], receipts: Receipt[]): ManageableItem[] {
   const key = (url: string) => url.replace(/\/$/, '').replace(/\.git$/, '').toLowerCase();
   return items.map(item => {
-    const installedSkills = receipts.filter(receipt => receipt.kind === 'skill' && key(receipt.recipe.source.githubUrl) === key(item.githubUrl));
-    return { ...item, installedSkills, ...(installedSkills.length ? { installed: true, currentVersion: installedSkills[0].version.slice(0, 12), hasUpdate: false, updateStatus: undefined } : {}) };
+    const receiptsForCard = receipts.filter(receipt => key(receipt.recipe.source.githubUrl) === key(item.githubUrl));
+    const first = receiptsForCard[0];
+    return { ...item, receipts: receiptsForCard, ...(first ? { installed: true, currentVersion: first.recipe.backend === 'mise' ? first.version : first.version.slice(0, 12), hasUpdate: false, updateStatus: undefined } : {}) };
   });
 }
 
 export function installationStatus(item: ManageableItem) {
   if (!item.installed) return 'Not installed';
-  if (!item.installedSkills?.length) return 'Installed · Unmanaged';
-  if (item.installedSkills.some(receipt => receipt.status === 'conflict')) return 'Installed · Conflict';
-  return item.installedSkills.some(receipt => receipt.status === 'enabled') ? 'Installed · Enabled' : 'Installed · Disabled';
+  if (!item.receipts?.length) return 'Installed · Unmanaged';
+  if (item.receipts.some(receipt => receipt.status === 'conflict')) return 'Installed · Conflict';
+  return item.receipts.some(receipt => receipt.status === 'enabled') ? 'Installed · Enabled' : 'Installed · Disabled';
 }
 
 export async function executeInstallerAction(body: Record<string, unknown>) {
@@ -39,10 +50,10 @@ export async function executeInstallerAction(body: Record<string, unknown>) {
   return post('execute', { planId: plan.id });
 }
 
-export function SkillControls({ item, onChanged, onInstall, installDisabled }: { item: ManageableItem; onChanged: () => Promise<void>; onInstall: () => void; installDisabled?: boolean }) {
+export function InstallerControls({ item, onChanged, onInstall, installDisabled }: { item: ManageableItem; onChanged: () => Promise<void>; onInstall: () => void; installDisabled?: boolean }) {
   const [working, setWorking] = useState(false);
   const [error, setError] = useState('');
-  const receipts = item.installedSkills ?? [];
+  const receipts = item.receipts ?? [];
   const apply = async (body: Record<string, unknown>) => {
     if (working) return;
     setWorking(true);
@@ -57,12 +68,17 @@ export function SkillControls({ item, onChanged, onInstall, installDisabled }: {
   return <div className="skill-controls flex flex-col gap-2" onClick={event => event.stopPropagation()} aria-busy={working}>
     {receipts.length ? receipts.map(receipt => <div key={receipt.id} className="flex flex-wrap items-center gap-2">
       <span className="text-xs">{receipt.name}</span>
-      {(['codex', 'claude'] as const).map(agent => <button key={agent} type="button" role="switch"
-        aria-label={`Enable ${receipt.name} for ${agent === 'codex' ? 'Codex' : 'Claude'}`} aria-checked={receipt.activations[agent].enabled}
-        disabled={working} className="rt-button" onClick={() => void apply({ action: receipt.activations[agent].enabled ? 'disable' : 'enable', componentId: receipt.id, agent })}>
-        {agent === 'codex' ? 'Codex' : 'Claude'}: {receipt.activations[agent].enabled ? 'On' : 'Off'}
-      </button>)}
-      <button type="button" disabled={working} className="rt-button" onClick={() => void apply({ action: 'uninstall', componentId: receipt.id })}>Uninstall</button>
+      {receipts.length > 1 && receipt.recipe.backend === 'mise' && <code className="text-xs">{receipt.version}</code>}
+      {Object.entries(receipt.activations).map(([agent, activation]) => {
+        const label = agent === 'cli' ? 'PATH' : agent === 'codex' ? 'Codex' : 'Claude';
+        return <button key={agent} type="button" role="switch"
+          aria-label={`Enable ${receipt.name}${agent === 'cli' ? '' : ` for ${label}`}`} aria-checked={activation.enabled}
+          disabled={working || receipt.status === 'conflict'} className="rt-button" onClick={() => void apply({ action: activation.enabled ? 'disable' : 'enable', componentId: receipt.id, agent })}>
+          {label}: {activation.enabled ? 'On' : 'Off'}
+        </button>;
+      })}
+      {receipt.kind === 'cli' && receipt.needsPath && <p className="text-xs">Add <code>{receipt.activations.cli.path.split('/').slice(0, -1).join('/')}</code> to PATH to run this CLI by name.</p>}
+      <button type="button" disabled={working || receipt.status === 'conflict'} className="rt-button" onClick={() => void apply({ action: 'uninstall', componentId: receipt.id })}>Uninstall</button>
       {receipt.error && <p role="alert" className="text-xs text-(--ctp-red)">{receipt.error}</p>}
     </div>) : item.installed
       // No Receipt: DotCode never runs old lifecycle scripts, so there is nothing to act on.

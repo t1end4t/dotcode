@@ -25,7 +25,7 @@ function validateCatalog(items) {
         typeof item.detection.checkedAt === 'string' && Number.isFinite(Date.parse(item.detection.checkedAt)) &&
         (item.detection.error === undefined || typeof item.detection.error === 'string' && item.detection.error.length > 0 && item.detection.error.length <= 1000) &&
         (/^[a-f\d]{40}$/.test(item.detection.commit) || item.detection.commit === null && item.detection.error && item.detection.skillPaths?.length === 0) &&
-        Array.isArray(item.detection.badges) && item.detection.badges.length <= 10 && item.detection.badges.every(badge => ['Skill', 'MCP', 'Nix flake', 'npm CLI', 'AppImage', 'Hook', 'Library', 'Unknown'].includes(badge)) &&
+        Array.isArray(item.detection.badges) && item.detection.badges.length <= 10 && item.detection.badges.every(badge => ['Skill', 'MCP', 'CLI', 'Nix flake', 'npm CLI', 'AppImage', 'Hook', 'Library', 'Unknown'].includes(badge)) &&
         Array.isArray(item.detection.skillPaths) && item.detection.skillPaths.length <= 10000 && item.detection.skillPaths.every(value => typeof value === 'string' && value.length <= 1000 && !value.includes('\\') && !value.startsWith('/') && !value.split('/').some(part => ['.', '..'].includes(part)))) ) ||
       new Set(items.map(item => item.id)).size !== items.length ||
       new Set(items.map(item => catalogKey(item.githubUrl))).size !== items.length) throw new Error('Invalid catalog. File unchanged.');
@@ -234,22 +234,26 @@ export function attachApi(app, {
       } },
     { name: 'detect', description: 'Run the Detector on a repository and return ranked candidate Recipes. Does not install anything.',
       inputSchema: { type: 'object', properties: { githubUrl: githubUrlSchema, ref: { type: 'string' } }, required: ['githubUrl'] },
-      call: exclusive(({ githubUrl, ref }) => installer.detect({ githubUrl, ref })) },
+      call: exclusive(({ githubUrl, ref }, scope) => installer.detect({ githubUrl, ref },
+        scope?.card && typeof githubUrl === 'string' && catalogKey(githubUrl) === catalogKey(scope.card.githubUrl) && (ref ?? 'HEAD') === 'HEAD' ? scope.card.detection.commit : undefined)) },
     { name: 'list_components', description: 'List installed Components from their Receipts with current Activation status.',
       inputSchema: { type: 'object', properties: {} },
       call: whenIdle(() => installer.snapshot()) },
     { name: 'list_unmanaged', description: 'List Unmanaged CLIs, skills, subagents, plugins, user units and older apps with name and port conflict warnings. Display only.',
       inputSchema: { type: 'object', properties: {} },
       call: whenIdle(() => installer.unmanaged()) },
-    { name: 'plan', readOnlyHint: false, description: 'Propose installing a detected skill from a Library Card. Returns a Plan for the user to approve; does not install anything.',
+    { name: 'plan', readOnlyHint: false, description: 'Propose installing a detected skill or CLI from a Library Card. Returns a Plan for the user to approve; does not install anything.',
       inputSchema: { type: 'object', additionalProperties: false, properties: {
         action: { type: 'string', enum: ['install'] }, githubUrl: githubUrlSchema,
         subpath: { type: 'string', description: 'Skill directory from Detector skillPaths. Use an empty string for a root skill.' },
-      }, required: ['action', 'githubUrl', 'subpath'] },
+        recipe: { type: 'object', description: 'For a CLI, pass the exact ranked Recipe object returned by detect. Omit subpath.' },
+      }, required: ['action', 'githubUrl'] },
       call: exclusive(async (args, scope, req) => {
-        const { action, githubUrl, subpath } = args;
-        if (action !== 'install' || typeof subpath !== 'string' || Object.keys(args).some(key => !['action', 'githubUrl', 'subpath'].includes(key))) {
-          throw new InstallerError('INVALID_INPUT', 'Select a detected skill directory for an install Plan.');
+        const { action, githubUrl, subpath, recipe } = args;
+        const skill = recipe === undefined;
+        if (action !== 'install' || (skill ? typeof subpath !== 'string' : subpath !== undefined || !recipe || !['mise', 'nix'].includes(recipe.backend))
+          || Object.keys(args).some(key => !['action', 'githubUrl', 'subpath', 'recipe'].includes(key))) {
+          throw new InstallerError('INVALID_INPUT', 'Select a detected Recipe or skill directory for an install Plan.');
         }
         const key = `https://github.com/${githubRepo(githubUrl)}`;
         const cards = scope ? [] : await loadCatalog() ?? [];
@@ -257,10 +261,10 @@ export function attachApi(app, {
         if (!card || catalogKey(card.githubUrl) !== key) throw new InstallerError('INVALID_INPUT', 'Choose the selected Card from the Library.');
         // The Assistant's Card was saved by cardContext; persist only results read from the Library here.
         const detected = scope ? await installer.refreshDetection(card, { requireFresh: true }) : await refreshCard(cards, card);
-        if (!detected.detection.skillPaths.includes(subpath)) throw new InstallerError('INVALID_INPUT', 'Select a skill directory from the current Detector result.');
+        if (skill && !detected.detection.skillPaths.includes(subpath)) throw new InstallerError('INVALID_INPUT', 'Select a skill directory from the current Detector result.');
         // The Assistant must plan against the evidence it received, not a later revision.
         if (scope && detected !== card) throw new InstallerError('CONFLICT', 'Detector result changed. Start a new Install chat turn.');
-        const proposal = await installer.plan({ action, githubUrl: card.githubUrl, subpath }, detected.detection, 'mcp');
+        const proposal = await installer.plan({ action, githubUrl: card.githubUrl, ...(skill ? { subpath } : { recipe }) }, detected.detection, 'mcp');
         scope?.planIds.add(proposal.id);
         return mcpPlan(proposal, req);
       }) },
@@ -375,7 +379,7 @@ export function attachApi(app, {
           const refreshed = await installer.refreshDetection(card);
           if (refreshed !== card) await save(validateCatalog(cards.map(entry => entry === card ? refreshed : entry)), catalogPath);
           detection = refreshed.detection;
-          if (body.recipe?.backend !== 'nix' && body.subpath === undefined && (body.ref ?? 'HEAD') === 'HEAD' && detection.skillPaths.length === 1) {
+          if ((!body.recipe || body.recipe.backend === 'files') && body.subpath === undefined && (body.ref ?? 'HEAD') === 'HEAD' && detection.skillPaths.length === 1) {
             body = { ...body, subpath: detection.skillPaths[0] };
           }
         }

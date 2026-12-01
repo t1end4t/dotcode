@@ -222,10 +222,10 @@ test('Search and Detect use runnable evidence ahead of reference badges', async 
       { name: 'review', private: true, main: 'src/server.js' }, 'Unknown'],
     ['shell CLI with an incidental Git hook', ['bin/review', '.githooks/pre-commit'], undefined, 'Unknown'],
     ['Cargo library', ['Cargo.toml', 'src/lib.rs'], cargo, 'Library'],
-    ['Cargo executable', ['Cargo.toml', 'src/lib.rs', 'src/main.rs'], cargo, 'Unknown'],
-    ['Cargo custom bin', ['Cargo.toml', 'src/lib.rs', 'tools/cli.rs'], cargo + '[[bin]]\nname = "review"\npath = "tools/cli.rs"\n', 'Unknown'],
+    ['Cargo executable', ['Cargo.toml', 'src/lib.rs', 'src/main.rs'], cargo, 'CLI'],
+    ['Cargo custom bin', ['Cargo.toml', 'src/lib.rs', 'tools/cli.rs'], cargo + '[[bin]]\nname = "review"\npath = "tools/cli.rs"\n', 'CLI'],
     ['Python library', ['pyproject.toml', 'src/review/__init__.py'], python, 'Library'],
-    ['Python console script', ['pyproject.toml', 'src/review/__init__.py'], python + '[project.scripts]\nreview = "review:main"\n', 'Unknown'],
+    ['Python console script', ['pyproject.toml', 'src/review/__init__.py'], python + '[project.scripts]\nreview = "review:main"\n', 'CLI'],
     ['MCP topic on a package with exports', ['package.json', 'index.js'], npm, 'MCP', 'mcp-server'],
   ]) await t.test(name, async t => {
     let nixpkgsReads = 0;
@@ -249,7 +249,8 @@ test('Search and Detect use runnable evidence ahead of reference badges', async 
     });
     assert.deepEqual((await installer.search(githubUrl)).results[0].detection.badges, [badge]);
     const { candidates } = await installer.detect({ githubUrl });
-    assert.deepEqual(candidates.map(({ recipe }) => recipe.source.type), badge === 'Library' ? [] : ['nixpkgs']);
+    assert.deepEqual(candidates.map(({ recipe }) => recipe.source.type), badge === 'Library' ? [] : badge === 'CLI'
+      ? [name.startsWith('Cargo') ? 'cargo' : 'pipx', 'nixpkgs'] : ['nixpkgs']);
     if (badge === 'Library') assert.equal(nixpkgsReads, 0);
     if (flakePackage) await assert.rejects(installer.plan({ action: 'install', githubUrl,
       recipe: { backend: 'nix', source: { githubUrl, type: 'flake', attribute: '' } },

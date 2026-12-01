@@ -1,5 +1,5 @@
 import type { Installation } from '../inventory';
-import type { SkillReceipt } from '../installer';
+import type { Receipt } from '../installer';
 
 export interface ManageableItem {
   id: string;
@@ -23,7 +23,7 @@ export interface ManageableItem {
   updateStatus?: string;
   updatedAt?: string;
   receipt?: Installation;
-  installedSkills?: SkillReceipt[];
+  receipts?: Receipt[];
   stars?: number;
   iconUrl?: string;
   kind?: 'cli' | 'desktop-app' | 'skill' | 'mcp';
