@@ -36,8 +36,8 @@ evaluate(`
   window.__staleRefresh = false;
   window.__refreshRequests = [];
   const card = { id: 'fixture-review', name: 'review', repo: 'example/review', githubUrl: 'https://github.com/example/review', category: 'Skills', categoryLabel: 'Skills',
-    description: 'UI test fixture: review code.', tags: ['review'], primaryLanguage: 'TypeScript', stars: 42, latestReleaseAt: '2026-11-20T12:00:00Z',
-    defaultInstallCommand: '', customNotes: '', customCommand: '', detection: { checkedAt: new Date().toISOString(), commit: 'a'.repeat(40), badges: ['Skill'], skillPaths: ['skills/review'] } };
+    description: 'UI test fixture: review code.', tags: ['review'], primaryLanguage: 'Go', stars: 42, latestReleaseAt: '2026-11-20T12:00:00Z',
+    defaultInstallCommand: '', customNotes: '', customCommand: '', detection: { source: 'github-detector', checkedAt: new Date().toISOString(), commit: 'a'.repeat(40), badges: ['Skill'], skillPaths: ['skills/review'] } };
   const references = [['review-hook', 'Hook', 'Hooks'], ['review-library', 'Library', 'Libraries']].map(([name, badge, category]) => ({
     ...card, id: 'fixture-' + name, name, repo: 'example/' + name, githubUrl: 'https://github.com/example/' + name, category, categoryLabel: category,
     latestReleaseAt: badge === 'Hook' ? null : undefined,
@@ -45,7 +45,7 @@ evaluate(`
   }));
   const legacy = { ...references[0], id: 'fixture-legacy', name: 'review-legacy', repo: 'example/review-legacy', githubUrl: 'https://github.com/example/review-legacy' };
   const updated = { ...references[1], detection: { ...references[1].detection, commit: 'b'.repeat(40), badges: ['npm CLI'] } };
-  const mixed = { ...card, detection: { ...card.detection, commit: 'c'.repeat(40), badges: ['Skill', 'Nix flake'] } };
+  const mixed = { ...card, detection: { ...card.detection, nixpkgsCli: true } };
   const skill = { id: 'review-skill', name: 'review', kind: 'skill', status: 'enabled', version: 'a'.repeat(40),
     recipe: { backend: 'files', source: { githubUrl: card.githubUrl, subpath: 'skills/review', ref: 'HEAD' } },
     activations: { codex: { enabled: true }, claude: { enabled: true } } };
@@ -161,7 +161,7 @@ try {
   evaluate('window.__slowSearch(); return true;');
   assert.equal(evaluate('return document.querySelectorAll(\'[aria-label="GitHub results"] article\').length;'), 0, 'Old searches must not replace newer results');
   input('https://github.com/example/review'); submit(); command('wait', '--selector', '[aria-label="Add example/review to Library"]');
-  assert.match(evaluate('return document.querySelector(\'[aria-label="GitHub results"]\').textContent;'), /42 stars.*TypeScript.*2026-11-20.*Skill/s);
+  assert.match(evaluate('return document.querySelector(\'[aria-label="GitHub results"]\').textContent;'), /42 stars.*Go.*2026-11-20.*Skill/s);
   evaluate('document.querySelector(\'[aria-label="Add example/review to Library"]\').click(); return true;');
   command('wait', '--text', 'In Library');
   assert.equal(evaluate('return document.querySelector(\'[aria-label="example/review is in Library"]\').disabled;'), true);

@@ -538,6 +538,67 @@ test('late searches cannot invalidate the displayed detection at Refresh', async
   });
 });
 
+test('a Skill Card saves nixpkgs CLI evidence only for a matching Detector candidate', async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'dotcode-skill-cli-evidence-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const githubUrl = 'https://github.com/example/review';
+  let homepage = githubUrl + '-other';
+  let searchError;
+  const commands = [];
+  const app = express();
+  const stop = attachApi(app, { directory, installerOptions: {
+    env: {}, fetchRemote: async target => Response.json(target.includes('/commits/') ? { sha: commit }
+      : target.includes('/git/trees/') ? { tree: ['SKILL.md', 'go.mod', 'main.go'].map(path => ({ path, type: 'blob', mode: '100644' })) }
+      : metadata),
+    run: async (program, args) => {
+      if (program === 'gh') return { stdout: '' };
+      commands.push([program, args[0]]);
+      assert.equal(program, 'nix');
+      assert.ok(['search', 'eval'].includes(args[0]));
+      if (args[0] === 'search' && searchError) throw Object.assign(new Error('Nix search failed'), { stderr: searchError });
+      return { stdout: JSON.stringify(args[0] === 'search' ? { 'legacyPackages.x86_64-linux.review': {} } : { homepage }) };
+    },
+  } });
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise(resolve => server.once('listening', resolve));
+  t.after(async () => { await stop(); await new Promise(resolve => server.close(resolve)); });
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const read = route => fetch(base + route).then(response => response.json());
+  const write = (route, body, method = 'POST') => fetch(base + route, { method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  const search = async () => (await read('/api/installer/search?q=example/review')).results[0];
+  const skillOnly = await search();
+  assert.deepEqual(skillOnly.detection.badges, ['Skill']);
+  assert.notEqual(skillOnly.detection.nixpkgsCli, true, 'an unrelated same-name package is not evidence');
+  const forged = { ...skillOnly.detection, nixpkgsCli: true };
+  assert.equal((await write('/api/catalog', { items: [{ ...skillOnly, detection: forged }] }, 'PUT')).status, 200);
+  assert.equal((await read('/api/catalog')).items[0].detection, undefined, 'browser imports cannot set Detector evidence');
+  const refresh = refreshDetection => write('/api/catalog/cards', { githubUrl, refreshDetection });
+  assert.equal((await refresh(forged)).status, 409);
+
+  homepage = githubUrl;
+  const { detection } = await search();
+  assert.deepEqual(detection.badges, ['Skill']);
+  assert.equal(detection.commit, skillOnly.detection.commit);
+  assert.equal(detection.nixpkgsCli, true);
+  assert.equal((await refresh(detection)).status, 200);
+  assert.deepEqual((await read('/api/catalog')).items[0].detection, detection);
+  const { candidates } = await (await write('/api/installer/detect', { githubUrl })).json();
+  assert.deepEqual(candidates.map(({ recipe }) => recipe.source.type), ['nixpkgs']);
+
+  searchError = 'error: nixpkgs unavailable';
+  const incomplete = (await search()).detection;
+  assert.equal(incomplete.nixpkgsCli, undefined, 'lookup failure does not mean no candidate exists');
+  assert.equal(incomplete.error, undefined, 'Nix lookup failure does not invalidate Skill evidence');
+  assert.deepEqual((await read('/api/catalog')).items[0].detection, detection);
+
+  searchError = 'error: no results for the given search term(s)!';
+  const noMatch = (await search()).detection;
+  assert.equal(noMatch.nixpkgsCli, false);
+  assert.equal((await refresh(noMatch)).status, 200);
+  assert.deepEqual((await read('/api/catalog')).items[0].detection, noMatch);
+  assert.ok(commands.length > 0 && commands.every(([program, operation]) => program === 'nix' && ['search', 'eval'].includes(operation)));
+});
+
 test('HTTP Add persists Detector metadata, deduplicates canonical repos and never calls AI', async t => {
   const directory = await mkdtemp(path.join(tmpdir(), 'dotcode-add-'));
   t.after(() => rm(directory, { recursive: true, force: true }));

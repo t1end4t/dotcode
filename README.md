@@ -211,7 +211,10 @@ Recipe is the default; an explicit choice takes precedence. A repository
 flake Plan uses the same commit as the Card's Detector result. After approval,
 the Card shows the CLI's Nix source, pinned version, status, wrapper path,
 a PATH switch (enable/disable) and **Uninstall**. **Install skill** remains
-available when the Card has detected skills without Receipts.
+available when the Card has detected skills without Receipts. A Card with a
+Skill Receipt can show **Install CLI** even with only a Skill badge if the
+Detector found a matching nixpkgs Recipe. For a previously saved Card, search
+for the repository and use **Refresh detection** to pick up new evidence.
 
 Pass the chosen `recipe`, the same `githubUrl`, and `action: "install"` to
 `POST /api/installer/plan`, then pass the returned `id` as `planId` to

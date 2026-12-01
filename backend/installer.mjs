@@ -604,21 +604,44 @@ export function createInstaller({ directory, home = homedir(), run = promisify(e
     if (!value.subpath && badges.includes('Nix flake')) {
       candidates.push(candidate('flake', '', 'Repository flake takes priority on NixOS.'));
     }
-    let packages = {};
-    try { packages = await nixJSON(['search', '--json', 'nixpkgs', '(' + value.githubUrl.split('/').at(-1).replaceAll('.', '[._-]') + ')']); }
-    catch (error) { warnings.push(`Could not search nixpkgs: ${error.message}`); }
+    for await (const attribute of nixpkgsMatches(value.githubUrl, warnings)) {
+      candidates.push(candidate('nixpkgs', attribute, 'Matching nixpkgs package is preferred after the repository flake on NixOS.'));
+    }
+    return { candidates, version, warnings };
+  }
+
+  async function* nixpkgsMatches(githubUrl, warnings) {
+    let packages;
+    try {
+      packages = await nixJSON(['search', '--json', 'nixpkgs', '(' + githubUrl.split('/').at(-1).replaceAll('.', '[._-]') + ')']);
+      if (!packages || typeof packages !== 'object' || Array.isArray(packages)) throw new Error('Nix returned an invalid search result.');
+    } catch (error) {
+      if (!error.stderr?.includes('no results for the given search term')) warnings.push(`Could not search nixpkgs: ${error.message}`);
+      return;
+    }
     for (const key of Object.keys(packages)) {
       const attribute = key.replace(/^legacyPackages\.[^.]+\./, '');
       if (!validAttribute(attribute)) continue;
       let meta;
-      try { meta = await nixJSON(['eval', '--json', `nixpkgs#${attribute}`, '--apply', 'p: { homepage = p.meta.homepage or null; changelog = p.meta.changelog or null; sourceUrl = p.src.url or null; }']); }
-      catch (error) { warnings.push(`Could not inspect nixpkgs ${attribute}: ${error.message}`); continue; }
+      try {
+        meta = await nixJSON(['eval', '--json', `nixpkgs#${attribute}`, '--apply', 'p: { homepage = p.meta.homepage or null; changelog = p.meta.changelog or null; sourceUrl = p.src.url or null; }']);
+        if (!meta || typeof meta !== 'object' || Array.isArray(meta)) throw new Error('Nix returned invalid package metadata.');
+      } catch (error) { warnings.push(`Could not inspect nixpkgs ${attribute}: ${error.message}`); continue; }
       const urls = [meta.homepage, meta.changelog, meta.sourceUrl].flat();
-      if (urls.some(url => typeof url === 'string' && (githubKey(url) === value.githubUrl || url.toLowerCase().startsWith(value.githubUrl + '/')))) {
-        candidates.push(candidate('nixpkgs', attribute, 'Matching nixpkgs package is preferred after the repository flake on NixOS.'));
-      }
+      if (urls.some(url => typeof url === 'string' && (githubKey(url) === githubUrl || url.toLowerCase().startsWith(githubUrl + '/')))) yield attribute;
     }
-    return { candidates, version, warnings };
+  }
+
+  async function withNixpkgsCli(card) {
+    const detection = card.detection;
+    // ponytail: probe only Skill Cards without existing CLI hints; never block a Skill Plan on an unavailable Nix lookup.
+    if (!freshDetection(detection) || detection.nixpkgsCli !== undefined || !detection.skillPaths.length ||
+        detection.badges.some(badge => ['Nix flake', 'npm CLI', 'AppImage'].includes(badge))) return card;
+    const warnings = [];
+    for await (const _ of nixpkgsMatches(githubKey(card.githubUrl), warnings)) {
+      return { ...card, detection: { ...detection, nixpkgsCli: true } };
+    }
+    return warnings.length ? card : { ...card, detection: { ...detection, nixpkgsCli: false } };
   }
 
   async function buildNix(receipt) {
@@ -680,15 +703,20 @@ export function createInstaller({ directory, home = homedir(), run = promisify(e
   };
 
   const kinds = new Map([['skill', skill], ['cli', cli]]);
-  return { snapshot, plan, planStatus, listPlans, reject, execute, unmanaged, inventory, search: github.search, inspect: github.inspect, info: github.info, detect,
+  return { snapshot, plan, planStatus, listPlans, reject, execute, unmanaged, inventory, info: github.info, detect,
+    search: async query => {
+      const { results, warning } = await github.search(query);
+      return { results: await Promise.all(results.map(withNixpkgsCli)), warning };
+    },
+    inspect: async githubUrl => withNixpkgsCli(await github.inspect(githubUrl)),
     refreshDetection: async (card, { requireFresh = false } = {}) => {
-      if (freshDetection(card.detection)) return card;
+      if (freshDetection(card.detection)) return withNixpkgsCli(card);
       const { detection, latestReleaseAt } = await github.detect(card.githubUrl);
       if (detection.error) {
         if (requireFresh) throw new InstallerError('SOURCE_ERROR', detection.error);
         return card;
       }
-      return { ...card, detection, ...(latestReleaseAt !== undefined && { latestReleaseAt }) };
+      return withNixpkgsCli({ ...card, detection, ...(latestReleaseAt !== undefined && { latestReleaseAt }) });
     },
   };
 }

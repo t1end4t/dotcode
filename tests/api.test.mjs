@@ -133,6 +133,7 @@ test('inventory shows old installs without a Receipt as display-only and never e
       : url.includes('/git/trees/') ? { tree: [{ path: 'SKILL.md', type: 'blob', mode: '100644' }] } : {}),
     run: async (program, args, { cwd }) => {
       if (program === 'gh') return { stdout: '' };
+      if (program === 'nix' && args[0] === 'search') return { stdout: '{}' };
       commands.push(program);
       if (args.includes('checkout')) await writeFile(path.join(cwd, 'SKILL.md'), '# Tool');
       return { stdout: args.includes('rev-parse') ? commit : '' };

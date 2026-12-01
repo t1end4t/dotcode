@@ -62,9 +62,11 @@ export function InstallerControls({ item, onChanged, onInstall, installDisabled 
   const [error, setError] = useState('');
   const receipts = item.installedComponents ?? [];
   const hasCli = receipts.some(receipt => receipt.kind === 'cli');
-  // Badges hint at a CLI; the Assistant still checks for an actual Nix Recipe.
-  const mayHaveCli = item.detection?.badges.some(badge => ['Nix flake', 'npm CLI', 'AppImage'].includes(badge));
-  const hasRemainingSkill = item.detection?.skillPaths.some(subpath =>
+  // Card evidence is advisory; the installer verifies the selected Recipe again before planning.
+  const detection = item.detection;
+  const mayHaveCli = detection?.badges.some(badge => ['Nix flake', 'npm CLI', 'AppImage'].includes(badge)) ||
+    detection?.source === 'github-detector' && detection.nixpkgsCli === true;
+  const hasRemainingSkill = detection?.skillPaths.some(subpath =>
     !receipts.some(receipt => receipt.kind === 'skill' && receipt.recipe.source.subpath === subpath));
   const installButton = (label: string, kind?: 'skill' | 'cli') => <button type="button" disabled={working || installDisabled}
     className="rt-button rt-primary" onClick={() => onInstall(kind)}>{label}</button>;

@@ -13,7 +13,8 @@ export function GitHubResults({ results, items, adding, onAdd }: { results: Mana
       const detection = item.detection;
       const canRefresh = saved && detection?.commit && !detection.error &&
         (saved.detection?.commit !== detection.commit || saved.detection.badges.join() !== detection.badges.join() ||
-          JSON.stringify(saved.detection.skillPaths) !== JSON.stringify(detection.skillPaths));
+          JSON.stringify(saved.detection.skillPaths) !== JSON.stringify(detection.skillPaths) ||
+          detection.nixpkgsCli !== undefined && Boolean(saved.detection.nixpkgsCli) !== detection.nixpkgsCli);
       return <article key={item.githubUrl} className="discovery-result" aria-label={item.repo}>
         <span className="owner-avatar">{item.iconUrl ? <img src={item.iconUrl} width="32" height="32" alt="" /> : <Github size={26} />}</span>
         <div className="discovery-result-body">

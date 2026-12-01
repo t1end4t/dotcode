@@ -25,6 +25,7 @@ function validateCatalog(items, { imported = false } = {}) {
         typeof item.detection.checkedAt === 'string' && Number.isFinite(Date.parse(item.detection.checkedAt)) &&
         (item.detection.error === undefined || typeof item.detection.error === 'string' && item.detection.error.length > 0 && item.detection.error.length <= 1000) &&
         (/^[a-f\d]{40}$/.test(item.detection.commit) || item.detection.commit === null && item.detection.error && item.detection.skillPaths?.length === 0) &&
+        (item.detection.nixpkgsCli === undefined || item.detection.source === detectorSource && !item.detection.error && typeof item.detection.nixpkgsCli === 'boolean') &&
         Array.isArray(item.detection.badges) && item.detection.badges.length <= 10 && item.detection.badges.every(badge => ['Skill', 'MCP', 'Nix flake', 'npm CLI', 'AppImage', 'Hook', 'Library', 'Unknown'].includes(badge)) &&
         Array.isArray(item.detection.skillPaths) && item.detection.skillPaths.length <= 10000 && item.detection.skillPaths.every(value => typeof value === 'string' && value.length <= 1000 && !value.includes('\\') && !value.startsWith('/') && !value.split('/').some(part => ['.', '..'].includes(part)))) ) ||
       new Set(items.map(item => item.id)).size !== items.length ||
@@ -32,7 +33,8 @@ function validateCatalog(items, { imported = false } = {}) {
   return items.map(item => ({ ...Object.fromEntries([...catalogFields, 'stars', 'latestReleaseAt', 'kind', 'iconUrl'].filter(field => item[field] !== undefined).map(field => [field, item[field]])), tags: item.tags,
     ...(!imported && item.detection && { detection: {
       ...(item.detection.source === detectorSource && { source: detectorSource }),
-      checkedAt: item.detection.checkedAt, commit: item.detection.commit, badges: item.detection.badges, skillPaths: item.detection.skillPaths, ...(item.detection.error && { error: item.detection.error }),
+      checkedAt: item.detection.checkedAt, commit: item.detection.commit, badges: item.detection.badges, skillPaths: item.detection.skillPaths,
+      ...(item.detection.nixpkgsCli !== undefined && { nixpkgsCli: item.detection.nixpkgsCli }), ...(item.detection.error && { error: item.detection.error }),
     } }),
   }));
 }
