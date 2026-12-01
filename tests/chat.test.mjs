@@ -168,6 +168,9 @@ test('Card Install hands fresh server-owned context to Codex and only proposes a
 test('Card Install of a Nix CLI plans the detected Recipe over MCP and approval adds the Receipt to the Card', async t => {
   const clock = Date.parse('2026-11-21T12:00:00Z');
   const commit = 'c'.repeat(40);
+  const nextCommit = 'd'.repeat(40);
+  let head = commit;
+  const commitRefs = [];
   const root = await mkdtemp(path.join(tmpdir(), 'dotcode-chat-nix-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const home = path.join(root, 'home');
@@ -186,8 +189,11 @@ test('Card Install of a Nix CLI plans the detected Recipe over MCP and approval 
       assert.ok(!result.isError, result.content[0].text);
       return JSON.parse(result.content[0].text);
     };
-    const { candidates: [{ recipe }] } = await call('detect', { githubUrl });
+    const { candidates: [{ recipe }], version } = await call('detect', { githubUrl });
+    assert.equal(version, commit);
+    head = nextCommit; // HEAD moves after the Assistant receives its Detector evidence.
     proposal = await call('plan', { action: 'install', githubUrl, recipe });
+    assert.equal(proposal.version, version);
     return { finalResponse: 'Plan ready for approval.' };
   } }) }), '127.0.0.1', {
     home, now: () => clock, searchPath: path.join(home, '.local/bin'),
@@ -203,7 +209,11 @@ test('Card Install of a Nix CLI plans the detected Recipe over MCP and approval 
       return { stdout: '' };
     },
     fetchRemote: async url => {
-      if (url.includes('/commits/')) return Response.json({ sha: commit });
+      if (url.includes('/commits/')) {
+        const ref = new URL(url).pathname.split('/').at(-1);
+        commitRefs.push(ref);
+        return Response.json({ sha: ref === 'HEAD' ? head : ref });
+      }
       if (url.includes('/git/trees/')) return Response.json({ tree: [{ path: 'flake.nix', type: 'blob', mode: '100644' }] });
       if (url.endsWith('/releases/latest')) return new Response(null, { status: 404 });
       return Response.json({ full_name: card.repo });
@@ -214,6 +224,7 @@ test('Card Install of a Nix CLI plans the detected Recipe over MCP and approval 
   assert.equal(response.status, 200);
   assert.equal((await response.json()).plans[0].id, proposal.planId);
   assert.equal(proposal.description, `Install CLI tool from the ${githubUrl} flake as ${path.join(home, '.local/bin/tool')}.`);
+  assert.ok(commitRefs.length > 0 && commitRefs.every(ref => ref === commit), 'Scoped detection and planning must not resolve HEAD again');
   assert.deepEqual(await (await fetch(origin + '/api/installer')).json(), { receipts: [] });
   const approval = await fetch(origin + '/api/installer/approve', { method: 'POST',
     headers: { 'content-type': 'application/json', authorization: `Bearer ${await assistantToken()}` }, body: JSON.stringify({ planId: proposal.planId }) });
@@ -221,6 +232,18 @@ test('Card Install of a Nix CLI plans the detected Recipe over MCP and approval 
   const { receipts: [receipt] } = await (await fetch(origin + '/api/installer')).json();
   assert.deepEqual([receipt.kind, receipt.name, receipt.version, receipt.status], ['cli', 'tool', commit, 'enabled']);
   assert.match(await readFile(receipt.activations.cli.path, 'utf8'), /managed-by: dotcode/);
+});
+
+test('Install guidance makes the user’s selected CLI Recipe override Detector rank', async () => {
+  await answerChat({ message: 'Use nixpkgs', githubUrl, card: { githubUrl }, history: [
+    { role: 'assistant', text: 'Use the repository flake or nixpkgs?' },
+  ], mcpUrl: 'http://127.0.0.1/mcp', token: 'fixture-token', tools: ['detect', 'plan'], createCodex: ({ config }) => ({
+    startThread: () => ({ run: async () => {
+      assert.match(config.developer_instructions, /Use the candidate the user chose, even if it is lower-ranked\./);
+      assert.match(config.developer_instructions, /Use the top-ranked candidate only as a default/);
+      return { finalResponse: 'Plan ready for approval.' };
+    } }),
+  }) });
 });
 
 test('an unclear Install asks with choices, and the answer finalizes a Plan in the same Card context', async t => {

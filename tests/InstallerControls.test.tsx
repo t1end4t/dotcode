@@ -61,7 +61,13 @@ test('a Nix CLI Receipt shows its source, version, status and PATH switch, even 
   const mixedHtml = renderToStaticMarkup(<InstallerControls item={mixed} onChanged={async () => {}} onInstall={() => {}} />);
   assert.match(mixedHtml, /nixpkgs#hello · bbbbbbbbbbbb · disabled/);
   assert.match(mixedHtml, /aria-label="Enable review for Codex" aria-checked="true"/);
-  assert.doesNotMatch(mixedHtml, />Install(?: CLI)?<\/button>/);
+  assert.doesNotMatch(mixedHtml, />Install(?: CLI| skill)?<\/button>/);
+
+  const detection = { checkedAt: new Date().toISOString(), commit: 'a'.repeat(40), badges: ['Skill', 'Nix flake'], skillPaths: ['skills/review'] };
+  const render = (card: typeof item) => renderToStaticMarkup(<InstallerControls item={card} onChanged={async () => {}} onInstall={() => {}} />);
+  assert.match(render({ ...item, detection }), />Install skill<\/button>/, 'A CLI installed first does not hide the skill');
+  assert.doesNotMatch(render({ ...mixed, detection }), />Install(?: CLI| skill)?<\/button>/, 'An installed skill does not need another Install button');
+  assert.match(render({ ...mixed, detection: { ...detection, skillPaths: ['skills/review', ''] } }), />Install skill<\/button>/, 'A root skill can still be missing');
 });
 
 test('an installed app without a Receipt is Unmanaged and display-only', () => {

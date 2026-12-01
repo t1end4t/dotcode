@@ -57,10 +57,15 @@ export async function executeInstallerAction(body: Record<string, unknown>) {
   return post('execute', { planId: plan.id });
 }
 
-export function InstallerControls({ item, onChanged, onInstall, installDisabled }: { item: ManageableItem; onChanged: () => Promise<void>; onInstall: () => void; installDisabled?: boolean }) {
+export function InstallerControls({ item, onChanged, onInstall, installDisabled }: { item: ManageableItem; onChanged: () => Promise<void>; onInstall: (kind?: 'skill' | 'cli') => void; installDisabled?: boolean }) {
   const [working, setWorking] = useState(false);
   const [error, setError] = useState('');
   const receipts = item.installedComponents ?? [];
+  const hasCli = receipts.some(receipt => receipt.kind === 'cli');
+  const hasRemainingSkill = item.detection?.skillPaths.some(subpath =>
+    !receipts.some(receipt => receipt.kind === 'skill' && receipt.recipe.source.subpath === subpath));
+  const installButton = (label: string, kind?: 'skill' | 'cli') => <button type="button" disabled={working || installDisabled}
+    className="rt-button rt-primary" onClick={() => onInstall(kind)}>{label}</button>;
   const apply = async (body: Record<string, unknown>) => {
     if (working) return;
     setWorking(true);
@@ -97,7 +102,10 @@ export function InstallerControls({ item, onChanged, onInstall, installDisabled 
     {/* Without a Receipt, an existing installation remains display-only. */}
     {item.installed && !receipts.length
       ? <span className="text-xs" title="Installed without DotCode. Manage it with the tool that installed it.">Unmanaged · display only</span>
-      : !receipts.some(receipt => receipt.kind === 'cli') && <button type="button" disabled={working || installDisabled} className="rt-button rt-primary" onClick={onInstall}>{receipts.length ? 'Install CLI' : 'Install'}</button>}
+      : !receipts.length ? installButton('Install') : <>
+        {!hasCli && installButton('Install CLI', 'cli')}
+        {hasRemainingSkill && installButton('Install skill', 'skill')}
+      </>}
     {error && <p role="alert" className="text-xs text-(--ctp-red)">{error}</p>}
   </div>;
 }

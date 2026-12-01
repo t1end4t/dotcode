@@ -234,7 +234,14 @@ export function attachApi(app, {
       } },
     { name: 'detect', description: 'Run the Detector on a repository and return ranked candidate Recipes. Does not install anything.',
       inputSchema: { type: 'object', properties: { githubUrl: githubUrlSchema, ref: { type: 'string' } }, required: ['githubUrl'] },
-      call: exclusive(({ githubUrl, ref }) => installer.detect({ githubUrl, ref })) },
+      call: exclusive(({ githubUrl, ref }, scope) => {
+        const card = scope?.card;
+        if (card && `https://github.com/${githubRepo(githubUrl)}` === catalogKey(card.githubUrl)) {
+          if (ref !== undefined && ref !== 'HEAD') throw new InstallerError('INVALID_INPUT', 'Use the selected Card’s detected commit.');
+          return installer.detect({ githubUrl, ref }, card.detection.commit);
+        }
+        return installer.detect({ githubUrl, ref });
+      }) },
     { name: 'list_components', description: 'List installed Components from their Receipts with current Activation status.',
       inputSchema: { type: 'object', properties: {} },
       call: whenIdle(() => installer.snapshot()) },
@@ -262,8 +269,9 @@ export function attachApi(app, {
         if (subpath !== undefined && !detected.detection.skillPaths.includes(subpath)) throw new InstallerError('INVALID_INPUT', 'Select a skill directory from the current Detector result.');
         // The Assistant must plan against the evidence it received, not a later revision.
         if (scope && detected !== card) throw new InstallerError('CONFLICT', 'Detector result changed. Start a new Install chat turn.');
-        // The installer re-runs the Nix Detector and accepts only a current candidate Recipe.
-        const proposal = await installer.plan({ action, githubUrl: card.githubUrl, ...(recipe ? { recipe } : { subpath }) }, detected.detection, 'mcp');
+        // The Assistant’s Nix Recipe is also checked at the same commit as its scoped detect.
+        const proposal = await installer.plan({ action, githubUrl: card.githubUrl, ...(recipe ? { recipe } : { subpath }) },
+          detected.detection, 'mcp', scope?.card?.detection.commit);
         scope?.planIds.add(proposal.id);
         return mcpPlan(proposal, req);
       }) },
