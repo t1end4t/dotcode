@@ -82,7 +82,7 @@ test('chat requires the owner-only pairing token before starting Codex', async t
 });
 
 test('Card Install hands fresh server-owned context to Codex and only proposes a skill Plan', async t => {
-  let clock = Date.parse('2026-11-21T12:00:00Z');
+  const clock = Date.parse('2026-11-21T12:00:00Z');
   const card = { id: 'example--tool', name: 'Tool', repo: 'example/tool', githubUrl, category: 'Skills', categoryLabel: 'Skills',
     description: 'A test skill', primaryLanguage: 'Markdown', tags: [], defaultInstallCommand: '', customCommand: '', customNotes: 'A saved note',
     detection: { checkedAt: new Date(clock).toISOString(), commit: 'a'.repeat(40), badges: ['Skill'], skillPaths: ['old-tool'] } };
@@ -99,10 +99,6 @@ test('Card Install hands fresh server-owned context to Codex and only proposes a
     assert.equal(prompt.card.id, card.id);
     assert.ok(config.developer_instructions.includes('plan'));
     assert.match(config.developer_instructions, /without.*question|go straight/i);
-    if (!fetches.length) {
-      assert.deepEqual(prompt.card, card);
-      return { finalResponse: 'Choose a skill.' };
-    }
     assert.equal(prompt.card.detection.commit, latest);
     assert.deepEqual(prompt.card.detection.skillPaths, ['skills/tool']);
     const { url, enabled_tools } = config.mcp_servers.dotcode;
@@ -145,9 +141,7 @@ test('Card Install hands fresh server-owned context to Codex and only proposes a
   await writeFile(path.join(directory, 'catalog.json'), JSON.stringify([card]));
   const install = () => post({ message: 'Prepare an install Plan.', installCardId: card.id, card: { ...card, customNotes: 'Not server owned' } });
   assert.equal((await post({ message: 'Prepare an install Plan.', installCardId: 'not-in-library' })).status, 404);
-  assert.equal((await install()).status, 200);
   assert.deepEqual(fetches, []);
-  clock += 24 * 60 * 60 * 1000 + 1;
   const response = await install();
   assert.equal(response.status, 200);
   assert.equal(approval.status, 401);
@@ -197,16 +191,17 @@ test('an external MCP Plan saves the refreshed Detector result and links to the 
 });
 
 test('Card Install can propose the preferred mise CLI Recipe but cannot approve it', async t => {
-  const revision = 'a'.repeat(40);
+  let revision = 'b'.repeat(40);
   const card = { id: 'example--tool', name: 'Tool', repo: 'example/tool', githubUrl, category: 'Developer tools', categoryLabel: 'Developer tools',
     description: '', primaryLanguage: 'JavaScript', tags: [], defaultInstallCommand: '', customCommand: '', customNotes: '',
-    detection: { checkedAt: new Date().toISOString(), commit: revision, badges: ['npm CLI', 'Nix flake'], skillPaths: [] } };
+    detection: { checkedAt: new Date().toISOString(), commit: 'a'.repeat(40), badges: ['npm CLI', 'Nix flake'], skillPaths: [] } };
   let proposal, builds = 0;
   const home = await mkdtemp(path.join(tmpdir(), 'dotcode-cli-home-'));
   t.after(() => rm(home, { recursive: true, force: true }));
   const output = path.join(home, 'nix-output');
   await mkdir(output);
-  const { directory, origin, post, assistantToken } = await serve(t, ({ config, env }) => ({ startThread: () => ({ run: async () => {
+  const { directory, origin, post, assistantToken } = await serve(t, ({ config, env }) => ({ startThread: () => ({ run: async input => {
+    assert.equal(JSON.parse(input).card.detection.commit, revision);
     assert.match(config.developer_instructions, /prefer mise/i);
     const call = async (name, args) => {
       const { result } = await (await fetch(config.mcp_servers.dotcode.url, { method: 'POST',
@@ -219,6 +214,9 @@ test('Card Install can propose the preferred mise CLI Recipe but cannot approve 
     assert.deepEqual(candidates.map(({ recipe }) => recipe.backend), ['mise', 'nix']);
     const request = { action: 'install', githubUrl, recipe: candidates[0].recipe };
     assert.ok((await call('plan', { ...request, recipe: { ...request.recipe, version: '9.9.9' } })).isError);
+    revision = 'c'.repeat(40);
+    assert.equal((await call('plan', request)).value.code, 'CONFLICT');
+    revision = 'b'.repeat(40);
     const result = await call('plan', request);
     assert.ok(!result.isError, JSON.stringify(result.value));
     proposal = result.value;
@@ -245,6 +243,7 @@ test('Card Install can propose the preferred mise CLI Recipe but cannot approve 
       if (url.includes('/commits/')) return Response.json({ sha: revision });
       if (url.includes('/git/trees/')) return Response.json({ tree: ['package.json', 'cli.js'].map(path => ({ path, type: 'blob', mode: '100644' })) });
       if (url.includes('/contents/package.json')) return Response.json({ content: Buffer.from('{"name":"tool","version":"1.2.3","bin":"cli.js"}').toString('base64') });
+      if (url === 'https://registry.npmjs.org/tool/1.2.3') return Response.json({ name: 'tool', version: '1.2.3', repository: githubUrl, bin: 'cli.js', dist: { tarball: 'https://registry.npmjs.org/tool/-/tool-1.2.3.tgz' } });
       if (url.endsWith('/releases/latest')) return new Response(null, { status: 404 });
       return Response.json({});
     },

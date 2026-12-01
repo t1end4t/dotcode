@@ -9,7 +9,7 @@ import { createInstaller } from '../backend/installer.mjs';
 
 const githubUrl = 'https://github.com/example/hello';
 
-async function fixture(t, type = 'npm') {
+async function fixture(t, type = 'npm', publish = (url, data) => Response.json(data)) {
   const manifest = {
     npm: ['package.json', 'cli.js', JSON.stringify({ name: 'hello', version: '1.2.3', bin: 'cli.js' })],
     pipx: ['pyproject.toml', 'hello.py', '[project]\nname = "hello"\nversion = "1.2.3"\n\n[project.scripts]\nhello = "hello:main"\n'],
@@ -17,8 +17,9 @@ async function fixture(t, type = 'npm') {
     go: ['go.mod', 'main.go', 'module github.com/example/hello\n\ngo 1.26\n'],
     github: [],
   }[type];
-  const version = ['go', 'github'].includes(type) ? 'v1.2.3' : '1.2.3';
-  const packageName = type === 'go' ? 'github.com/example/hello' : type === 'github' ? 'example/hello' : 'hello';
+  const version = type === 'github' ? 'v1.2.3' : '1.2.3';
+  const packageName = type === 'github' ? 'example/hello' : 'hello';
+  const command = type === 'github' ? 'hi' : 'hello';
   const root = await mkdtemp(path.join(tmpdir(), "dotcode-mise-'"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const directory = path.join(root, 'data');
@@ -37,28 +38,45 @@ async function fixture(t, type = 'npm') {
     assert.equal(file, path.join(toolchain, 'bin/mise'));
     assert.deepEqual(args.slice(0, 3), ['--no-config', 'install-into', `${type}:${packageName}@${version}`]);
     const target = args.at(-1);
-    const bin = type === 'github' ? target : path.join(target, 'bin');
+    const bin = type === 'github' ? path.join(target, 'hi-release', 'nested', 'bin') : path.join(target, 'bin');
     await mkdir(bin, { recursive: true });
     const script = type === 'npm' ? '#!/usr/bin/env node\nconsole.log(process.argv[2]);\n' : '#!/bin/sh\nprintf "%s\\n" "$1"\n';
-    await writeFile(path.join(bin, 'hello'), script, { mode: 0o755 });
+    await writeFile(path.join(bin, command), script, { mode: 0o755 });
     return { stdout: '' };
   };
-  const fetchRemote = async url => {
+  const registry = {
+    npm: ['https://registry.npmjs.org/hello/1.2.3', { name: 'hello', version, repository: { url: `git+${githubUrl}.git` }, bin: { hello: 'cli.js' }, dist: { tarball: 'https://registry.npmjs.org/hello/-/hello-1.2.3.tgz' } }],
+    pipx: ['https://pypi.org/pypi/hello/1.2.3/json', { info: { name: 'hello', version, project_urls: { Source: githubUrl } }, urls: [{ yanked: false, packagetype: 'bdist_wheel' }] }],
+    cargo: ['https://crates.io/api/v1/crates/hello/1.2.3', { version: { crate: 'hello', num: version, yanked: false, repository: githubUrl, bin_names: ['hello'] } }],
+  }[type];
+  const fetchRemote = async (url, { headers }) => {
+    if (url === registry?.[0]) {
+      assert.equal(headers.authorization, undefined);
+      return publish(url, registry[1]);
+    }
+    assert.equal(new URL(url).origin, 'https://api.github.com');
     if (url.includes('/commits/')) return Response.json({ sha: 'a'.repeat(40) });
     if (url.includes('/git/trees/')) return Response.json({ tree: manifest.slice(0, 2).map(path => ({ path, type: 'blob', mode: '100644' })) });
     if (url.includes('/contents/')) return Response.json({ content: Buffer.from(manifest[2]).toString('base64') });
-    if (url.includes('proxy.golang.org')) return Response.json({ Version: version });
-    if (url.endsWith('/releases/latest')) return ['go', 'github'].includes(type) ? Response.json({ tag_name: version, assets: type === 'github' ? [{ name: 'hello-linux-' + (process.arch === 'arm64' ? 'aarch64' : 'x86_64') + '-musl.tar.gz' }] : [] }) : new Response(null, { status: 404 });
+    if (url.endsWith('/releases/latest')) {
+      if (type === 'go') return Response.json({ tag_name: 'v1.2.3', assets: [] });
+      if (['cargo', 'github'].includes(type)) return Response.json({ tag_name: 'v1.2.3', assets: [
+        { name: `${command}_1.2.3_linux_${process.arch === 'arm64' ? 'arm64' : 'amd64'}.tar.gz` },
+      ] });
+      return new Response(null, { status: 404 });
+    }
     return Response.json({ topics: [] });
   };
   const options = { directory, home, searchPath: '', run, fetchRemote, nixRoots: [toolchain], env: { GITHUB_TOKEN: 'fixture-secret' } };
   return { directory, calls, options, version, installer: createInstaller(options) };
 }
 
-for (const type of ['npm', 'pipx', 'cargo', 'go', 'github']) test(`${type} Recipe installs only after approval and its wrapper runs with Component Requirements`, async t => {
+for (const type of ['npm', 'pipx', 'cargo', 'github']) test(`${type} Recipe installs only after approval and its wrapper runs with Component Requirements`, async t => {
   const { directory, calls, options, version, installer } = await fixture(t, type);
   const { candidates: [candidate] } = await installer.detect({ githubUrl });
   assert.equal(candidate?.recipe.backend, 'mise');
+  assert.equal(candidate.recipe.source.type, type);
+  assert.equal(candidate.recipe.binary, type === 'github' ? 'hi' : 'hello');
   const plan = await installer.plan({ action: 'install', githubUrl, recipe: candidate.recipe });
   assert.equal(plan.version, version);
   assert.equal(calls.length, 0);
@@ -74,10 +92,47 @@ for (const type of ['npm', 'pipx', 'cargo', 'go', 'github']) test(`${type} Recip
   const { env } = calls.find(([file]) => file.endsWith('/mise'))[2];
   for (const key of ['MISE_DATA_DIR', 'MISE_CONFIG_DIR', 'MISE_CACHE_DIR']) assert.ok(env[key].startsWith(directory + path.sep));
   assert.equal(env.GITHUB_TOKEN, undefined);
+  if (type === 'cargo') {
+    assert.deepEqual(receipt.recipe.requirements, ['cargo-binstall']);
+    assert.equal(env.MISE_CARGO_BINSTALL_ONLY, '1');
+    assert.equal(env.BINSTALL_STRATEGIES, 'crate-meta-data');
+  }
   assert.doesNotMatch(await readFile(wrapper, 'utf8'), /shims/);
   for (const action of ['disable', 'enable', 'uninstall']) {
     await restarted.execute((await restarted.plan({ action, componentId: receipt.id })).id);
   }
   assert.deepEqual((await restarted.snapshot()).receipts, []);
   for (const target of [wrapper, receipt.storePath]) await assert.rejects(stat(target), { code: 'ENOENT' });
+});
+
+test('registry recipes require the same published repository, version and executable', async t => {
+  for (const type of ['npm', 'pipx', 'cargo']) await t.test(type, async t => {
+    let scenario = 'verified';
+    const { installer, calls } = await fixture(t, type, (_url, data) => {
+      if (scenario === 'unpublished') return new Response(null, { status: 404 });
+      if (scenario === 'unavailable') return new Response(null, { status: 503 });
+      if (scenario === 'other repository') data = JSON.parse(JSON.stringify(data).replaceAll(githubUrl, 'https://github.com/someone/else'));
+      if (scenario === 'not installable') {
+        if (type === 'npm') data = { ...data, bin: { other: 'cli.js' } };
+        if (type === 'pipx') data = { ...data, urls: [{ yanked: true, packagetype: 'bdist_wheel' }] };
+        if (type === 'cargo') data = { version: { ...data.version, yanked: true } };
+      }
+      return Response.json(data);
+    });
+    const detected = await installer.detect({ githubUrl });
+    const recipe = detected.candidates.find(candidate => candidate.recipe.source.type === type).recipe;
+    for (scenario of ['unpublished', 'unavailable', 'other repository', 'not installable']) {
+      const { candidates, warnings } = await installer.detect({ githubUrl });
+      assert.ok(!candidates.some(candidate => candidate.recipe.source.type === type), scenario);
+      if (scenario === 'unavailable') assert.match(warnings.join(' '), /Could not verify/);
+      await assert.rejects(installer.plan({ action: 'install', githubUrl, recipe }), { code: 'INVALID_INPUT' });
+    }
+    assert.deepEqual(calls, []);
+  });
+});
+
+test('a Go module without a prebuilt release does not offer a source build', async t => {
+  const { installer, calls } = await fixture(t, 'go');
+  assert.deepEqual((await installer.detect({ githubUrl })).candidates, []);
+  assert.deepEqual(calls, []);
 });

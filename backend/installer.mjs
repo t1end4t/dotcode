@@ -588,7 +588,7 @@ export function createInstaller({ directory, home = homedir(), run = promisify(e
 
   async function detect(body, expectedCommit) {
     const value = source(body);
-    const { detection: { badges, commit: version, error }, recipes, warnings } = await github.detect(value.githubUrl, undefined, value.ref);
+    const { detection: { badges, commit: version, error }, recipes, warnings } = await github.detect(value.githubUrl, undefined, value.ref, !value.subpath);
     if (expectedCommit && version !== expectedCommit) throw new InstallerError('CONFLICT', 'Detector result changed. Start a new Install chat turn.');
     const candidates = value.subpath ? [] : recipes.map(recipe => ({ kind: 'cli', recipe, reason: `Compatible ${recipe.source.type} Recipe; prefer mise over Nix for this CLI.` }));
     if (!error && referenceBadge(badges)) return { candidates, version, warnings };
@@ -634,7 +634,8 @@ export function createInstaller({ directory, home = homedir(), run = promisify(e
     validReceipt(receipt, value, ids) {
       const { recipe, version, id } = receipt;
       const normalized = miseRecipe(value, recipe.source.type, recipe.source.package, recipe.version, recipe.binary);
-      return normalized && !value.subpath && isDeepStrictEqual(recipe, normalized) && version === normalized.version
+      const legacyCargo = normalized?.source.type === 'cargo' && isDeepStrictEqual(recipe, { ...normalized, requirements: ['cargo', 'rustc', 'gcc'] });
+      return normalized && !value.subpath && (isDeepStrictEqual(recipe, normalized) || legacyCargo) && version === normalized.version
         && receipt.name === normalized.binary && id === miseId(normalized) && !ids.has(id) && receipt.storePath === miseStorePath(id, version);
     },
     async planInstall({ value, recipe, receipts, detection, origin }) {
@@ -650,7 +651,7 @@ export function createInstaller({ directory, home = homedir(), run = promisify(e
       const { storePath, recipe, version } = receipt;
       const miseDirectory = path.join(directory, 'mise');
       // Check all installer-owned parents before invoking external tools.
-      for (const name of ['data', 'config', 'cache', 'state', 'cache/npm', 'cache/uv', 'cache/cargo', 'cache/go-build', 'cache/go-mod', 'home']) {
+      for (const name of ['data', 'config', 'cache', 'state', 'cache/npm', 'cache/uv', 'cache/cargo', 'home']) {
         const target = path.join(miseDirectory, name);
         await checkParents(path.join(target, '_'));
         await mkdir(target, { recursive: true, mode: 0o700 });
@@ -678,12 +679,29 @@ export function createInstaller({ directory, home = homedir(), run = promisify(e
         if (type === 'pipx') scopedEnv.UV_PYTHON = path.join(requirementsDir(receipt), 'python3/bin/python3');
         await run(path.join(miseOutput, 'bin/mise'), ['--no-config', 'install-into', `${type}:${name}@${version}`, tool],
           { ...options, cwd, env: scopedEnv });
-        // GitHub archives can put the executable at the extraction root rather than in bin/.
-        const binary = await resolved(path.join(tool, 'bin', receipt.name))
-          ?? (type === 'github' ? await resolved(path.join(tool, receipt.name)) : null);
-        if (!binary || !contains(tool, binary) || !isExecutable(await stat(binary))) {
-          throw new InstallerError('INVALID_SOURCE', 'mise output does not contain the selected executable CLI.');
+        const executable = async target => {
+          const binary = await resolved(target);
+          return binary && contains(tool, binary) && isExecutable(await stat(binary)) ? binary : null;
+        };
+        let binary;
+        if (type !== 'github') binary = await executable(path.join(tool, 'bin', receipt.name));
+        else if ((await optionalStat(tool))?.isDirectory()) {
+          // Include nested release layouts; never follow directory symlinks or guess between executables.
+          const matches = new Set();
+          const find = async directory => {
+            for (const entry of await readdir(directory, { withFileTypes: true })) {
+              const file = path.join(directory, entry.name);
+              if (entry.isDirectory()) await find(file);
+              else if (entry.name === receipt.name) {
+                const match = await executable(file);
+                if (match) matches.add(match);
+              }
+            }
+          };
+          await find(tool);
+          if (matches.size === 1) [binary] = matches;
         }
+        if (!binary) throw new InstallerError('INVALID_SOURCE', 'mise output must contain exactly one selected executable CLI.');
         await mkdir(path.dirname(binaryPath(receipt)));
         await symlink(path.relative(path.dirname(binaryPath(receipt)), binary), binaryPath(receipt));
       } catch (error) {
@@ -754,8 +772,8 @@ export function createInstaller({ directory, home = homedir(), run = promisify(e
 
   const kinds = new Map([['skill', skill], ['cli', cli]]);
   return { snapshot, plan, planStatus, listPlans, reject, execute, unmanaged, inventory, search: github.search, inspect: github.inspect, info: github.info, detect,
-    refreshDetection: async (card, { requireFresh = false } = {}) => {
-      if (freshDetection(card.detection)) return card;
+    refreshDetection: async (card, { requireFresh = false, force = false } = {}) => {
+      if (!force && freshDetection(card.detection)) return card;
       const { detection, latestReleaseAt } = await github.detect(card.githubUrl);
       if (detection.error) {
         if (requireFresh) throw new InstallerError('SOURCE_ERROR', detection.error);

@@ -249,8 +249,7 @@ test('Search and Detect use runnable evidence ahead of reference badges', async 
     });
     assert.deepEqual((await installer.search(githubUrl)).results[0].detection.badges, [badge]);
     const { candidates } = await installer.detect({ githubUrl });
-    assert.deepEqual(candidates.map(({ recipe }) => recipe.source.type), badge === 'Library' ? [] : badge === 'CLI'
-      ? [name.startsWith('Cargo') ? 'cargo' : 'pipx', 'nixpkgs'] : ['nixpkgs']);
+    assert.deepEqual(candidates.map(({ recipe }) => recipe.source.type), badge === 'Library' ? [] : ['nixpkgs']);
     if (badge === 'Library') assert.equal(nixpkgsReads, 0);
     if (flakePackage) await assert.rejects(installer.plan({ action: 'install', githubUrl,
       recipe: { backend: 'nix', source: { githubUrl, type: 'flake', attribute: '' } },

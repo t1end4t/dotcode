@@ -229,7 +229,7 @@ function Prototype({ catalog }: { catalog?: ReturnType<typeof useCatalog> }) {
       });
       if (response.status === 401) setPairingToken("");
       await readApiJson(response);
-      setPlanNotice(decision === "approve" ? "Skill installed." : "Plan rejected.");
+      setPlanNotice(decision === "approve" ? "Installation complete." : "Plan rejected.");
       if (decision === "approve") await catalog?.refreshCatalog();
     } catch (error) {
       setPlanError(error instanceof Error && !(error instanceof TypeError) ? error.message : "Could not reach DotCode. Check the connection and try again.");

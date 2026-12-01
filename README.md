@@ -203,13 +203,17 @@ Click **Install** on a Library Card. The Assistant proposes a versioned Plan;
 review it in **Pending Plans** and approve to install. Installed Cards show the
 version and let you enable, disable, or uninstall the Component.
 
-`POST /api/installer/detect` returns ranked Recipes: mise candidates from npm,
-PyPI, Cargo, Go, or GitHub Releases first, then the repository's default flake
-package and matching nixpkgs packages. The Detector recognizes conventional root
-manifests and Linux release archives with architecture markers. It does not
-resolve custom monorepo layouts, arbitrary Requirements, release variants, or
-CLIs that require cgo. A release binary must already work on the host; automatic
-`nix-alien` selection is not implemented yet.
+`POST /api/installer/detect` returns ranked Recipes: compatible mise candidates
+first, then the repository's default flake package and matching nixpkgs packages.
+For npm, PyPI, and Cargo, the exact published version must link back to the Card's
+repository. PyPI requires a wheel; Cargo uses `cargo-binstall` without a source
+build fallback. Go projects can use GitHub Releases or Nix; mise's Go backend is
+not offered because it compiles source.
+
+The Detector recognizes conventional root manifests and Linux release archives
+with architecture markers and a shared command name. It does not resolve custom
+monorepo layouts, arbitrary Requirements, or release variants. The release binary
+must already work on the host; automatic `nix-alien` selection belongs to #46.
 
 DotCode obtains its own pinned mise and Component Requirements from Nix. mise's
 data, config, cache, and state stay under `DOTCODE_HOME/mise`; tool files and

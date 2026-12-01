@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { posix } from 'node:path';
 import { promisify } from 'node:util';
-import { miseRecipe } from './mise.mjs';
+import { miseRecipe, validBinary } from './mise.mjs';
 
 // ponytail: recognize literal fields in conventional root manifests; use a TOML parser for workspace/dynamic fields.
 const section = (text, name) => text.split(/^\s*\[/m).find(part => part.startsWith(`${name}]`))?.split('\n').slice(1).join('\n') ?? '';
@@ -23,6 +23,44 @@ const releaseLabel = 'the latest GitHub release';
 const isRateLimit = status => status === 403 || status === 429;
 const rateLimitWarning = 'GitHub rate limit or access restriction. Wait and retry, or configure GITHUB_TOKEN.';
 const npmBinPath = file => posix.join('/', file.replace(/[\\:]/g, '/')).slice(1);
+const npmBins = pkg => typeof pkg?.bin === 'string' && typeof pkg.name === 'string' ? [[pkg.name.split('/').at(-1), pkg.bin]]
+  : pkg?.bin && typeof pkg.bin === 'object' && !Array.isArray(pkg.bin) ? Object.entries(pkg.bin) : [];
+const registryRepo = url => {
+  try { return githubRepo(url.replace(/^git\+/i, '').replace(/^git:\/\//i, 'https://').replace(/^github:/i, 'https://github.com/')); }
+  catch { return null; }
+};
+const pythonName = name => name?.toLowerCase().replace(/[-_.]+/g, '-');
+const releaseCommand = asset => asset.split(/[-_.](?:v?\d+\.\d+\.\d+|linux|x86_64|amd64|x64|aarch64|arm64)(?:[-_.]|$)/i)[0];
+const releaseBinaries = release => !release?.draft && !release?.prerelease && Array.isArray(release?.assets)
+  ? new Set(release.assets.map(asset => asset?.name).filter(releaseArchive).map(releaseCommand).filter(validBinary)) : new Set();
+
+async function registryRelease(fetchRemote, { source: { type, package: name }, version }, repo) {
+  const packageKey = encodeURIComponent(name), versionKey = encodeURIComponent(version);
+  const endpoint = {
+    npm: `https://registry.npmjs.org/${packageKey}/${versionKey}`,
+    pipx: `https://pypi.org/pypi/${packageKey}/${versionKey}/json`,
+    cargo: `https://crates.io/api/v1/crates/${packageKey}/${versionKey}`,
+  }[type];
+  // Registry evidence describes a published version. It is not a provenance attestation.
+  const response = await fetchRemote(endpoint, { headers: { accept: 'application/json', 'user-agent': 'DotCode' }, redirect: 'error', signal: AbortSignal.timeout(10000) });
+  if (response.status === 404) return null;
+  if (!response.ok) throw new Error(`Registry request failed (HTTP ${response.status}).`);
+  const data = await response.json();
+  if (type === 'npm') {
+    const url = typeof data?.repository === 'string' ? data.repository : data?.repository?.url;
+    return data?.name === name && data.version === version && registryRepo(url) === repo && data.dist?.tarball
+      ? new Set(npmBins(data).filter(([, file]) => nonempty(file)).map(([binary]) => binary)) : null;
+  }
+  if (type === 'cargo') {
+    const published = data?.version;
+    return published?.crate === name && published.num === version && published.yanked === false && registryRepo(published.repository) === repo
+      ? Array.isArray(published.bin_names) ? new Set(published.bin_names) : true : null;
+  }
+  const info = data?.info;
+  const urls = [info?.home_page, ...Object.values(info?.project_urls ?? {})];
+  return typeof info?.name === 'string' && pythonName(info.name) === pythonName(name) && info.version === version &&
+    urls.some(url => registryRepo(url) === repo) && Array.isArray(data.urls) && data.urls.some(file => file?.yanked === false && file.packagetype === 'bdist_wheel');
+}
 // ponytail: a standalone Hook repo holds only hook files, support scripts, docs and metadata; widen when real hook repos carry more.
 const hookRepoFile = /^(?:(?:hooks|\.?githooks|\.claude|\.codex|scripts|docs|\.github)\/.+|[^/]+\.md|(?:LICENSE|COPYING)[^/]*|\.[^/]+|package(?:-lock)?\.json|flake\.(?:nix|lock))$/i;
 // ponytail: recognize conventional single-package layouts; use a TOML parser for custom packaging layouts.
@@ -87,7 +125,7 @@ export function createGithub({ fetchRemote = globalThis.fetch, run = promisify(e
     if (!Array.isArray(tree?.tree) || tree.truncated) throw new Error('Cannot detect from an incomplete GitHub tree.');
     return { version: revision.sha, tree: tree.tree };
   }
-  async function detectRepo(repo, credential, topics, ref = 'HEAD', onRateLimit) {
+  async function detectRepo(repo, credential, topics, ref = 'HEAD', onRateLimit, includeRecipes = false) {
     const warnings = [];
     const probe = (promise, label) => promise.catch(error => {
       warnings.push(`Could not verify ${label}.`);
@@ -126,8 +164,12 @@ export function createGithub({ fetchRemote = globalThis.fetch, run = promisify(e
     if (detectedTopics?.some(topic => ['mcp', 'mcp-server', 'model-context-protocol'].includes(topic))) badges.push('MCP');
     const webApp = paths.has('index.html') || paths.has('public/index.html');
     const plugin = [...paths].some(file => /^\.(?:claude|codex)-plugin\/(?:plugin|marketplace)\.json$/.test(file));
-    const recipes = [];
+    let recipes = [];
     const source = { githubUrl: `https://github.com/${repo}`, ref, subpath: '' };
+    const offer = (type, name, version, binary) => {
+      const recipe = miseRecipe(source, type, name, version, binary);
+      if (recipe) recipes.push(recipe);
+    };
     let library = false, npmApp = false;
     const pkg = paths.has('package.json') ? await probe(manifest('package.json'), 'package.json') : null;
     if (pkg) {
@@ -139,11 +181,8 @@ export function createGithub({ fetchRemote = globalThis.fetch, run = promisify(e
         (builds || /^(lib|dist|build|out)\//.test(file)) && !tree.some(entry => entry.path === file));
       if ([...binPaths].some(runnable) || binDirectory && files.some(entry => entry.size !== 0 && entry.path.startsWith(`${binDirectory}/`))) {
         badges.push('npm CLI');
-        const entries = typeof pkg.bin === 'string' && typeof pkg.name === 'string' ? [[pkg.name.split('/').at(-1), pkg.bin]] : Object.entries(pkg.bin ?? {});
-        if (!pkg.private) for (const [command, target] of entries) {
-          if (!nonempty(target) || !runnable(npmBinPath(target))) continue;
-          const recipe = miseRecipe(source, 'npm', pkg.name, pkg.version, command);
-          if (recipe) recipes.push(recipe);
+        if (!pkg.private) for (const [command, target] of npmBins(pkg)) {
+          if (nonempty(target) && runnable(npmBinPath(target))) offer('npm', pkg.name, pkg.version, command);
         }
       }
       npmApp = nonempty(pkg.scripts?.start) || paths.has('server.js') || webApp && nonempty(pkg.scripts?.dev);
@@ -153,41 +192,47 @@ export function createGithub({ fetchRemote = globalThis.fetch, run = promisify(e
       npmApp ||= !library && (paths.has('index.js') || nonempty(pkg.main) && paths.has(posix.normalize(pkg.main)));
       if (pkg.dependencies?.['@modelcontextprotocol/sdk'] && !badges.includes('MCP')) badges.push('MCP');
     }
-    const offer = (type, name, version, binary) => {
-      const recipe = miseRecipe(source, type, name, version, binary);
-      if (recipe) recipes.push(recipe);
-    };
+    const releaseNames = releaseBinaries(release);
+    let [releaseBinary] = releaseNames;
     const cargo = paths.has('Cargo.toml') ? await probe(text('Cargo.toml'), 'Cargo.toml') : '';
     if (cargo) {
       const project = section(cargo, 'package');
       const name = field(project, 'name');
-      const version = field(project, 'version');
-      const binaries = [...cargo.matchAll(/^\s*\[\[bin\]\][^\S\n]*\n([^[]*)/gm)].map(match => field(match[1], 'name'));
-      if (paths.has('src/main.rs')) binaries.push(name);
-      for (const binary of new Set(binaries)) offer('cargo', name, version, binary);
+      const packageVersion = field(project, 'version');
+      const binaries = new Set([...cargo.matchAll(/^\s*\[\[bin\]\][^\S\n]*\n([^[]*)/gm)].map(match => field(match[1], 'name')).filter(validBinary));
+      if (paths.has('src/main.rs') && validBinary(name)) binaries.add(name);
+      if (binaries.size && !badges.includes('npm CLI')) badges.push('CLI');
+      // A crate-named archive may contain a differently named command, e.g. ripgrep/rg.
+      if (releaseBinary === name && binaries.size === 1) [releaseBinary] = binaries;
+      // Only offer prebuilt Cargo installs with evidence of a release for this crate version.
+      const releaseTag = release?.tag_name;
+      if (typeof releaseTag === 'string' && releaseTag.replace(/^v/, '') === packageVersion) {
+        for (const binary of binaries) if (releaseNames.has(binary) || releaseBinary === binary) offer('cargo', name, packageVersion, binary);
+      }
     }
     const python = paths.has('pyproject.toml') ? await probe(text('pyproject.toml'), 'pyproject.toml') : '';
     if (python) {
       const project = section(python, 'project');
       for (const binary of commands(section(python, 'project.scripts'))) offer('pipx', field(project, 'name'), field(project, 'version'), binary);
     }
-    const stable = release && !release.draft && !release.prerelease ? release : null;
-    if (stable && paths.has('go.mod') && [...paths].some(file => /^[^/]+\.go$|^cmd\/[^/]+\/main\.go$/.test(file) && !file.endsWith('_test.go'))) {
-      const mod = await probe(text('go.mod'), 'go.mod');
-      const module = /^module[ \t]+(github\.com\/[^\s]+)[ \t]*$/m.exec(mod ?? '')?.[1];
-      if (module && module.slice('github.com/'.length).toLowerCase().replace(/\/v(?:[2-9]|[1-9]\d+)$/, '') === repo) {
-        const mainFiles = [...paths].filter(file => /^(?:cmd\/[^/]+\/)?main\.go$/.test(file));
-        for (const file of mainFiles) {
-          const command = file === 'main.go' ? '' : file.slice(0, -'/main.go'.length);
-          offer('go', module + (command ? '/' + command : ''), stable.tag_name, command ? posix.basename(command) : repo.split('/')[1]);
-        }
-      }
+    // mise's Go backend compiles source. Use the GitHub backend for Go projects with a prebuilt release.
+    // ponytail: use the shared archive stem as a command hint. Verify it after approval; variant selection belongs to #46.
+    if (releaseNames.size === 1) offer('github', repo, release.tag_name, releaseBinary);
+    if (!badges.includes('CLI') && !badges.includes('npm CLI') && (recipes.some(recipe => recipe.source.type !== 'npm') ||
+      paths.has('go.mod') && [...paths].some(file => /^(?:cmd\/[^/]+\/)?main\.go$/.test(file)))) badges.push('CLI');
+    if (includeRecipes) {
+      const lookups = new Map();
+      recipes = (await Promise.all(recipes.map(async recipe => {
+        const { source: { type, package: name }, version, binary } = recipe;
+        if (!['npm', 'pipx', 'cargo'].includes(type)) return recipe;
+        const key = `${type}:${name}@${version}`;
+        if (!lookups.has(key)) lookups.set(key, registryRelease(fetchRemote, recipe, repo).catch(() => {
+          warnings.push(`Could not verify ${key} on its public registry.`);
+        }));
+        const published = await lookups.get(key);
+        return published === true || published instanceof Set && published.has(binary) ? recipe : null;
+      }))).filter(Boolean);
     }
-    // ponytail: release names are only a Linux/architecture signal; variant selection belongs to #46.
-    if (stable && Array.isArray(stable.assets) && stable.assets.some(asset => releaseArchive(asset?.name))) {
-      offer('github', repo, stable.tag_name, field(cargo ? section(cargo, 'package') : '', 'name') ?? repo.split('/')[1]);
-    }
-    if (recipes.some(recipe => recipe.source.type !== 'npm') && !badges.includes('npm CLI')) badges.push('CLI');
     if (!badges.length && release !== undefined) {
       if (!plugin && !npmApp && paths.has('Cargo.toml')) {
         library = paths.has('src/lib.rs') && cargoLibrary(paths, cargo ?? '');
@@ -239,7 +284,7 @@ export function createGithub({ fetchRemote = globalThis.fetch, run = promisify(e
   }
   return {
     repository: async (githubUrl, ref) => repository(githubRepo(githubUrl), await token(), ref),
-    detect: async (githubUrl, topics, ref) => detectRepo(githubRepo(githubUrl), await token(), topics, ref),
+    detect: async (githubUrl, topics, ref, includeRecipes) => detectRepo(githubRepo(githubUrl), await token(), topics, ref, undefined, includeRecipes),
     inspect: async githubUrl => inspectRepo(githubRepo(githubUrl), await token()),
     info: async githubUrl => {
       const repo = githubRepo(githubUrl);

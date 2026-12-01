@@ -205,8 +205,8 @@ export function attachApi(app, {
   const installerFailure = (res, error) => res.status(['CONFLICT', 'BUSY'].includes(error.code) ? 409 : error.code === 'NOT_FOUND' ? 404 : 400)
     .json({ error: error.message, code: error.code });
   // Callers hold the busy lock; `cards` is the Library that `card` was read from.
-  const refreshCard = async (cards, card) => {
-    const refreshed = await installer.refreshDetection(card, { requireFresh: true });
+  const refreshCard = async (cards, card, force = false) => {
+    const refreshed = await installer.refreshDetection(card, { requireFresh: true, force });
     if (refreshed !== card) await save(validateCatalog(cards.map(entry => entry === card ? refreshed : entry)), catalogPath);
     return refreshed;
   };
@@ -214,7 +214,8 @@ export function attachApi(app, {
     const cards = await loadCatalog() ?? [];
     const card = cards.find(card => card.id === id);
     if (!card) throw new InstallerError('NOT_FOUND', 'Choose a Card from the Library.');
-    return refreshCard(cards, card);
+    // Start each Install turn at current HEAD, then reject revision changes within the turn.
+    return refreshCard(cards, card, true);
   });
   // MCP clients open the link outside the DotCode page, so it needs the server origin.
   const mcpPlan = ({ id, link, ...plan }, req) => ({ planId: id, ...plan, link: (localOrigin(req) || '') + link });
@@ -260,7 +261,7 @@ export function attachApi(app, {
         const card = scope ? scope.card : cards.find(card => catalogKey(card.githubUrl) === key);
         if (!card || catalogKey(card.githubUrl) !== key) throw new InstallerError('INVALID_INPUT', 'Choose the selected Card from the Library.');
         // The Assistant's Card was saved by cardContext; persist only results read from the Library here.
-        const detected = scope ? await installer.refreshDetection(card, { requireFresh: true }) : await refreshCard(cards, card);
+        const detected = scope ? await installer.refreshDetection(card, { requireFresh: true }) : await refreshCard(cards, card, !skill);
         if (skill && !detected.detection.skillPaths.includes(subpath)) throw new InstallerError('INVALID_INPUT', 'Select a skill directory from the current Detector result.');
         // The Assistant must plan against the evidence it received, not a later revision.
         if (scope && detected !== card) throw new InstallerError('CONFLICT', 'Detector result changed. Start a new Install chat turn.');

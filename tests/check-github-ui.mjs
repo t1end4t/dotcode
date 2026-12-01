@@ -52,7 +52,8 @@ evaluate(`
       window.__chatRequests.push(request);
       if (request.installCardId) {
         const id = 'fixture-plan-' + window.__chatRequests.length;
-        const plan = { id, link: '/#plan-' + id, status: 'pending', description: 'Install review from skills/review for Codex and Claude.', version: 'a'.repeat(40), expiresAt: Date.now() + 3600000 };
+        const cli = request.installCardId === updated.id;
+        const plan = { id, link: '/#plan-' + id, status: 'pending', description: cli ? 'Install review-library via mise.' : 'Install review from skills/review for Codex and Claude.', version: cli ? '1.2.3' : 'a'.repeat(40), expiresAt: Date.now() + 3600000 };
         window.__pendingPlans.push(plan);
         return Response.json({ reply: 'Plan ready for approval.', plans: [plan] });
       }
@@ -257,10 +258,11 @@ try {
   capture('plan', ['Install opened the selected Card in chat', 'Plan details', 'Approval and rejection controls']);
   click('#plan-fixture-plan-4 button:last-child');
   command('wait', '--text', 'Plan rejected.');
-  click(install);
+  click(`${cardSelector('review-library')} .rt-primary`);
+  command('wait', '--text', 'Install review-library via mise.');
   command('wait', '--selector', '#plan-fixture-plan-5 button');
   click('#plan-fixture-plan-5 button:first-child');
-  command('wait', '--text', 'Skill installed.');
+  command('wait', '--text', 'Installation complete.');
   assert.deepEqual(evaluate('return window.__installRequests;'), [
     ['/api/installer/reject', { planId: 'fixture-plan-4' }],
     ['/api/installer/approve', { planId: 'fixture-plan-5' }],
