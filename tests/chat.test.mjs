@@ -234,6 +234,61 @@ test('Card Install of a Nix CLI plans the detected Recipe over MCP and approval 
   assert.match(await readFile(receipt.activations.cli.path, 'utf8'), /managed-by: dotcode/);
 });
 
+test('Card Install retains AppImage evidence when detecting and planning a matching nixpkgs CLI', async t => {
+  const commit = 'c'.repeat(40), nixpkgsCommit = 'e'.repeat(40);
+  const requests = [];
+  let detected;
+  const { origin, post } = await serve(t, ({ config, env }) => ({ startThread: () => ({ run: async () => {
+    const { url } = config.mcp_servers.dotcode;
+    const call = async (name, args) => {
+      const { result } = await (await fetch(url, { method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${env.DOTCODE_MCP_TOKEN}` },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }) })).json();
+      assert.ok(!result.isError, result.content[0].text);
+      return JSON.parse(result.content[0].text);
+    };
+    detected = await call('detect', { githubUrl });
+    if (detected.candidates[0]) await call('plan', { action: 'install', githubUrl, recipe: detected.candidates[0].recipe });
+    return { finalResponse: 'Plan ready for approval.' };
+  } }) }), '127.0.0.1', {
+    home: '/unused', searchPath: '',
+    run: async (program, args) => {
+      if (program === 'gh') return { stdout: '' };
+      assert.equal(program, 'nix');
+      if (args[0] === 'search') return { stdout: JSON.stringify({ 'legacyPackages.x86_64-linux.tool': {} }) };
+      if (args[0] === 'flake') return { stdout: JSON.stringify({ locked: { rev: nixpkgsCommit } }) };
+      assert.equal(args[0], 'eval', 'Planning must not build or install');
+      return { stdout: JSON.stringify(args[2] === 'nixpkgs#tool' ? { homepage: githubUrl }
+        : { mainProgram: 'tool', outputName: 'out', outputPath: '/nix/store/tool' }) };
+    },
+    fetchRemote: async url => {
+      const { pathname } = new URL(url);
+      requests.push(pathname);
+      if (pathname.includes('/commits/')) return Response.json({ sha: commit });
+      if (pathname.includes('/git/trees/')) return Response.json({ tree: [{ path: 'package.json', type: 'blob', mode: '100644' }] });
+      if (pathname.endsWith('/package.json')) return Response.json({ content: Buffer.from(JSON.stringify({ name: 'tool', exports: './index.js' })).toString('base64') });
+      if (pathname.endsWith('/releases/latest')) return Response.json({ assets: [{ name: 'tool.AppImage' }] });
+      return Response.json({ full_name: 'example/tool', name: 'Tool' });
+    },
+  });
+  const added = await fetch(origin + '/api/catalog/cards', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ githubUrl }) });
+  assert.equal(added.status, 201);
+  const { item: card } = await added.json();
+  assert.deepEqual(card.detection.badges, ['AppImage']);
+  requests.length = 0;
+  const response = await post({ message: 'Install the Tool CLI from nixpkgs.', installCardId: card.id });
+  const result = await response.json();
+  assert.equal(detected?.version, commit);
+  assert.deepEqual(detected.candidates.map(candidate => candidate.recipe.source.type), ['nixpkgs']);
+  assert.equal(response.status, 200, JSON.stringify(result));
+  const [plan] = result.plans;
+  assert.equal(plan.status, 'pending');
+  assert.equal(plan.version, nixpkgsCommit);
+  assert.match(plan.description, /nixpkgs#tool/);
+  assert.deepEqual(requests.filter(url => url.includes('/commits/')), Array(2).fill(`/repos/example/tool/commits/${commit}`));
+  assert.ok(!requests.some(url => url.includes('/releases/')), 'Use the Card’s saved release evidence');
+});
+
 test('Install guidance makes the user’s selected CLI Recipe override Detector rank', async () => {
   await answerChat({ message: 'Use nixpkgs', githubUrl, card: { githubUrl }, history: [
     { role: 'assistant', text: 'Use the repository flake or nixpkgs?' },

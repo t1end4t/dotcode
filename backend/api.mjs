@@ -238,7 +238,7 @@ export function attachApi(app, {
         const card = scope?.card;
         if (card && `https://github.com/${githubRepo(githubUrl)}` === catalogKey(card.githubUrl)) {
           if (ref !== undefined && ref !== 'HEAD') throw new InstallerError('INVALID_INPUT', 'Use the selected Card’s detected commit.');
-          return installer.detect({ githubUrl, ref }, card.detection.commit);
+          return installer.detect({ githubUrl, ref }, card.detection);
         }
         return installer.detect({ githubUrl, ref });
       }) },
@@ -269,9 +269,9 @@ export function attachApi(app, {
         if (subpath !== undefined && !detected.detection.skillPaths.includes(subpath)) throw new InstallerError('INVALID_INPUT', 'Select a skill directory from the current Detector result.');
         // The Assistant must plan against the evidence it received, not a later revision.
         if (scope && detected !== card) throw new InstallerError('CONFLICT', 'Detector result changed. Start a new Install chat turn.');
-        // The Assistant’s Nix Recipe is also checked at the same commit as its scoped detect.
+        // Check the Assistant’s Nix Recipe against the same Card evidence as its scoped detect.
         const proposal = await installer.plan({ action, githubUrl: card.githubUrl, ...(recipe ? { recipe } : { subpath }) },
-          detected.detection, 'mcp', scope?.card?.detection.commit);
+          detected.detection, 'mcp', Boolean(scope));
         scope?.planIds.add(proposal.id);
         return mcpPlan(proposal, req);
       }) },

@@ -77,7 +77,7 @@ export function createGithub({ fetchRemote = globalThis.fetch, run = promisify(e
     if (!Array.isArray(tree?.tree) || tree.truncated) throw new Error('Cannot detect from an incomplete GitHub tree.');
     return { version: revision.sha, tree: tree.tree };
   }
-  async function detectRepo(repo, credential, topics, ref = 'HEAD', onRateLimit) {
+  async function detectRepo(repo, credential, { topics, ref = 'HEAD', onRateLimit, appImage = false } = {}) {
     const warnings = [];
     const probe = (promise, label) => promise.catch(error => {
       warnings.push(`Could not verify ${label}.`);
@@ -112,7 +112,7 @@ export function createGithub({ fetchRemote = globalThis.fetch, run = promisify(e
     if (skillPaths.length) badges.push('Skill');
     const flakeCli = paths.has('flake.nix') && await probe(probeFlakeCli(repo, version), 'a default package in the repository flake');
     if (flakeCli === true) badges.push('Nix flake');
-    if (Array.isArray(release?.assets) && release.assets.some(asset => /\.appimage$/i.test(asset?.name))) badges.push('AppImage');
+    if (appImage || (Array.isArray(release?.assets) && release.assets.some(asset => /\.appimage$/i.test(asset?.name)))) badges.push('AppImage');
     if (detectedTopics?.some(topic => ['mcp', 'mcp-server', 'model-context-protocol'].includes(topic))) badges.push('MCP');
     const webApp = paths.has('index.html') || paths.has('public/index.html');
     const plugin = [...paths].some(file => /^\.(?:claude|codex)-plugin\/(?:plugin|marketplace)\.json$/.test(file));
@@ -165,7 +165,7 @@ export function createGithub({ fetchRemote = globalThis.fetch, run = promisify(e
     const topics = repoTopics(metadata);
     let result;
     try {
-      const { detection, latestReleaseAt } = await detectRepo(repo, credential, topics, 'HEAD', onRateLimit);
+      const { detection, latestReleaseAt } = await detectRepo(repo, credential, { topics, onRateLimit });
       result = { detection, latestReleaseAt };
     }
     catch (error) {
@@ -186,7 +186,7 @@ export function createGithub({ fetchRemote = globalThis.fetch, run = promisify(e
   }
   return {
     repository: async (githubUrl, ref) => repository(githubRepo(githubUrl), await token(), ref),
-    detect: async (githubUrl, topics, ref) => detectRepo(githubRepo(githubUrl), await token(), topics, ref),
+    detect: async (githubUrl, options) => detectRepo(githubRepo(githubUrl), await token(), options),
     inspect: async githubUrl => inspectRepo(githubRepo(githubUrl), await token()),
     info: async githubUrl => {
       const repo = githubRepo(githubUrl);
