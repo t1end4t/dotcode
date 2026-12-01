@@ -223,6 +223,24 @@ test('a shared Receipt file keeps the Store and Activation rules for each Kind',
   }
 });
 
+test('an MCP Plan installs a detected Nix CLI only after approval and rejects mixed or foreign Recipes', async t => {
+  const { installer, home, calls } = await fixture(t, { flake: false });
+  const { candidates: [{ recipe }] } = await installer.detect({ githubUrl });
+  for (const body of [
+    { action: 'install', githubUrl, recipe, subpath: '' },
+    { action: 'install', githubUrl, recipe: { ...recipe, backend: 'files' } },
+    { action: 'install', githubUrl: 'https://github.com/example/other', recipe },
+    { action: 'uninstall', recipe },
+  ]) await assert.rejects(installer.plan(body, undefined, 'mcp'), { code: 'INVALID_INPUT' });
+  const plan = await installer.plan({ action: 'install', githubUrl, recipe }, undefined, 'mcp');
+  assert.equal(plan.description, `Install CLI hello from nixpkgs#hello as ${path.join(home, '.local/bin/hello')}.`);
+  assert.equal(plan.version, nixpkgsRevision);
+  assert.ok(!calls.some(([, args]) => args[0] === 'build'));
+  await assert.rejects(installer.execute(plan.id), { code: 'INVALID_PLAN' });
+  await installer.execute(plan.id, 'mcp');
+  assert.equal((await installer.snapshot()).receipts[0].status, 'enabled');
+});
+
 test('nixpkgs install pins its revision and all external commands stay within the Nix and GitHub boundaries', async t => {
   const { installer, install, calls } = await fixture(t, { flake: false });
   await install('nixpkgs');

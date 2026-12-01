@@ -205,6 +205,11 @@ the repository. Variant selection is not implemented yet.
 Discovery failures are returned in `warnings`; a failed nixpkgs lookup does
 not prevent installing a detected flake.
 
+On a Card with the Nix flake badge, **Install** asks the Assistant, which runs
+`detect` and proposes a Plan with the top-ranked `recipe` through the MCP `plan`
+tool. After you approve it, the Card shows the CLI's Nix source, pinned
+version, status, wrapper path, a PATH switch (enable/disable) and **Uninstall**.
+
 Pass the chosen `recipe`, the same `githubUrl`, and `action: "install"` to
 `POST /api/installer/plan`, then pass the returned `id` as `planId` to
 `POST /api/installer/execute`. The Card must already be in the Library.

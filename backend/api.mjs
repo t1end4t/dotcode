@@ -241,15 +241,17 @@ export function attachApi(app, {
     { name: 'list_unmanaged', description: 'List Unmanaged CLIs, skills, subagents, plugins, user units and older apps with name and port conflict warnings. Display only.',
       inputSchema: { type: 'object', properties: {} },
       call: whenIdle(() => installer.unmanaged()) },
-    { name: 'plan', readOnlyHint: false, description: 'Propose installing a detected skill from a Library Card. Returns a Plan for the user to approve; does not install anything.',
+    { name: 'plan', readOnlyHint: false, description: 'Propose installing a detected skill (subpath) or Nix CLI (recipe) from a Library Card. Returns a Plan for the user to approve; does not install anything.',
       inputSchema: { type: 'object', additionalProperties: false, properties: {
         action: { type: 'string', enum: ['install'] }, githubUrl: githubUrlSchema,
         subpath: { type: 'string', description: 'Skill directory from Detector skillPaths. Use an empty string for a root skill.' },
-      }, required: ['action', 'githubUrl', 'subpath'] },
+        recipe: { type: 'object', description: 'A CLI Recipe exactly as returned in detect candidates[].recipe. Omit subpath.' },
+      }, required: ['action', 'githubUrl'] },
       call: exclusive(async (args, scope, req) => {
-        const { action, githubUrl, subpath } = args;
-        if (action !== 'install' || typeof subpath !== 'string' || Object.keys(args).some(key => !['action', 'githubUrl', 'subpath'].includes(key))) {
-          throw new InstallerError('INVALID_INPUT', 'Select a detected skill directory for an install Plan.');
+        const { action, githubUrl, subpath, recipe } = args;
+        if (action !== 'install' || (recipe === undefined) === (subpath === undefined) || (subpath !== undefined && typeof subpath !== 'string') ||
+            Object.keys(args).some(key => !['action', 'githubUrl', 'subpath', 'recipe'].includes(key))) {
+          throw new InstallerError('INVALID_INPUT', 'Select a detected skill directory or CLI Recipe for an install Plan.');
         }
         const key = `https://github.com/${githubRepo(githubUrl)}`;
         const cards = scope ? [] : await loadCatalog() ?? [];
@@ -257,10 +259,11 @@ export function attachApi(app, {
         if (!card || catalogKey(card.githubUrl) !== key) throw new InstallerError('INVALID_INPUT', 'Choose the selected Card from the Library.');
         // The Assistant's Card was saved by cardContext; persist only results read from the Library here.
         const detected = scope ? await installer.refreshDetection(card, { requireFresh: true }) : await refreshCard(cards, card);
-        if (!detected.detection.skillPaths.includes(subpath)) throw new InstallerError('INVALID_INPUT', 'Select a skill directory from the current Detector result.');
+        if (subpath !== undefined && !detected.detection.skillPaths.includes(subpath)) throw new InstallerError('INVALID_INPUT', 'Select a skill directory from the current Detector result.');
         // The Assistant must plan against the evidence it received, not a later revision.
         if (scope && detected !== card) throw new InstallerError('CONFLICT', 'Detector result changed. Start a new Install chat turn.');
-        const proposal = await installer.plan({ action, githubUrl: card.githubUrl, subpath }, detected.detection, 'mcp');
+        // The installer re-runs the Nix Detector and accepts only a current candidate Recipe.
+        const proposal = await installer.plan({ action, githubUrl: card.githubUrl, ...(recipe ? { recipe } : { subpath }) }, detected.detection, 'mcp');
         scope?.planIds.add(proposal.id);
         return mcpPlan(proposal, req);
       }) },

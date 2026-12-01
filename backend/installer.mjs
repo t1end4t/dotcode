@@ -304,8 +304,9 @@ export function createInstaller({ directory, home = homedir(), run = promisify(e
 
   async function plan(body, detection, origin = 'ui') {
     if (!body || !['install', 'enable', 'disable', 'uninstall'].includes(body.action)) throw new InstallerError('INVALID_INPUT', 'Invalid installer action.');
-    if (origin === 'mcp' && (body.action !== 'install' || body.recipe || typeof body.subpath !== 'string')) {
-      throw new InstallerError('INVALID_INPUT', 'Choose a skill directory for an install Plan.');
+    // MCP proposes either a skill directory or a detected Nix CLI Recipe, never both.
+    if (origin === 'mcp' && (body.action !== 'install' || (body.recipe ? body.recipe.backend !== 'nix' || body.subpath !== undefined : typeof body.subpath !== 'string'))) {
+      throw new InstallerError('INVALID_INPUT', 'Choose a skill directory or a detected Nix CLI Recipe for an install Plan.');
     }
     const saved = await state();
     let receipt, kind, activationKey;
@@ -328,10 +329,10 @@ export function createInstaller({ directory, home = homedir(), run = promisify(e
     if (body.action === 'install' && receipt.kind === 'cli') await checkCliShadow(receipt, saved.receipts);
     await checkStore(receipt, kind, body.action === 'install');
     const id = randomUUID();
-    const { githubUrl, subpath } = receipt.recipe.source;
-    const description = origin === 'mcp'
-      ? `Install ${receipt.name} from ${githubUrl} (${subpath || 'repository root'}) for Codex and Claude.`
-      : `${body.action} ${receipt.name}`;
+    const { githubUrl, subpath, type, attribute } = receipt.recipe.source;
+    const description = origin !== 'mcp' ? `${body.action} ${receipt.name}`
+      : receipt.kind === 'cli' ? `Install CLI ${receipt.name} from ${type === 'flake' ? `the ${githubUrl} flake` : `nixpkgs#${attribute}`} as ${receipt.activations.cli.path}.`
+      : `Install ${receipt.name} from ${githubUrl} (${subpath || 'repository root'}) for Codex and Claude.`;
     const proposal = { id, link: `/#plan-${id}`, source: origin, status: 'pending', action: body.action, description,
       componentId: receipt.id, version: receipt.version, expiresAt: now() + planLifetime[origin] };
     // ponytail: keep recent statuses in memory; add persistence only if Plans must survive restarts.

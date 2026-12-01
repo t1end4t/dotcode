@@ -13,19 +13,28 @@ export type SkillReceipt = {
   activations: Record<'codex' | 'claude', { path: string; enabled: boolean }>;
 };
 
-export function mergeInstallerReceipts(items: ManageableItem[], receipts: SkillReceipt[]): ManageableItem[] {
+export type CliReceipt = Omit<SkillReceipt, 'kind' | 'recipe' | 'activations'> & {
+  kind: 'cli';
+  recipe: { backend: 'nix'; binary: string; source: { githubUrl: string; subpath: string; ref: string; type: 'flake' | 'nixpkgs'; attribute: string } };
+  activations: { cli: { path: string; enabled: boolean } };
+  needsPath?: boolean;
+};
+
+export type Receipt = SkillReceipt | CliReceipt;
+
+export function mergeInstallerReceipts(items: ManageableItem[], receipts: Receipt[]): ManageableItem[] {
   const key = (url: string) => url.replace(/\/$/, '').replace(/\.git$/, '').toLowerCase();
   return items.map(item => {
-    const installedSkills = receipts.filter(receipt => receipt.kind === 'skill' && key(receipt.recipe.source.githubUrl) === key(item.githubUrl));
-    return { ...item, installedSkills, ...(installedSkills.length ? { installed: true, currentVersion: installedSkills[0].version.slice(0, 12), hasUpdate: false, updateStatus: undefined } : {}) };
+    const installedComponents = receipts.filter(receipt => key(receipt.recipe.source.githubUrl) === key(item.githubUrl));
+    return { ...item, installedComponents, ...(installedComponents.length ? { installed: true, currentVersion: installedComponents[0].version.slice(0, 12), hasUpdate: false, updateStatus: undefined } : {}) };
   });
 }
 
 export function installationStatus(item: ManageableItem) {
   if (!item.installed) return 'Not installed';
-  if (!item.installedSkills?.length) return 'Installed · Unmanaged';
-  if (item.installedSkills.some(receipt => receipt.status === 'conflict')) return 'Installed · Conflict';
-  return item.installedSkills.some(receipt => receipt.status === 'enabled') ? 'Installed · Enabled' : 'Installed · Disabled';
+  if (!item.installedComponents?.length) return 'Installed · Unmanaged';
+  if (item.installedComponents.some(receipt => receipt.status === 'conflict')) return 'Installed · Conflict';
+  return item.installedComponents.some(receipt => receipt.status === 'enabled') ? 'Installed · Enabled' : 'Installed · Disabled';
 }
 
 export async function executeInstallerAction(body: Record<string, unknown>) {
@@ -39,10 +48,10 @@ export async function executeInstallerAction(body: Record<string, unknown>) {
   return post('execute', { planId: plan.id });
 }
 
-export function SkillControls({ item, onChanged, onInstall, installDisabled }: { item: ManageableItem; onChanged: () => Promise<void>; onInstall: () => void; installDisabled?: boolean }) {
+export function InstallerControls({ item, onChanged, onInstall, installDisabled }: { item: ManageableItem; onChanged: () => Promise<void>; onInstall: () => void; installDisabled?: boolean }) {
   const [working, setWorking] = useState(false);
   const [error, setError] = useState('');
-  const receipts = item.installedSkills ?? [];
+  const receipts = item.installedComponents ?? [];
   const apply = async (body: Record<string, unknown>) => {
     if (working) return;
     setWorking(true);
@@ -55,7 +64,18 @@ export function SkillControls({ item, onChanged, onInstall, installDisabled }: {
     } finally { setWorking(false); }
   };
   return <div className="skill-controls flex flex-col gap-2" onClick={event => event.stopPropagation()} aria-busy={working}>
-    {receipts.length ? receipts.map(receipt => <div key={receipt.id} className="flex flex-wrap items-center gap-2">
+    {receipts.length ? receipts.map(receipt => receipt.kind === 'cli' ? <div key={receipt.id} className="flex flex-wrap items-center gap-2">
+      <span className="text-xs">CLI {receipt.name} · {receipt.recipe.source.type === 'flake' ? 'repository flake' : `nixpkgs#${receipt.recipe.source.attribute}`}</span>
+      <code className="text-xs">{receipt.activations.cli.path}</code>
+      {/* One wrapper per CLI: the switch adds or removes DotCode's own wrapper; the Nix out-link stays. */}
+      <button type="button" role="switch" aria-label={`Enable ${receipt.name} on PATH`} aria-checked={receipt.activations.cli.enabled}
+        disabled={working || receipt.status === 'conflict'} className="rt-button" onClick={() => void apply({ action: receipt.activations.cli.enabled ? 'disable' : 'enable', componentId: receipt.id })}>
+        PATH: {receipt.activations.cli.enabled ? 'On' : 'Off'}
+      </button>
+      <button type="button" disabled={working} className="rt-button" onClick={() => void apply({ action: 'uninstall', componentId: receipt.id })}>Uninstall</button>
+      {receipt.needsPath && <p className="text-xs">Add {receipt.activations.cli.path.slice(0, receipt.activations.cli.path.lastIndexOf('/'))} to PATH to run {receipt.name}.</p>}
+      {receipt.error && <p role="alert" className="text-xs text-(--ctp-red)">{receipt.error}</p>}
+    </div> : <div key={receipt.id} className="flex flex-wrap items-center gap-2">
       <span className="text-xs">{receipt.name}</span>
       {(['codex', 'claude'] as const).map(agent => <button key={agent} type="button" role="switch"
         aria-label={`Enable ${receipt.name} for ${agent === 'codex' ? 'Codex' : 'Claude'}`} aria-checked={receipt.activations[agent].enabled}

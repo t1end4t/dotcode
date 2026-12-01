@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { chmod, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { createServer as createTcpServer } from 'node:net';
 import { once } from 'node:events';
@@ -163,6 +163,64 @@ test('Card Install hands fresh server-owned context to Codex and only proposes a
   assert.equal((await send('/api/installer/approve', { planId: proposal.planId }, await assistantToken())).status, 400);
   assert.deepEqual(await (await fetch(origin + '/api/installer')).json(), { receipts: [] });
   await assert.rejects(stat(path.join(directory, 'store')), { code: 'ENOENT' });
+});
+
+test('Card Install of a Nix CLI plans the detected Recipe over MCP and approval adds the Receipt to the Card', async t => {
+  const clock = Date.parse('2026-11-21T12:00:00Z');
+  const commit = 'c'.repeat(40);
+  const root = await mkdtemp(path.join(tmpdir(), 'dotcode-chat-nix-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const home = path.join(root, 'home');
+  const output = path.join(root, 'nix-store/tool-1.0');
+  const card = { id: 'example--tool', name: 'Tool', repo: 'example/tool', githubUrl, category: 'Developer tools', categoryLabel: 'Developer tools',
+    description: 'A CLI', primaryLanguage: 'Rust', tags: [], defaultInstallCommand: '', customCommand: '', customNotes: '',
+    detection: { checkedAt: new Date(clock).toISOString(), commit, badges: ['Nix flake'], skillPaths: [] } };
+  let proposal;
+  const { directory, origin, post, assistantToken } = await serve(t, ({ config, env }) => ({ startThread: () => ({ run: async () => {
+    assert.match(config.developer_instructions, /Nix flake.*detect/);
+    const { url } = config.mcp_servers.dotcode;
+    const call = async (name, args) => {
+      const { result } = await (await fetch(url, { method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${env.DOTCODE_MCP_TOKEN}` },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }) })).json();
+      assert.ok(!result.isError, result.content[0].text);
+      return JSON.parse(result.content[0].text);
+    };
+    const { candidates: [{ recipe }] } = await call('detect', { githubUrl });
+    proposal = await call('plan', { action: 'install', githubUrl, recipe });
+    return { finalResponse: 'Plan ready for approval.' };
+  } }) }), '127.0.0.1', {
+    home, now: () => clock, searchPath: path.join(home, '.local/bin'),
+    run: async (program, args) => {
+      if (program === 'gh') return { stdout: '' };
+      assert.equal(program, 'nix');
+      if (args[0] === 'search') return { stdout: '{}' };
+      if (args[0] === 'eval') return { stdout: JSON.stringify({ mainProgram: 'tool', pname: 'tool', outputName: 'out', outputPath: output }) };
+      assert.equal(args[0], 'build');
+      await mkdir(path.join(output, 'bin'), { recursive: true });
+      await writeFile(path.join(output, 'bin/tool'), '#!/bin/sh\n', { mode: 0o755 });
+      await symlink(output, args[args.indexOf('--out-link') + 1]);
+      return { stdout: '' };
+    },
+    fetchRemote: async url => {
+      if (url.includes('/commits/')) return Response.json({ sha: commit });
+      if (url.includes('/git/trees/')) return Response.json({ tree: [{ path: 'flake.nix', type: 'blob', mode: '100644' }] });
+      if (url.endsWith('/releases/latest')) return new Response(null, { status: 404 });
+      return Response.json({ full_name: card.repo });
+    },
+  });
+  await writeFile(path.join(directory, 'catalog.json'), JSON.stringify([card]));
+  const response = await post({ message: 'Install Tool.', installCardId: card.id });
+  assert.equal(response.status, 200);
+  assert.equal((await response.json()).plans[0].id, proposal.planId);
+  assert.equal(proposal.description, `Install CLI tool from the ${githubUrl} flake as ${path.join(home, '.local/bin/tool')}.`);
+  assert.deepEqual(await (await fetch(origin + '/api/installer')).json(), { receipts: [] });
+  const approval = await fetch(origin + '/api/installer/approve', { method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${await assistantToken()}` }, body: JSON.stringify({ planId: proposal.planId }) });
+  assert.equal(approval.status, 200);
+  const { receipts: [receipt] } = await (await fetch(origin + '/api/installer')).json();
+  assert.deepEqual([receipt.kind, receipt.name, receipt.version, receipt.status], ['cli', 'tool', commit, 'enabled']);
+  assert.match(await readFile(receipt.activations.cli.path, 'utf8'), /managed-by: dotcode/);
 });
 
 test('an external MCP Plan saves the refreshed Detector result and links to the running UI', async t => {
