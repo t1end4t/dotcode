@@ -165,6 +165,47 @@ test('Card Install hands fresh server-owned context to Codex and only proposes a
   await assert.rejects(stat(path.join(directory, 'store')), { code: 'ENOENT' });
 });
 
+test('an unclear Install asks with choices, and the answer finalizes a Plan in the same Card context', async t => {
+  const card = { id: 'example--tool', name: 'Tool', repo: 'example/tool', githubUrl, category: 'Skills', categoryLabel: 'Skills',
+    description: '', primaryLanguage: 'Markdown', tags: [], defaultInstallCommand: '', customCommand: '', customNotes: '',
+    detection: { checkedAt: new Date().toISOString(), commit: 'a'.repeat(40), badges: ['Skill'], skillPaths: ['skills/review', 'skills/lint'] } };
+  const choices = [{ label: 'Review', description: 'Reviews diffs before merge.' }, { label: 'Lint', description: 'Fixes style on save.' }];
+  const turns = [];
+  const { directory, post } = await serve(t, ({ config, env }) => ({ startThread: () => ({ run: async (input, { outputSchema }) => {
+    const prompt = JSON.parse(input);
+    turns.push(prompt);
+    assert.deepEqual(prompt.card, card, 'every turn carries the same Card');
+    assert.match(config.developer_instructions, /multiple.*not.*reason to ask|not ask.*only because/i);
+    assert.deepEqual(outputSchema.required, ['reply', 'choices']);
+    if (turns.length === 1) return { finalResponse: JSON.stringify({ reply: 'Which skill do you need?', choices }) };
+    const { url, enabled_tools } = config.mcp_servers.dotcode;
+    assert.ok(enabled_tools.includes('plan') && !enabled_tools.some(name => /approve|install|execute/.test(name)));
+    const { result } = await (await fetch(url, { method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${env.DOTCODE_MCP_TOKEN}` },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'plan', arguments: { action: 'install', githubUrl, subpath: 'skills/review' } } }),
+    })).json();
+    assert.ok(!result.isError, result.content[0].text);
+    return { finalResponse: JSON.stringify({ reply: 'Plan ready for your approval.', choices: [] }) };
+  } }) }), '127.0.0.1', { run: async () => { throw new Error('Answering must not install'); } });
+  await writeFile(path.join(directory, 'catalog.json'), JSON.stringify([card]));
+  const asked = await post({ message: 'Install Tool.', installCardId: card.id });
+  assert.equal(asked.status, 200);
+  assert.deepEqual(await asked.json(), { reply: 'Which skill do you need?', choices, plans: [] });
+  for (const answer of ['Review', 'the one that reviews diffs']) {
+    const response = await post({ message: answer, installCardId: card.id, history: [
+      { role: 'user', text: 'Install Tool.' }, { role: 'assistant', text: 'Which skill do you need?' }] });
+    assert.equal(response.status, 200);
+    const body = await response.json();
+    assert.equal(body.reply, 'Plan ready for your approval.');
+    assert.equal(body.choices, undefined);
+    assert.equal(body.plans.length, 1);
+    assert.equal(body.plans[0].status, 'pending');
+  }
+  assert.equal(turns[1].message, 'Review');
+  assert.equal(turns[1].history.at(-1).text, 'Which skill do you need?');
+  await assert.rejects(stat(path.join(directory, 'store')), { code: 'ENOENT' });
+});
+
 test('an external MCP Plan saves the refreshed Detector result and links to the running UI', async t => {
   const card = { id: 'example--tool', name: 'Tool', repo: 'example/tool', githubUrl, category: 'Skills', categoryLabel: 'Skills',
     description: '', primaryLanguage: 'Markdown', tags: [], defaultInstallCommand: '', customCommand: '', customNotes: '',
