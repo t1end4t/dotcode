@@ -34,6 +34,8 @@ const hasHook = (manifest, codex) => Object.values(manifest?.hooks ?? {}).some(g
     return field && (!codex || handler.type === 'command') && nonempty(handler[field]);
   })));
 export const referenceBadge = badges => badges?.length === 1 && ['Hook', 'Library'].includes(badges[0]) ? badges[0] : undefined;
+// Older catalog entries mixed browser imports with Detector results. Refresh entries without this marker before using them.
+export const detectorSource = 'github-detector';
 
 export const githubKey = url => url.replace(/\/$/, '').replace(/\.git$/i, '').toLowerCase();
 
@@ -154,7 +156,7 @@ export function createGithub({ fetchRemote = globalThis.fetch, run = promisify(e
     if (flakeCli === 'candidate' && !badges.includes('Library')) badges.push('Nix flake');
     const error = warnings.join(' ');
     // ponytail: badges describe repository signals; ranked Recipes belong to each Backend's follow-up issue.
-    return { detection: { checkedAt: new Date(now()).toISOString(), commit: version, badges: badges.length ? badges : ['Unknown'], skillPaths, ...(error && { error }) }, latestReleaseAt: releaseDate(release), warnings };
+    return { detection: { source: detectorSource, checkedAt: new Date(now()).toISOString(), commit: version, badges: badges.length ? badges : ['Unknown'], skillPaths, ...(error && { error }) }, latestReleaseAt: releaseDate(release), warnings };
   }
   async function inspectRepo(repo, credential, onRateLimit) {
     const metadata = await request(`/repos/${repo}`, credential);

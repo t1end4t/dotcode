@@ -1,4 +1,4 @@
-import { createGithub, githubKey, referenceBadge } from './github.mjs';
+import { createGithub, detectorSource, githubKey, referenceBadge } from './github.mjs';
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
@@ -279,7 +279,11 @@ export function createInstaller({ directory, home = homedir(), run = promisify(e
     return { items, warnings };
   }
 
-  const freshDetection = detection => detection && !detection.error && now() - Date.parse(detection.checkedAt) >= 0 && now() - Date.parse(detection.checkedAt) <= 24 * 60 * 60 * 1000;
+  const freshDetection = detection => detection?.source === detectorSource && !detection.error && /^[\da-f]{40}$/.test(detection.commit)
+    && now() - Date.parse(detection.checkedAt) >= 0 && now() - Date.parse(detection.checkedAt) <= 24 * 60 * 60 * 1000;
+  const requirePinnedDetection = detection => {
+    if (!freshDetection(detection)) throw new InstallerError('CONFLICT', 'Detector result expired. Start a new Install chat turn.');
+  };
 
   const planLifetime = { ui: 15 * 60_000, mcp: 60 * 60_000 };
   function planRecord(id) {
@@ -315,6 +319,10 @@ export function createInstaller({ directory, home = homedir(), run = promisify(e
       const backend = body.recipe ? body.recipe.backend : 'files';
       kind = kinds.get(legacyInstallKinds.get(backend));
       if (!kind) throw new InstallerError('INVALID_INPUT', 'Unsupported Backend.');
+      if (pinDetection) {
+        requirePinnedDetection(detection);
+        if (value.ref !== 'HEAD') throw new InstallerError('INVALID_INPUT', 'Use the selected Card’s detected commit.');
+      }
       receipt = await kind.planInstall({ value, recipe: body.recipe, detection, receipts: saved.receipts, pinDetection });
       await checkUnmanagedInstall(value, receipt.kind, saved.receipts, receipt.id);
     } else {
@@ -455,8 +463,8 @@ export function createInstaller({ directory, home = homedir(), run = promisify(e
   const skillStorePath = (id, version, outputName) => storeVersionPath('store/skills', id, version, outputName);
   const skillActivationPath = (agent, name) => path.join(home, agent === 'codex' ? '.agents' : '.claude', 'skills', name);
 
-  async function detectSkill(value, detection) {
-    if (value.ref === 'HEAD' && freshDetection(detection)) {
+  async function detectSkill(value, detection, pinDetection) {
+    if (value.ref === 'HEAD' && (pinDetection || freshDetection(detection))) {
       if (!detection.skillPaths.includes(value.subpath)) throw new InstallerError('NOT_SKILL', 'No SKILL.md or skill.md in that directory.');
       return detection.commit;
     }
@@ -511,11 +519,11 @@ export function createInstaller({ directory, home = homedir(), run = promisify(e
       return receipt.recipe.backend === skill.backend && validReceiptIdentity(receipt, skillId(value), ids)
         && receipt.storePath === skillStorePath(receipt.id, receipt.version, receipt.outputName) && validActivation;
     },
-    async planInstall({ value, detection, receipts }) {
+    async planInstall({ value, detection, receipts, pinDetection }) {
       const id = availableId(receipts, skillId(value));
       const name = value.subpath.split('/').at(-1) || value.githubUrl.split('/').at(-1);
       if (!/^[\w.-]{1,100}$/.test(name)) throw new InstallerError('INVALID_INPUT', 'Skill directory name is too long.');
-      const version = await detectSkill(value, detection);
+      const version = await detectSkill(value, detection, pinDetection);
       const activations = Object.fromEntries(agentNames.map(agent => [agent, { path: skillActivationPath(agent, name) }]));
       return { id, name, kind: 'skill', recipe: { backend: skill.backend, source: value }, version, storePath: skillStorePath(id, version), installedAt: new Date(now()).toISOString(), activations };
     },
@@ -581,6 +589,7 @@ export function createInstaller({ directory, home = homedir(), run = promisify(e
 
   async function detect(body, cardDetection) {
     const value = source(body);
+    if (cardDetection) requirePinnedDetection(cardDetection);
     const commit = cardDetection?.commit;
     const { detection: { badges, commit: version, error }, warnings } = await github.detect(value.githubUrl, {
       ref: commit ?? value.ref,

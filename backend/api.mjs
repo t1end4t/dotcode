@@ -6,13 +6,13 @@ import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import express from 'express';
 import { createInstaller, InstallerError } from './installer.mjs';
-import { githubKey as catalogKey, githubRepo } from './github.mjs';
+import { detectorSource, githubKey as catalogKey, githubRepo } from './github.mjs';
 import { attachMcp, fileBearer, hasBearer, newBearer } from './mcp.mjs';
 import { answerChat } from './chat.mjs';
 
 const textFields = ['name', 'githubUrl', 'action', 'location', 'method', 'configurationNotes', 'version'];
 const catalogFields = ['id', 'name', 'repo', 'githubUrl', 'category', 'categoryLabel', 'description', 'primaryLanguage', 'defaultInstallCommand', 'customNotes', 'customCommand'];
-function validateCatalog(items) {
+function validateCatalog(items, { imported = false } = {}) {
   if (!Array.isArray(items) || items.length > 200 || !items.every(item => item &&
       catalogFields.every(field => typeof item[field] === 'string' && item[field].length <= 16000) && item.id.trim() && item.name.trim() &&
       item.category.trim() && item.category.length <= 80 && /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/?$/.test(item.githubUrl) &&
@@ -21,7 +21,7 @@ function validateCatalog(items) {
       (item.iconUrl === undefined || typeof item.iconUrl === 'string' && item.iconUrl.length <= 2048 && /^https:\/\/(?:avatars|raw)\.githubusercontent\.com\//.test(item.iconUrl)) &&
       (item.stars === undefined || Number.isSafeInteger(item.stars) && item.stars >= 0) &&
       (item.latestReleaseAt == null || typeof item.latestReleaseAt === 'string' && Number.isFinite(Date.parse(item.latestReleaseAt))) &&
-      (item.detection === undefined || item.detection &&
+      (imported || item.detection === undefined || item.detection &&
         typeof item.detection.checkedAt === 'string' && Number.isFinite(Date.parse(item.detection.checkedAt)) &&
         (item.detection.error === undefined || typeof item.detection.error === 'string' && item.detection.error.length > 0 && item.detection.error.length <= 1000) &&
         (/^[a-f\d]{40}$/.test(item.detection.commit) || item.detection.commit === null && item.detection.error && item.detection.skillPaths?.length === 0) &&
@@ -30,7 +30,10 @@ function validateCatalog(items) {
       new Set(items.map(item => item.id)).size !== items.length ||
       new Set(items.map(item => catalogKey(item.githubUrl))).size !== items.length) throw new Error('Invalid catalog. File unchanged.');
   return items.map(item => ({ ...Object.fromEntries([...catalogFields, 'stars', 'latestReleaseAt', 'kind', 'iconUrl'].filter(field => item[field] !== undefined).map(field => [field, item[field]])), tags: item.tags,
-    ...(item.detection && { detection: { checkedAt: item.detection.checkedAt, commit: item.detection.commit, badges: item.detection.badges, skillPaths: item.detection.skillPaths, ...(item.detection.error && { error: item.detection.error }) } }),
+    ...(!imported && item.detection && { detection: {
+      ...(item.detection.source === detectorSource && { source: detectorSource }),
+      checkedAt: item.detection.checkedAt, commit: item.detection.commit, badges: item.detection.badges, skillPaths: item.detection.skillPaths, ...(item.detection.error && { error: item.detection.error }),
+    } }),
   }));
 }
 
@@ -216,6 +219,14 @@ export function attachApi(app, {
     if (!card) throw new InstallerError('NOT_FOUND', 'Choose a Card from the Library.');
     return refreshCard(cards, card);
   });
+  // The busy lock keeps Library writes out while a scoped tool uses the current Card.
+  const currentScopedCard = (cards, captured) => {
+    const current = cards.find(card => card.id === captured.id && catalogKey(card.githubUrl) === catalogKey(captured.githubUrl));
+    if (!current || !isDeepStrictEqual(current.detection, captured.detection)) {
+      throw new InstallerError('CONFLICT', 'Detector result changed. Start a new Install chat turn.');
+    }
+    return current;
+  };
   // MCP clients open the link outside the DotCode page, so it needs the server origin.
   const mcpPlan = ({ id, link, ...plan }, req) => ({ planId: id, ...plan, link: (localOrigin(req) || '') + link });
   // Opt in by name on both sides of MCP so the Assistant bearer cannot reach other tools.
@@ -234,11 +245,12 @@ export function attachApi(app, {
       } },
     { name: 'detect', description: 'Run the Detector on a repository and return ranked candidate Recipes. Does not install anything.',
       inputSchema: { type: 'object', properties: { githubUrl: githubUrlSchema, ref: { type: 'string' } }, required: ['githubUrl'] },
-      call: exclusive(({ githubUrl, ref }, scope) => {
+      call: exclusive(async ({ githubUrl, ref }, scope) => {
         const card = scope?.card;
         if (card && `https://github.com/${githubRepo(githubUrl)}` === catalogKey(card.githubUrl)) {
           if (ref !== undefined && ref !== 'HEAD') throw new InstallerError('INVALID_INPUT', 'Use the selected Card’s detected commit.');
-          return installer.detect({ githubUrl, ref }, card.detection);
+          const current = currentScopedCard(await loadCatalog() ?? [], card);
+          return installer.detect({ githubUrl, ref }, current.detection);
         }
         return installer.detect({ githubUrl, ref });
       }) },
@@ -261,15 +273,12 @@ export function attachApi(app, {
           throw new InstallerError('INVALID_INPUT', 'Select a detected skill directory or CLI Recipe for an install Plan.');
         }
         const key = `https://github.com/${githubRepo(githubUrl)}`;
-        const cards = scope ? [] : await loadCatalog() ?? [];
-        const card = scope ? scope.card : cards.find(card => catalogKey(card.githubUrl) === key);
-        if (!card || catalogKey(card.githubUrl) !== key) throw new InstallerError('INVALID_INPUT', 'Choose the selected Card from the Library.');
-        // The Assistant's Card was saved by cardContext; persist only results read from the Library here.
-        const detected = scope ? await installer.refreshDetection(card, { requireFresh: true }) : await refreshCard(cards, card);
+        if (scope && catalogKey(scope.card.githubUrl) !== key) throw new InstallerError('INVALID_INPUT', 'Choose the selected Card from the Library.');
+        const cards = await loadCatalog() ?? [];
+        const card = scope ? currentScopedCard(cards, scope.card) : cards.find(card => catalogKey(card.githubUrl) === key);
+        if (!card) throw new InstallerError('INVALID_INPUT', 'Choose the selected Card from the Library.');
+        const detected = scope ? card : await refreshCard(cards, card);
         if (subpath !== undefined && !detected.detection.skillPaths.includes(subpath)) throw new InstallerError('INVALID_INPUT', 'Select a skill directory from the current Detector result.');
-        // The Assistant must plan against the evidence it received, not a later revision.
-        if (scope && detected !== card) throw new InstallerError('CONFLICT', 'Detector result changed. Start a new Install chat turn.');
-        // Check the Assistant’s Nix Recipe against the same Card evidence as its scoped detect.
         const proposal = await installer.plan({ action, githubUrl: card.githubUrl, ...(recipe ? { recipe } : { subpath }) },
           detected.detection, 'mcp', Boolean(scope));
         scope?.planIds.add(proposal.id);
@@ -382,11 +391,11 @@ export function attachApi(app, {
         const cards = await loadCatalog() ?? [];
         const card = cards.find(card => typeof req.body.githubUrl === 'string' && catalogKey(card.githubUrl) === catalogKey(req.body.githubUrl));
         if (!card) throw new Error('Choose a Card from the Library.');
-        if (card.detection) {
+        if ((body.ref ?? 'HEAD') === 'HEAD') {
           const refreshed = await installer.refreshDetection(card);
           if (refreshed !== card) await save(validateCatalog(cards.map(entry => entry === card ? refreshed : entry)), catalogPath);
           detection = refreshed.detection;
-          if (body.recipe?.backend !== 'nix' && body.subpath === undefined && (body.ref ?? 'HEAD') === 'HEAD' && detection.skillPaths.length === 1) {
+          if (body.recipe?.backend !== 'nix' && body.subpath === undefined && detection?.source === detectorSource && detection.skillPaths.length === 1) {
             body = { ...body, subpath: detection.skillPaths[0] };
           }
         }
@@ -465,7 +474,8 @@ export function attachApi(app, {
         if (!existing) return res.status(404).json({ error: 'Choose a Card from the Library.', code: 'NOT_FOUND' });
         if (isDeepStrictEqual(existing.detection, refresh)) return res.json({ item: existing });
         const detection = found?.detection;
-        if (!isDeepStrictEqual(detection, refresh) || Date.parse(existing.detection?.checkedAt) > Date.parse(detection.checkedAt)) {
+        if (!isDeepStrictEqual(detection, refresh) || (existing.detection?.source === detectorSource &&
+          Date.parse(existing.detection.checkedAt) > Date.parse(detection.checkedAt))) {
           return res.status(409).json({ error: 'This detection result is out of date. Search again before refreshing the Card.', code: 'CONFLICT' });
         }
         const updated = validateCatalog(items.map(item => item === existing ? { ...item, detection } : item));
@@ -485,13 +495,14 @@ export function attachApi(app, {
 
   app.put('/api/catalog', async (req, res) => {
     let items;
-    try { items = validateCatalog(req.body?.items); }
+    // Browser imports carry Card metadata, never Detector evidence.
+    try { items = validateCatalog(req.body?.items, { imported: true }); }
     catch (error) { return res.status(400).json({ error: error.message }); }
     if (busy || initializingCatalog) return res.status(409).json({ error: 'Another task is running. Retry after it finishes.' });
     initializingCatalog = true;
     try {
       if (await loadCatalog() !== null) return res.status(409).json({ error: 'Catalog already initialized. Use chat to change cards.' });
-      await save(items, catalogPath); res.json({ ok: true });
+      await save(items, catalogPath); res.json({ ok: true, items });
     }
     catch (error) { res.status(500).json({ error: error.message }); }
     finally { initializingCatalog = false; }

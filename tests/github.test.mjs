@@ -608,7 +608,8 @@ test('saved Cards preserve explicit Kind and GitHub icons and reject unsupported
     assert.equal((await save(invalid)).status, 400);
   }
   assert.equal((await save(card)).status, 200);
-  assert.deepEqual((await (await fetch(base + '/api/catalog')).json()).items, [card]);
+  const { detection, ...metadataOnly } = card;
+  assert.deepEqual((await (await fetch(base + '/api/catalog')).json()).items, [metadataOnly]);
 });
 
 test('Nix detection and planning reject reference-only repos even if nixpkgs links to them', async t => {

@@ -62,6 +62,8 @@ export function InstallerControls({ item, onChanged, onInstall, installDisabled 
   const [error, setError] = useState('');
   const receipts = item.installedComponents ?? [];
   const hasCli = receipts.some(receipt => receipt.kind === 'cli');
+  // Badges hint at a CLI; the Assistant still checks for an actual Nix Recipe.
+  const mayHaveCli = item.detection?.badges.some(badge => ['Nix flake', 'npm CLI', 'AppImage'].includes(badge));
   const hasRemainingSkill = item.detection?.skillPaths.some(subpath =>
     !receipts.some(receipt => receipt.kind === 'skill' && receipt.recipe.source.subpath === subpath));
   const installButton = (label: string, kind?: 'skill' | 'cli') => <button type="button" disabled={working || installDisabled}
@@ -103,7 +105,7 @@ export function InstallerControls({ item, onChanged, onInstall, installDisabled 
     {item.installed && !receipts.length
       ? <span className="text-xs" title="Installed without DotCode. Manage it with the tool that installed it.">Unmanaged · display only</span>
       : !receipts.length ? installButton('Install') : <>
-        {!hasCli && installButton('Install CLI', 'cli')}
+        {!hasCli && mayHaveCli && installButton('Install CLI', 'cli')}
         {hasRemainingSkill && installButton('Install skill', 'skill')}
       </>}
     {error && <p role="alert" className="text-xs text-(--ctp-red)">{error}</p>}

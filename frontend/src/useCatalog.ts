@@ -61,8 +61,8 @@ export function useCatalog() {
       if (!catalog) {
         let legacy: ManageableItem[] | null = null;
         try { legacy = JSON.parse(localStorage.getItem("dotcode_items") || "null"); } catch {}
-        catalog = legacy ?? [];
-        await readApiJson(await fetch("/api/catalog", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ items: catalog }) }));
+        const imported = await readApiJson(await fetch("/api/catalog", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ items: legacy ?? [] }) }));
+        catalog = imported.items as ManageableItem[];
       }
       setItems(mergeInventory(catalog, []));
       setCatalogLoaded(true);

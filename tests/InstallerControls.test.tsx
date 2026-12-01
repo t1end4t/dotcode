@@ -26,7 +26,7 @@ test('Cards expose all three installation states and independent accessible agen
     assert.match(html, /role="switch" aria-label="Enable review for Claude" aria-checked="false"/);
     assert.match(html, new RegExp(`aria-label="Enable review for Codex" aria-checked="${status === 'enabled'}"`));
     assert.match(html, />Uninstall<\/button>/);
-    assert.match(html, />Install CLI<\/button>/);
+    assert.doesNotMatch(html, />Install CLI<\/button>/);
     assert.doesNotMatch(html, /Skill directory/);
   }
   assert.equal(mergeInstallerReceipts([item], [])[0].installed, false);
@@ -66,6 +66,11 @@ test('a Nix CLI Receipt shows its source, version, status and PATH switch, even 
   const detection = { checkedAt: new Date().toISOString(), commit: 'a'.repeat(40), badges: ['Skill', 'Nix flake'], skillPaths: ['skills/review'] };
   const render = (card: typeof item) => renderToStaticMarkup(<InstallerControls item={card} onChanged={async () => {}} onInstall={() => {}} />);
   assert.match(render({ ...item, detection }), />Install skill<\/button>/, 'A CLI installed first does not hide the skill');
+  const skillFirst = { ...item, installedComponents: [receipt], detection };
+  assert.doesNotMatch(render({ ...skillFirst, detection: { ...detection, badges: ['Skill'] } }), />Install CLI<\/button>/);
+  for (const badge of ['Nix flake', 'npm CLI', 'AppImage']) {
+    assert.match(render({ ...skillFirst, detection: { ...detection, badges: ['Skill', badge] } }), />Install CLI<\/button>/);
+  }
   assert.doesNotMatch(render({ ...mixed, detection }), />Install(?: CLI| skill)?<\/button>/, 'An installed skill does not need another Install button');
   assert.match(render({ ...mixed, detection: { ...detection, skillPaths: ['skills/review', ''] } }), />Install skill<\/button>/, 'A root skill can still be missing');
 });

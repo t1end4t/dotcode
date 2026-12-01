@@ -45,6 +45,7 @@ evaluate(`
   }));
   const legacy = { ...references[0], id: 'fixture-legacy', name: 'review-legacy', repo: 'example/review-legacy', githubUrl: 'https://github.com/example/review-legacy' };
   const updated = { ...references[1], detection: { ...references[1].detection, commit: 'b'.repeat(40), badges: ['npm CLI'] } };
+  const mixed = { ...card, detection: { ...card.detection, commit: 'c'.repeat(40), badges: ['Skill', 'Nix flake'] } };
   const skill = { id: 'review-skill', name: 'review', kind: 'skill', status: 'enabled', version: 'a'.repeat(40),
     recipe: { backend: 'files', source: { githubUrl: card.githubUrl, subpath: 'skills/review', ref: 'HEAD' } },
     activations: { codex: { enabled: true }, claude: { enabled: true } } };
@@ -78,17 +79,19 @@ evaluate(`
       if (q === 'slow') await new Promise(resolve => { window.__slowSearch = resolve; });
       if (q === 'limited') return Response.json({ error: 'GitHub rate limit. Retry later.' }, { status: 429 });
       if (q.startsWith('https://example.com')) return Response.json({ error: 'Use a GitHub repository URL.' }, { status: 400 });
-      return Response.json({ results: q === 'empty' ? [] : q === 'references' ? [...references, legacy] : q === 'update' ? [updated] : [card], warning: 'No GitHub token found. Anonymous limits apply.' });
+      return Response.json({ results: q === 'empty' ? [] : q === 'references' ? [...references, legacy] : q === 'update' ? [updated] : q === 'mixed' ? [mixed] : [card], warning: 'No GitHub token found. Anonymous limits apply.' });
     }
     if (url.pathname === '/api/catalog/cards') {
       const request = JSON.parse(options.body);
       if (request.refreshDetection) {
         window.__refreshRequests.push(request.refreshDetection);
         const evidence = request.refreshDetection;
-        if (JSON.stringify(evidence) !== JSON.stringify(updated.detection)) throw new Error('Refresh did not send the displayed evidence.');
+        const searchResult = request.githubUrl === mixed.githubUrl ? mixed : updated;
+        if (JSON.stringify(evidence) !== JSON.stringify(searchResult.detection)) throw new Error('Refresh did not send the displayed evidence.');
         if (window.__staleRefresh) return Response.json({ error: 'This detection result is out of date. Search again before refreshing the Card.' }, { status: 409 });
         const index = window.__savedCards.findIndex(item => item.githubUrl === request.githubUrl);
-        if (++window.__refreshAttempts === 1) {
+        if (searchResult === mixed) window.__savedCards[index] = { ...window.__savedCards[index], detection: evidence };
+        else if (++window.__refreshAttempts === 1) {
           window.__savedCards[index] = { ...window.__savedCards[index], detection: evidence };
           throw new Error('Connection lost after saving.');
         }
@@ -294,6 +297,14 @@ try {
   assertAnswer('Use the default skill');
   const approvedSkill = pendingPlan();
   click(`#plan-${approvedSkill} button:first-child`);
+  command('wait', '--selector', `${reviewCard} [aria-label="Enable review for Codex"]`);
+  assert.doesNotMatch(evaluate(`return document.querySelector('${reviewCard}').textContent;`), /Install CLI/);
+  open();
+  input('mixed'); submit();
+  const refreshReview = '[aria-label="Refresh detection for example/review"]';
+  command('wait', '--selector', refreshReview);
+  click(refreshReview); command('wait', '--selector', '[aria-label="example/review is in Library"]');
+  close();
   command('wait', '--text', 'Install CLI');
   click(install);
   command('wait', '--selector', choice);
