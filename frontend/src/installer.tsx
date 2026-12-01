@@ -22,19 +22,28 @@ export type CliReceipt = Omit<SkillReceipt, 'kind' | 'recipe' | 'activations'> &
 
 export type Receipt = SkillReceipt | CliReceipt;
 
+// ponytail: summarize the first CLI in the Card header; show each CLI's details in its own row.
+export function primaryReceipt(receipts: Receipt[] = []) {
+  return receipts.find(receipt => receipt.kind === 'cli') ?? receipts[0];
+}
+
 export function mergeInstallerReceipts(items: ManageableItem[], receipts: Receipt[]): ManageableItem[] {
-  const key = (url: string) => url.replace(/\/$/, '').replace(/\.git$/, '').toLowerCase();
+  const key = (url: string) => url.replace(/\/$/, '').replace(/\.git$/i, '').toLowerCase();
   return items.map(item => {
     const installedComponents = receipts.filter(receipt => key(receipt.recipe.source.githubUrl) === key(item.githubUrl));
-    return { ...item, installedComponents, ...(installedComponents.length ? { installed: true, currentVersion: installedComponents[0].version.slice(0, 12), hasUpdate: false, updateStatus: undefined } : {}) };
+    const primary = primaryReceipt(installedComponents);
+    return { ...item, installedComponents, ...(primary && { installed: true, currentVersion: primary.version.slice(0, 12), hasUpdate: false, updateStatus: undefined }) };
   });
 }
 
-export function installationStatus(item: ManageableItem) {
-  if (!item.installed) return 'Not installed';
-  if (!item.installedComponents?.length) return 'Installed · Unmanaged';
-  if (item.installedComponents.some(receipt => receipt.status === 'conflict')) return 'Installed · Conflict';
-  return item.installedComponents.some(receipt => receipt.status === 'enabled') ? 'Installed · Enabled' : 'Installed · Disabled';
+export function installationState(item: ManageableItem) {
+  if (!item.installed) return 'available';
+  const receipts = item.installedComponents ?? [];
+  if (!receipts.length) return 'unmanaged';
+  const primary = primaryReceipt(receipts);
+  if (primary?.kind === 'cli') return primary.status;
+  if (receipts.some(receipt => receipt.status === 'conflict')) return 'conflict';
+  return receipts.some(receipt => receipt.status === 'enabled') ? 'enabled' : 'disabled';
 }
 
 export async function executeInstallerAction(body: Record<string, unknown>) {
@@ -64,8 +73,8 @@ export function InstallerControls({ item, onChanged, onInstall, installDisabled 
     } finally { setWorking(false); }
   };
   return <div className="skill-controls flex flex-col gap-2" onClick={event => event.stopPropagation()} aria-busy={working}>
-    {receipts.length ? receipts.map(receipt => receipt.kind === 'cli' ? <div key={receipt.id} className="flex flex-wrap items-center gap-2">
-      <span className="text-xs">CLI {receipt.name} · {receipt.recipe.source.type === 'flake' ? 'repository flake' : `nixpkgs#${receipt.recipe.source.attribute}`}</span>
+    {receipts.map(receipt => receipt.kind === 'cli' ? <div key={receipt.id} className="flex flex-wrap items-center gap-2">
+      <span className="text-xs">CLI {receipt.name} · {receipt.recipe.source.type === 'flake' ? 'repository flake' : `nixpkgs#${receipt.recipe.source.attribute}`} · {receipt.version.slice(0, 12)} · {receipt.status}</span>
       <code className="text-xs">{receipt.activations.cli.path}</code>
       {/* One wrapper per CLI: the switch adds or removes DotCode's own wrapper; the Nix out-link stays. */}
       <button type="button" role="switch" aria-label={`Enable ${receipt.name} on PATH`} aria-checked={receipt.activations.cli.enabled}
@@ -84,10 +93,11 @@ export function InstallerControls({ item, onChanged, onInstall, installDisabled 
       </button>)}
       <button type="button" disabled={working} className="rt-button" onClick={() => void apply({ action: 'uninstall', componentId: receipt.id })}>Uninstall</button>
       {receipt.error && <p role="alert" className="text-xs text-(--ctp-red)">{receipt.error}</p>}
-    </div>) : item.installed
-      // No Receipt: DotCode never runs old lifecycle scripts, so there is nothing to act on.
+    </div>)}
+    {/* Without a Receipt, an existing installation remains display-only. */}
+    {item.installed && !receipts.length
       ? <span className="text-xs" title="Installed without DotCode. Manage it with the tool that installed it.">Unmanaged · display only</span>
-      : <button type="button" disabled={installDisabled} className="rt-button rt-primary" onClick={onInstall}>Install</button>}
+      : !receipts.some(receipt => receipt.kind === 'cli') && <button type="button" disabled={working || installDisabled} className="rt-button rt-primary" onClick={onInstall}>{receipts.length ? 'Install CLI' : 'Install'}</button>}
     {error && <p role="alert" className="text-xs text-(--ctp-red)">{error}</p>}
   </div>;
 }

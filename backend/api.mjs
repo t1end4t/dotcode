@@ -316,10 +316,10 @@ export function attachApi(app, {
       if (signal.aborted) return;
       const tools = card ? [...readTools, 'plan', 'plan_status'] : readTools;
       const scope = assistant = { token: newBearer(), tools, card, planIds: new Set() };
-      const reply = await answerChat({ message: message.trim(), githubUrl: card?.githubUrl ?? repo, card,
+      const { reply, choices } = await answerChat({ message: message.trim(), githubUrl: card?.githubUrl ?? repo, card,
         history: history.map(({ role, text }) => ({ role, text })), mcpUrl: `${origin}/mcp`,
         token: scope.token, tools, signal, createCodex });
-      if (!res.destroyed) res.json({ reply, ...(card && { plans: installer.listPlans().filter(plan => scope.planIds.has(plan.id)) }) });
+      if (!res.destroyed) res.json({ reply, ...(choices.length && { choices }), ...(card && { plans: installer.listPlans().filter(plan => scope.planIds.has(plan.id)) }) });
     } catch (error) {
       // SDK errors can contain raw provider responses, URLs or credentials.
       const auth = /\b(?:401|unauthorized|authentication|not logged in|api key)\b/i.test(error.message);

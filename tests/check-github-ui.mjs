@@ -29,6 +29,7 @@ evaluate(`
   window.__installRequests = [];
   window.__chatRequests = [];
   window.__pendingPlans = [];
+  const receipts = [];
   window.__slowSearch = null;
   window.__catalogReads = 0;
   window.__refreshAttempts = 0;
@@ -44,6 +45,12 @@ evaluate(`
   }));
   const legacy = { ...references[0], id: 'fixture-legacy', name: 'review-legacy', repo: 'example/review-legacy', githubUrl: 'https://github.com/example/review-legacy' };
   const updated = { ...references[1], detection: { ...references[1].detection, commit: 'b'.repeat(40), badges: ['npm CLI'] } };
+  const skill = { id: 'review-skill', name: 'review', kind: 'skill', status: 'enabled', version: 'a'.repeat(40),
+    recipe: { backend: 'files', source: { githubUrl: card.githubUrl, subpath: 'skills/review', ref: 'HEAD' } },
+    activations: { codex: { enabled: true }, claude: { enabled: true } } };
+  const cliReceipt = { id: 'review-cli', name: 'review', kind: 'cli', status: 'disabled', version: 'b'.repeat(40),
+    recipe: { backend: 'nix', binary: 'review', source: { githubUrl: card.githubUrl, type: 'nixpkgs', attribute: 'review', subpath: '', ref: 'HEAD' } },
+    activations: { cli: { path: '/fixture/bin/review', enabled: false } } };
   window.fetch = async (input, options) => {
     const url = new URL(String(input), location.href);
     if (url.pathname === '/api/ai/chat') {
@@ -51,8 +58,13 @@ evaluate(`
       const request = JSON.parse(options.body);
       window.__chatRequests.push(request);
       if (request.installCardId) {
+        if (request.message.startsWith('Install')) return Response.json({ reply: 'Which setup do you need?', choices: [
+          { label: 'Default', description: 'Uses the default package or skill.' }, { label: 'Alternative', description: 'Uses the alternative setup.' },
+        ] });
         const id = 'fixture-plan-' + window.__chatRequests.length;
-        const plan = { id, link: '/#plan-' + id, status: 'pending', description: 'Install review from skills/review for Codex and Claude.', version: 'a'.repeat(40), expiresAt: Date.now() + 3600000 };
+        const cli = receipts.length > 0;
+        const plan = { id, link: '/#plan-' + id, status: 'pending', description: cli ? 'Install CLI review from nixpkgs.' : 'Install review from skills/review for Codex and Claude.',
+          version: (cli ? 'b' : 'a').repeat(40), expiresAt: Date.now() + 3600000 };
         window.__pendingPlans.push(plan);
         return Response.json({ reply: 'Plan ready for approval.', plans: [plan] });
       }
@@ -92,12 +104,17 @@ evaluate(`
       window.__installRequests.push([url.pathname, body]);
       if (options.headers.authorization !== 'Bearer ' + 'p'.repeat(43)) throw new Error('Decisions must send the pairing token.');
       window.__pendingPlans = window.__pendingPlans.filter(plan => plan.id !== body.planId);
+      if (url.pathname.endsWith('/approve')) {
+        receipts.push(receipts.length ? cliReceipt : skill);
+        window.__savedCards = window.__savedCards.map(item => item.id === card.id ? { ...item, githubUrl: card.githubUrl + '.GIT/' } : item);
+      }
       return Response.json({ ok: true });
     }
     if (url.pathname === '/api/catalog' && window.__savedCards.length) {
       window.__catalogReads++;
       return Response.json({ items: window.__savedCards });
     }
+    if (url.pathname === '/api/installer') return Response.json({ receipts });
     if (url.pathname === '/api/inventory') {
       return Response.json({ installations: [{ githubUrl: legacy.githubUrl, installed: true, version: '1.2.3', method: 'legacy', location: '/fixture/review' }] });
     }
@@ -247,24 +264,54 @@ try {
   command('wait', '--selector', '.tool-card[aria-label="review"]');
   assert.match(evaluate('return document.querySelector(\'.tool-card[aria-label="review"]\').textContent;'), /Skill.*Not installed.*Install/s);
   assert.doesNotMatch(evaluate('return document.querySelector(\'.tool-card[aria-label="review"]\').textContent;'), /Skill directory/);
-  const install = `${cardSelector('review')} .rt-primary`;
+  const reviewCard = cardSelector('review');
+  const install = `${reviewCard} .rt-primary`;
+  const choice = '[aria-label="Suggested answers"] .chat-choice';
+  const lastRequest = () => evaluate('return window.__chatRequests.at(-1);');
+  const pendingPlan = () => evaluate('return window.__pendingPlans.at(-1).id;');
+  const assertAnswer = message => {
+    assert.equal(lastRequest().message, message);
+    assert.equal(lastRequest().installCardId, 'fixture-review');
+    assert.equal(lastRequest().history.at(-1).text, 'Which setup do you need?');
+  };
   click(install);
+  command('wait', '--selector', choice);
+  assert.equal(lastRequest().installCardId, 'fixture-review');
+  click(`${choice}:first-child`);
   command('wait', '--text', 'Plan ready for approval.');
-  assert.equal(evaluate('return window.__chatRequests.at(-1).installCardId;'), 'fixture-review');
-  assert.deepEqual(evaluate('return window.__installRequests;'), [], 'Install must only start chat');
-  click('a[href="/#plan-fixture-plan-4"]');
-  command('wait', '--selector', '#plan-fixture-plan-4 button');
+  assertAnswer('Default');
+  assert.deepEqual(evaluate('return window.__installRequests;'), [], 'Install and choices must only start or continue chat');
+  const rejected = pendingPlan();
+  click(`a[href="/#plan-${rejected}"]`);
+  command('wait', '--selector', `#plan-${rejected} button`);
   capture('plan', ['Install opened the selected Card in chat', 'Plan details', 'Approval and rejection controls']);
-  click('#plan-fixture-plan-4 button:last-child');
+  click(`#plan-${rejected} button:last-child`);
   command('wait', '--text', 'Plan rejected.');
   click(install);
-  command('wait', '--selector', '#plan-fixture-plan-5 button');
-  click('#plan-fixture-plan-5 button:first-child');
-  command('wait', '--text', 'Skill installed.');
+  command('wait', '--selector', choice);
+  sendChat('Use the default skill');
+  command('wait', '--selector', '.pending-plans li button');
+  assertAnswer('Use the default skill');
+  const approvedSkill = pendingPlan();
+  click(`#plan-${approvedSkill} button:first-child`);
+  command('wait', '--text', 'Install CLI');
+  click(install);
+  command('wait', '--selector', choice);
+  assert.equal(lastRequest().message, 'Install a CLI from review.');
+  click(`${choice}:last-of-type`);
+  command('wait', '--selector', '.pending-plans li button');
+  assertAnswer('Alternative');
+  const approvedCli = pendingPlan();
+  click(`#plan-${approvedCli} button:first-child`);
+  command('wait', '--selector', `${reviewCard} .status.disabled`);
+  assert.match(evaluate(`return document.querySelector('${reviewCard}').textContent;`), /CLI.*Installed · Disabled.*bbbbbbbbbbbbnix.*nixpkgs#review · bbbbbbbbbbbb · disabled/s);
+  assert.equal(evaluate(`return document.querySelector('${reviewCard} [aria-label="Enable review for Codex"]').getAttribute('aria-checked');`), 'true');
   assert.deepEqual(evaluate('return window.__installRequests;'), [
-    ['/api/installer/reject', { planId: 'fixture-plan-4' }],
-    ['/api/installer/approve', { planId: 'fixture-plan-5' }],
+    ['/api/installer/reject', { planId: rejected }],
+    ['/api/installer/approve', { planId: approvedSkill }],
+    ['/api/installer/approve', { planId: approvedCli }],
   ]);
+  capture('mixed-cli', ['Skill and CLI receipts matched a saved .GIT URL', 'CLI revision and disabled status', 'Skill remains enabled']);
   console.log('GitHub UI checks passed.');
 } finally {
   evaluate('window.fetch = window.__searchOriginalFetch; return true;');
