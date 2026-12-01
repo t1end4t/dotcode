@@ -90,7 +90,8 @@ const kindLabels = { cli: "CLI", "desktop-app": "Desktop app", skill: "Skill", m
 const icons = { cli: Terminal, "desktop-app": Monitor, skill: BookOpen, mcp: MessageSquare };
 const actionLabels = { install: "Install", enable: "Enable", disable: "Disable", uninstall: "Uninstall" };
 type Plan = { id: string; description: string; version: string; expiresAt: number };
-type Message = { role: "user" | "assistant"; text: string; planIds?: string[] };
+type Choice = { label: string; description: string };
+type Message = { role: "user" | "assistant"; text: string; planIds?: string[]; choices?: Choice[] };
 
 function ConnectedLibrary() {
   const catalog = useCatalog();
@@ -119,6 +120,8 @@ function Prototype({ catalog }: { catalog?: ReturnType<typeof useCatalog> }) {
   const [chatError, setChatError] = useState("");
   // Install waits here while the page is not paired.
   const [installCard, setInstallCard] = useState<Card | null>(null);
+  // Follow-up answers after Install stay in that Card's context so the Assistant can finalize the Plan.
+  const [installCardId, setInstallCardId] = useState<string | null>(null);
   const [plans, setPlans] = useState<Plan[]>([]);
   const [planNotice, setPlanNotice] = useState("");
   const [planError, setPlanError] = useState("");
@@ -173,7 +176,7 @@ function Prototype({ catalog }: { catalog?: ReturnType<typeof useCatalog> }) {
     setAnnouncement(`${text} (Simulated)`);
     return text;
   };
-  const askAbout = (card: Card) => { setContextRepo(card.repo); setChatOpen(true); chatInput.current?.focus(); };
+  const askAbout = (card: Card) => { setInstallCardId(null); setContextRepo(card.repo); setChatOpen(true); chatInput.current?.focus(); };
   const closeChat = () => { setChatOpen(false); chatToggle.current?.focus(); };
   const requestUninstall = (card: Card, trigger: HTMLButtonElement) => { uninstallTrigger.current = trigger; setUninstallRepo(card.repo); };
   const closeUninstall = () => { uninstallDialog.current?.close(); setUninstallRepo(null); if (uninstallTrigger.current?.isConnected) uninstallTrigger.current.focus(); else chatToggle.current?.focus(); };
@@ -189,7 +192,13 @@ function Prototype({ catalog }: { catalog?: ReturnType<typeof useCatalog> }) {
       setDraft("");
       return;
     }
-    if (await sendChat(user, { message, githubUrl: context?.source?.githubUrl })) setDraft("");
+    if (await sendChat(user, followUp(message))) setDraft("");
+  };
+  const followUp = (message: string) => installCardId ? { message, installCardId } : { message, githubUrl: context?.source?.githubUrl };
+  // A choice is the same as typing its label: it continues the conversation and never approves a Plan.
+  const answerChoice = (choice: Choice) => {
+    if (chatPending || !pairingToken) return;
+    void sendChat({ role: "user", text: `${context ? `[${context.repo}] ` : ""}${choice.label}` }, followUp(choice.label));
   };
   const sendChat = async (user: Message, request: { message: string; githubUrl?: string; installCardId?: string }, token = pairingToken) => {
     setChatError("");
@@ -202,9 +211,9 @@ function Prototype({ catalog }: { catalog?: ReturnType<typeof useCatalog> }) {
           history: messages.slice(-8).map(({ role, text }) => ({ role, text: text.slice(0, 4000) })) }),
       });
       if (response.status === 401) setPairingToken("");
-      const { reply, plans: proposed = [] } = await readApiJson(response);
+      const { reply, choices = [], plans: proposed = [] } = await readApiJson(response);
       if (typeof reply !== "string" || !reply.trim()) throw new Error("Codex returned an empty answer. Try again.");
-      setMessages(previous => [...previous, { role: "assistant", text: reply, planIds: proposed.map((plan: Plan) => plan.id) }]);
+      setMessages(previous => [...previous, { role: "assistant", text: reply, choices, planIds: proposed.map((plan: Plan) => plan.id) }]);
       if (proposed.length) void loadPlans();
       return true;
     } catch (error) {
@@ -217,7 +226,7 @@ function Prototype({ catalog }: { catalog?: ReturnType<typeof useCatalog> }) {
   const startInstall = (card: Card, token = pairingToken) => {
     setContextRepo(card.repo); setChatOpen(true);
     if (!token || !card.source) { setInstallCard(card); requestAnimationFrame(() => pairingInput.current?.focus()); return; }
-    setInstallCard(null);
+    setInstallCard(null); setInstallCardId(card.source.id);
     const message = `Install ${card.name}.`;
     void sendChat({ role: "user", text: `[${card.repo}] ${message}` }, { message, installCardId: card.source.id }, token);
   };
@@ -350,8 +359,8 @@ function Prototype({ catalog }: { catalog?: ReturnType<typeof useCatalog> }) {
       </main>
       <aside id="assistant" className="assistant" aria-label="Assistant" hidden={!chatOpen} onKeyDown={event => { if (event.key === "Escape") closeChat(); }}>
         <header className="assistant-header"><div><MessageSquare size={16} /><h2>Assistant</h2><span className="demo-label">{catalog ? "Approval required" : "Demo"}</span></div><button className="icon-button" onClick={closeChat} aria-label="Close assistant"><PanelRightClose size={17} /></button></header>
-        <div className="chat-messages" role="log" aria-label="Conversation"><div className="chat-intro"><h3>{context ? context.name : "Ask about a repository"}</h3><p>{context ? context.description : "Select Ask assistant on a Card or include a GitHub repository in your question."}</p><div className="assistant-mode">{catalog ? "Powered by Codex. The Assistant can look up repositories and propose Plans. Nothing installs until you approve a Plan." : "Preview only. AI is not connected."}</div>{!catalog && <button className="chat-suggestion" onClick={() => { setContextRepo("ggml-org/llama.cpp"); setDraft("Help me install llama.cpp on this machine"); chatInput.current?.focus(); }}><span>Install llama.cpp</span><ArrowRight size={14} /></button>}<button className="chat-suggestion" disabled={chatPending} onClick={() => { setDraft("Review the tools I have installed"); chatInput.current?.focus(); }}><span>Review installed tools</span><ArrowRight size={14} /></button></div>{messages.map((message, index) => <div key={index} className={`chat-message ${message.role}`}><span>{message.role === "user" ? "You" : catalog ? "Assistant" : "Assistant · demo"}</span><p>{message.text}</p>{message.planIds?.map(id => <a key={id} className="text-button" href={`/#plan-${id}`}>Review Plan</a>)}</div>)}{chatPending && <p className="chat-message" role="status">Waiting for Codex…</p>}{chatError && <p className="chat-message chat-error" role="alert">{chatError}</p>}<div ref={chatEnd} /></div>
-        {context && <div className="chat-context"><div><Github size={14} /><strong>{context.name}</strong><button className="icon-button" aria-label="Remove repository context" disabled={chatPending} onClick={() => setContextRepo(null)}><X size={13} /></button></div><span>{context.repo}</span><div className="context-actions">{!catalog && !context.referenceBadge && context.state !== "unmanaged" && (context.state === "available" ? ["install"] as const : [context.state === "enabled" ? "disable" : "enable"] as const).map(action => <button key={action} className="button" disabled={context.backend === "—"} onClick={() => { const result = act(context, action); setMessages(previous => [...previous, { role: "assistant", text: `${result} Simulated action; your machine is unchanged.` }]); }}>{actionLabels[action]} {context.name}</button>)}<span className={`status ${context.state}`}><span className="status-dot" />{context.referenceBadge ? "Not installable" : stateLabels[context.state]}</span></div></div>}
+        <div className="chat-messages" role="log" aria-label="Conversation"><div className="chat-intro"><h3>{context ? context.name : "Ask about a repository"}</h3><p>{context ? context.description : "Select Ask assistant on a Card or include a GitHub repository in your question."}</p><div className="assistant-mode">{catalog ? "Powered by Codex. The Assistant can look up repositories and propose Plans. Nothing installs until you approve a Plan." : "Preview only. AI is not connected."}</div>{!catalog && <button className="chat-suggestion" onClick={() => { setContextRepo("ggml-org/llama.cpp"); setDraft("Help me install llama.cpp on this machine"); chatInput.current?.focus(); }}><span>Install llama.cpp</span><ArrowRight size={14} /></button>}<button className="chat-suggestion" disabled={chatPending} onClick={() => { setDraft("Review the tools I have installed"); chatInput.current?.focus(); }}><span>Review installed tools</span><ArrowRight size={14} /></button></div>{messages.map((message, index) => <div key={index} className={`chat-message ${message.role}`}><span>{message.role === "user" ? "You" : catalog ? "Assistant" : "Assistant · demo"}</span><p>{message.text}</p>{message.planIds?.map(id => <a key={id} className="text-button" href={`/#plan-${id}`}>Review Plan</a>)}{!!message.choices?.length && index === messages.length - 1 && <div className="chat-choices" role="group" aria-label="Suggested answers">{message.choices.map(choice => <button key={choice.label} className="chat-choice" disabled={chatPending || !pairingToken} onClick={() => answerChoice(choice)}><strong>{choice.label}</strong>{choice.description && <span>{choice.description}</span>}</button>)}<small>Or type your own answer. Choosing does not approve a Plan.</small></div>}</div>)}{chatPending && <p className="chat-message" role="status">Waiting for Codex…</p>}{chatError && <p className="chat-message chat-error" role="alert">{chatError}</p>}<div ref={chatEnd} /></div>
+        {context && <div className="chat-context"><div><Github size={14} /><strong>{context.name}</strong><button className="icon-button" aria-label="Remove repository context" disabled={chatPending} onClick={() => { setContextRepo(null); setInstallCardId(null); }}><X size={13} /></button></div><span>{context.repo}</span><div className="context-actions">{!catalog && !context.referenceBadge && context.state !== "unmanaged" && (context.state === "available" ? ["install"] as const : [context.state === "enabled" ? "disable" : "enable"] as const).map(action => <button key={action} className="button" disabled={context.backend === "—"} onClick={() => { const result = act(context, action); setMessages(previous => [...previous, { role: "assistant", text: `${result} Simulated action; your machine is unchanged.` }]); }}>{actionLabels[action]} {context.name}</button>)}<span className={`status ${context.state}`}><span className="status-dot" />{context.referenceBadge ? "Not installable" : stateLabels[context.state]}</span></div></div>}
         {catalog && !pairingToken ? <form className="chat-composer chat-pairing" onSubmit={event => {
           event.preventDefault();
           const value = pairingDraft.trim();
