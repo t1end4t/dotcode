@@ -89,7 +89,7 @@ evaluate(`
         const searchResult = request.githubUrl === mixed.githubUrl ? mixed : updated;
         if (JSON.stringify(evidence) !== JSON.stringify(searchResult.detection)) throw new Error('Refresh did not send the displayed evidence.');
         if (window.__staleRefresh) return Response.json({ error: 'This detection result is out of date. Search again before refreshing the Card.' }, { status: 409 });
-        const index = window.__savedCards.findIndex(item => item.githubUrl === request.githubUrl);
+        const index = window.__savedCards.findIndex(item => item.id === searchResult.id);
         if (searchResult === mixed) window.__savedCards[index] = { ...window.__savedCards[index], detection: evidence };
         else if (++window.__refreshAttempts === 1) {
           window.__savedCards[index] = { ...window.__savedCards[index], detection: evidence };
@@ -211,7 +211,11 @@ try {
   command('wait', '--text', 'The README describes a code review library.');
   assert.equal(evaluate(`
     const log = document.querySelector('.chat-messages');
-    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    // Background Orca tabs can suspend animation frames.
+    await Promise.race([
+      new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+      new Promise(resolve => setTimeout(resolve, 150)),
+    ]);
     const reply = log.querySelector('.chat-message.assistant p').getBoundingClientRect();
     const viewport = log.getBoundingClientRect();
     return reply.height > 0 && reply.top >= viewport.top && reply.bottom <= viewport.bottom;
