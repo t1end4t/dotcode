@@ -16,8 +16,9 @@ function command(...args) {
 function evaluate(source) {
   return JSON.parse(command('eval', '--expression', `(async () => JSON.stringify(await (async () => { ${source} })()))()`).result);
 }
-assert.equal(evaluate('return location.hostname;'), '127.0.0.1');
-command('reload');
+const url = new URL(evaluate('return location.href;'));
+assert.equal(url.hostname, '127.0.0.1');
+command('goto', '--url', url.origin);
 command('wait', '--selector', '.library-heading .button');
 if (process.argv[3]) command('exec', '--command', `set viewport ${Number(process.argv[3])} ${Number(process.argv[4] || 844)}`);
 evaluate('document.querySelector(".library-heading .button").click(); return true;');
@@ -51,12 +52,20 @@ evaluate(`
       const request = JSON.parse(options.body);
       window.__chatRequests.push(request);
       if (request.installCardId) {
+        if (window.__chatRequests.filter(turn => turn.installCardId).length === 1) {
+          await new Promise(resolve => { window.__finishInstall = resolve; });
+        }
+        if (window.__chatRequests.filter(turn => turn.installCardId).length <= 2) {
+          return Response.json({ reply: 'Which skill should DotCode install?', choices: [{ label: 'Review skill', description: 'Review changes before merging.' }, { label: 'Lint skill', description: 'Check lint errors.' }] });
+        }
         const id = 'fixture-plan-' + window.__chatRequests.length;
         const plan = { id, link: '/#plan-' + id, status: 'pending', description: 'Install review from skills/review for Codex and Claude.', version: 'a'.repeat(40), expiresAt: Date.now() + 3600000 };
         window.__pendingPlans.push(plan);
         return Response.json({ reply: 'Plan ready for approval.', plans: [plan] });
       }
-      if (window.__chatRequests.length === 1) return Response.json({ reply: 'The README describes a code review library.' });
+      if (request.message === 'Compare these repositories.') return Response.json({ reply: 'The README describes a code review library.', choices: [{ label: 'Compare setup', description: 'Review installation instructions for both repositories.' }] });
+      if (request.message === 'Describe the remaining repository.') return Response.json({ reply: 'This repository contains a review skill.' });
+      if (request.message === 'Describe the queued repository.') return Response.json({ reply: 'This repository contains a review library.' });
       if (window.__chatRequests.length === 2) return Response.json({ error: 'Codex sign-in failed. Run codex login.' }, { status: 502 });
       throw new TypeError('Network error');
     }
@@ -226,7 +235,7 @@ try {
   command('wait', '--text', 'The README describes a code review library.');
   assert.equal(evaluate(`
     const log = document.querySelector('.chat-messages');
-    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    await new Promise(resolve => setTimeout(resolve, 50));
     const reply = log.querySelector('.chat-message.assistant p').getBoundingClientRect();
     const viewport = log.getBoundingClientRect();
     return reply.height > 0 && reply.top >= viewport.top && reply.bottom <= viewport.bottom;
@@ -240,6 +249,18 @@ try {
   click('[aria-label="Send message"]');
   command('wait', '--text', 'Could not reach DotCode.');
   assert.equal(evaluate('return window.__chatRequests[2].history.length;'), 2);
+  const suggested = '[aria-label="Suggested answers"]';
+  command('wait', '--selector', `${suggested} button`);
+  click('[aria-label="Remove example/review-library from chat"]');
+  assert.deepEqual(attachedRepos(), ['example/review']);
+  assert.equal(evaluate(`return !!document.querySelector('${suggested} button:not(:disabled)');`), false, 'Changing attachments invalidates the old suggested answer');
+  assert.equal(evaluate('return window.__chatRequests.length;'), 3, 'Removing an attachment does not send');
+  sendChat('Describe the remaining repository.');
+  command('wait', '--text', 'This repository contains a review skill.');
+  assert.deepEqual(evaluate('return window.__chatRequests[3];'), {
+    message: 'Describe the remaining repository.', githubUrls: ['https://github.com/example/review'], history: [],
+  });
+  assert.match(evaluate('return document.querySelector(".chat-messages").textContent;'), /Compare these repositories\./, 'Changing attachments must not erase the visible conversation');
   click('[aria-label="Close assistant"]');
   const legacyCard = cardSelector('review-legacy');
   command('wait', '--selector', `${legacyCard} .status.unmanaged`);
@@ -280,23 +301,50 @@ try {
   assert.match(evaluate('return document.querySelector(\'.tool-card[aria-label="review"]\').textContent;'), /Skill.*Not installed.*Install/s);
   assert.doesNotMatch(evaluate('return document.querySelector(\'.tool-card[aria-label="review"]\').textContent;'), /Skill directory/);
   const install = `${cardSelector('review')} .rt-primary`;
+  click('[aria-label="Remove example/review from chat"]');
   click(install);
+  command('wait', '--text', 'Waiting for Codex');
+  activateAttachment(attach('example/review-library'));
+  assert.deepEqual(attachedRepos(), ['example/review-library']);
+  assert.deepEqual(evaluate('return [window.__savedCards.length, window.__installRequests.length, window.__chatRequests.length];'), [4, 0, 5], 'Attaching during Install does not Add, Install or send');
+  evaluate('window.__finishInstall(); return true;');
+  command('wait', '--text', 'Which skill should DotCode install?');
+  assert.equal(evaluate(`return !!document.querySelector('${suggested} button:not(:disabled)');`), true, 'Attaching during Install must not hide returned choices');
+  sendChat('Use the skill for reviewing changes.');
+  command('wait', '--selector', `${suggested} button`);
+  assert.deepEqual(evaluate('return window.__chatRequests.at(-1);'), {
+    message: 'Use the skill for reviewing changes.', installCardId: 'fixture-review', history: [
+      { role: 'user', text: '[example/review] Install review.' },
+      { role: 'assistant', text: 'Which skill should DotCode install?' },
+    ],
+  });
+  click(`${suggested} button`);
   command('wait', '--text', 'Plan ready for approval.');
   assert.equal(evaluate('return window.__chatRequests.at(-1).installCardId;'), 'fixture-review');
-  assert.deepEqual(evaluate('return window.__installRequests;'), [], 'Install must only start chat');
-  click('a[href="/#plan-fixture-plan-4"]');
-  command('wait', '--selector', '#plan-fixture-plan-4 button');
+  assert.equal(evaluate('return window.__chatRequests.at(-1).message;'), 'Review skill');
+  assert.equal(evaluate('return "githubUrls" in window.__chatRequests.at(-1);'), false);
+  assert.deepEqual(evaluate('return window.__installRequests;'), [], 'Install and its answers only propose a Plan');
+  click('a[href="/#plan-fixture-plan-7"]');
+  command('wait', '--selector', '#plan-fixture-plan-7 button');
   capture('plan', ['Install opened the selected Card in chat', 'Plan details', 'Approval and rejection controls']);
-  click('#plan-fixture-plan-4 button:last-child');
+  click('#plan-fixture-plan-7 button:last-child');
   command('wait', '--text', 'Plan rejected.');
   click(install);
-  command('wait', '--selector', '#plan-fixture-plan-5 button');
-  click('#plan-fixture-plan-5 button:first-child');
+  command('wait', '--selector', '#plan-fixture-plan-8 button');
+  click('#plan-fixture-plan-8 button:first-child');
   command('wait', '--text', 'Skill installed.');
   assert.deepEqual(evaluate('return window.__installRequests;'), [
-    ['/api/installer/reject', { planId: 'fixture-plan-4' }],
-    ['/api/installer/approve', { planId: 'fixture-plan-5' }],
+    ['/api/installer/reject', { planId: 'fixture-plan-7' }],
+    ['/api/installer/approve', { planId: 'fixture-plan-8' }],
   ]);
+  assert.deepEqual(attachedRepos(), ['example/review-library'], 'Starting another Install preserves queued attachments');
+  click('[aria-label="Remove repository context"]');
+  assert.equal(evaluate('return window.__chatRequests.length;'), 8, 'Removing Install context does not send');
+  sendChat('Describe the queued repository.');
+  command('wait', '--text', 'This repository contains a review library.');
+  assert.deepEqual(evaluate('return window.__chatRequests.at(-1);'), {
+    message: 'Describe the queued repository.', githubUrls: ['https://github.com/example/review-library'], history: [],
+  });
   console.log('GitHub UI checks passed.');
 } finally {
   evaluate('window.fetch = window.__searchOriginalFetch; return true;');
