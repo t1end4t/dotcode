@@ -562,9 +562,13 @@ export function createInstaller({ directory, home = homedir(), run = promisify(e
 
   const nixJSON = async args => JSON.parse((await run('nix', args, { timeout: 120000, maxBuffer: 4 * 1024 * 1024 })).stdout);
   const hasNixCliSignal = metadata => validName(metadata.mainProgram) || metadata.outputName === 'bin';
-  const nixCliFields = 'mainProgram = p.meta.mainProgram or null; outputName = (p.bin or p).outputName or "out";';
+  const nixpkgsCliName = ({ mainProgram, outputName, pname }) => {
+    if (validName(mainProgram)) return mainProgram;
+    if (outputName === 'bin' && validName(pname)) return pname;
+  };
+  const nixCliFields = 'mainProgram = p.meta.mainProgram or null; pname = p.pname or null; outputName = (p.bin or p).outputName or "out";';
   const nixPackage = (reference, flake) => nixJSON(['eval', '--json', reference, '--apply',
-    `p: assert (p.type or null) == "derivation"; { ${nixCliFields} pname = p.pname or null; outputPath = (p.bin or p).outPath; }`,
+    `p: assert (p.type or null) == "derivation"; { ${nixCliFields} outputPath = (p.bin or p).outPath; }`,
     ...(flake ? ['--no-accept-flake-config', '--no-write-lock-file', '--option', 'pure-eval', 'true', '--option', 'allow-import-from-derivation', 'false'] : []),
   ]);
   const github = createGithub({ fetchRemote, run, now, env, probeFlakeCli: async (repo, commit) => {
@@ -631,7 +635,7 @@ export function createInstaller({ directory, home = homedir(), run = promisify(e
         if (!meta || typeof meta !== 'object' || Array.isArray(meta)) throw new Error('Nix returned invalid package metadata.');
       } catch (error) { warnings.push(`Could not inspect nixpkgs ${attribute}: ${error.message}`); continue; }
       // ponytail: require a CLI metadata signal; confirm the executable only after an approved build.
-      if (!hasNixCliSignal(meta)) continue;
+      if (!nixpkgsCliName(meta)) continue;
       const urls = [meta.homepage, meta.changelog, meta.sourceUrl].flat();
       if (urls.some(url => typeof url === 'string' && (githubKey(url) === githubUrl || url.toLowerCase().startsWith(githubUrl + '/')))) yield attribute;
     }
@@ -687,7 +691,9 @@ export function createInstaller({ directory, home = homedir(), run = promisify(e
       if (!/^[\da-f]{40}$/.test(version)) throw new InstallerError('SOURCE_ERROR', 'Nix returned an invalid revision.');
       const receipt = { id, kind: 'cli', recipe: { backend: cli.backend, source: selected }, version, storePath: cliStorePath(id, version), installedAt: new Date(now()).toISOString() };
       const metadata = await nixPackage(installable(receipt), selected.type === 'flake');
-      const name = metadata.mainProgram ?? metadata.pname ?? value.githubUrl.split('/').at(-1);
+      const name = selected.type === 'nixpkgs'
+        ? nixpkgsCliName(metadata)
+        : metadata.mainProgram ?? metadata.pname ?? value.githubUrl.split('/').at(-1);
       if (!validName(name)) throw new InstallerError('INVALID_SOURCE', 'Nix package has an invalid CLI name.');
       receipt.name = name;
       receipt.outputName = metadata.outputName ?? 'out';

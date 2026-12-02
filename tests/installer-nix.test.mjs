@@ -256,6 +256,33 @@ test('nixpkgs install pins its revision and all external commands stay within th
   }
 });
 
+test('nixpkgs Plan falls back to a valid pname for a bin output with malformed mainProgram', async t => {
+  const { installer, home, calls } = await fixture(t, {
+    flake: false,
+    outputName: 'bin',
+    metadata: { mainProgram: 'bin/hello' },
+  });
+  const { candidates: [{ recipe }] } = await installer.detect({ githubUrl });
+  const plan = await installer.plan({ action: 'install', githubUrl, recipe });
+  assert.equal(plan.description, 'install hello');
+  assert.equal(plan.status, 'pending');
+  assert.ok(!calls.some(([, args]) => args[0] === 'build'));
+  await installer.execute(plan.id);
+  const [receipt] = (await installer.snapshot()).receipts;
+  assert.equal(receipt.status, 'enabled');
+  assert.equal(receipt.recipe.binary, 'hello');
+  assert.equal(receipt.activations.cli.path, path.join(home, '.local/bin/hello'));
+});
+
+test('Detector excludes nixpkgs packages with no valid executable name in metadata', async t => {
+  const { installer } = await fixture(t, {
+    flake: false,
+    outputName: 'bin',
+    metadata: { mainProgram: 'bin/hello', pname: '../hello' },
+  });
+  assert.deepEqual((await installer.detect({ githubUrl })).candidates, []);
+});
+
 test('packages with a separate bin output build and remove exactly that output link', async t => {
   for (const [type, reference] of [['flake', `github:example/hello/${commit}#`], ['nixpkgs', `github:NixOS/nixpkgs/${nixpkgsRevision}#hello`]]) {
     const { installer, install, calls, directory, output } = await fixture(t, { outputName: 'bin', metadata: { mainProgram: null } });
