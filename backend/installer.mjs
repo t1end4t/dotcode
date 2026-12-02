@@ -561,8 +561,10 @@ export function createInstaller({ directory, home = homedir(), run = promisify(e
   const wrapper = receipt => `#!/bin/sh\n# managed-by: dotcode\n# component: ${receipt.id}\nexec ${shellQuote(path.join(receipt.storePath, 'bin', receipt.name))} "$@"\n`;
 
   const nixJSON = async args => JSON.parse((await run('nix', args, { timeout: 120000, maxBuffer: 4 * 1024 * 1024 })).stdout);
+  const hasNixCliSignal = metadata => validName(metadata.mainProgram) || metadata.outputName === 'bin';
+  const nixCliFields = 'mainProgram = p.meta.mainProgram or null; outputName = (p.bin or p).outputName or "out";';
   const nixPackage = (reference, flake) => nixJSON(['eval', '--json', reference, '--apply',
-    'p: assert (p.type or null) == "derivation"; { mainProgram = p.meta.mainProgram or null; pname = p.pname or null; outputName = (p.bin or p).outputName or "out"; outputPath = (p.bin or p).outPath; }',
+    `p: assert (p.type or null) == "derivation"; { ${nixCliFields} pname = p.pname or null; outputPath = (p.bin or p).outPath; }`,
     ...(flake ? ['--no-accept-flake-config', '--no-write-lock-file', '--option', 'pure-eval', 'true', '--option', 'allow-import-from-derivation', 'false'] : []),
   ]);
   const github = createGithub({ fetchRemote, run, now, env, probeFlakeCli: async (repo, commit) => {
@@ -575,7 +577,7 @@ export function createInstaller({ directory, home = homedir(), run = promisify(e
     }
     if (typeof metadata?.outputPath !== 'string' || !path.isAbsolute(metadata.outputPath)) throw new Error('Nix returned an invalid output path.');
     // ponytail: keep ambiguous default packages as candidates; verify the binary after an approved build.
-    return validName(metadata.mainProgram) || metadata.outputName === 'bin' ? true : 'candidate';
+    return hasNixCliSignal(metadata) ? true : 'candidate';
   } });
   const validAttribute = value => typeof value === 'string' && /^[a-zA-Z_][\w-]*(\.[a-zA-Z_][\w-]*)*$/.test(value);
 
@@ -624,9 +626,12 @@ export function createInstaller({ directory, home = homedir(), run = promisify(e
       if (!validAttribute(attribute)) continue;
       let meta;
       try {
-        meta = await nixJSON(['eval', '--json', `nixpkgs#${attribute}`, '--apply', 'p: { homepage = p.meta.homepage or null; changelog = p.meta.changelog or null; sourceUrl = p.src.url or null; }']);
+        meta = await nixJSON(['eval', '--json', `nixpkgs#${attribute}`, '--apply',
+          `p: assert (p.type or null) == "derivation"; { ${nixCliFields} homepage = p.meta.homepage or null; changelog = p.meta.changelog or null; sourceUrl = p.src.url or null; }`]);
         if (!meta || typeof meta !== 'object' || Array.isArray(meta)) throw new Error('Nix returned invalid package metadata.');
       } catch (error) { warnings.push(`Could not inspect nixpkgs ${attribute}: ${error.message}`); continue; }
+      // ponytail: require a CLI metadata signal; confirm the executable only after an approved build.
+      if (!hasNixCliSignal(meta)) continue;
       const urls = [meta.homepage, meta.changelog, meta.sourceUrl].flat();
       if (urls.some(url => typeof url === 'string' && (githubKey(url) === githubUrl || url.toLowerCase().startsWith(githubUrl + '/')))) yield attribute;
     }

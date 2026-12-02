@@ -72,7 +72,11 @@ test('a Nix CLI Receipt shows its source, version, status and PATH switch, even 
   assert.match(render({ ...skillFirst, detection: { ...skillOnlyBadge, nixpkgsCli: true } }), />Install CLI<\/button>/);
   assert.doesNotMatch(render({ ...skillFirst, detection: { ...skillOnlyBadge, source: undefined, nixpkgsCli: true } }), />Install CLI<\/button>/);
   for (const badge of ['Nix flake', 'npm CLI', 'AppImage']) {
-    assert.match(render({ ...skillFirst, detection: { ...detection, badges: ['Skill', badge] } }), />Install CLI<\/button>/);
+    const legacy = { ...detection, badges: ['Skill', badge] };
+    assert.doesNotMatch(render({ ...skillFirst, detection: legacy }), />Install CLI<\/button>/);
+    const verified = { ...legacy, source: 'github-detector' as const };
+    assert.match(render({ ...skillFirst, detection: verified }), />Install CLI<\/button>/);
+    assert.doesNotMatch(render({ ...skillFirst, detection: { ...verified, error: 'Detection unavailable' } }), />Install CLI<\/button>/);
   }
   assert.doesNotMatch(render({ ...mixed, detection: { ...skillOnlyBadge, nixpkgsCli: true } }), />Install(?: CLI| skill)?<\/button>/, 'Installed Components do not need another Install button');
   assert.match(render({ ...mixed, detection: { ...detection, skillPaths: ['skills/review', ''] } }), />Install skill<\/button>/, 'A root skill can still be missing');

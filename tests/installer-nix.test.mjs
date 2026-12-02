@@ -86,7 +86,7 @@ test('Detector matches package source URLs and rejects unrelated packages with t
 test('Detect and Plan accept a default flake CLI without meta.mainProgram', async t => {
   const { installer } = await fixture(t, { metadata: { mainProgram: null } });
   const { candidates } = await installer.detect({ githubUrl });
-  assert.deepEqual(candidates.map(({ recipe }) => recipe.source.type), ['flake', 'nixpkgs']);
+  assert.deepEqual(candidates.map(({ recipe }) => recipe.source.type), ['flake']);
   const plan = await installer.plan({ action: 'install', githubUrl, recipe: candidates[0].recipe });
   assert.equal(plan.version, commit);
 });
@@ -257,14 +257,16 @@ test('nixpkgs install pins its revision and all external commands stay within th
 });
 
 test('packages with a separate bin output build and remove exactly that output link', async t => {
-  const { installer, install, calls, directory, output } = await fixture(t, { outputName: 'bin', metadata: { mainProgram: null } });
-  await install();
-  const [receipt] = (await installer.snapshot()).receipts;
-  assert.equal(await readlink(receipt.storePath), output);
-  const build = calls.find(([, args]) => args[0] === 'build')[1];
-  assert.ok(build.includes(`github:example/hello/${commit}#^bin`));
-  await installer.execute((await installer.plan({ action: 'uninstall', componentId: receipt.id })).id);
-  assert.deepEqual(await readdir(path.join(directory, 'store/nix', receipt.id)), []);
+  for (const [type, reference] of [['flake', `github:example/hello/${commit}#`], ['nixpkgs', `github:NixOS/nixpkgs/${nixpkgsRevision}#hello`]]) {
+    const { installer, install, calls, directory, output } = await fixture(t, { outputName: 'bin', metadata: { mainProgram: null } });
+    await install(type);
+    const [receipt] = (await installer.snapshot()).receipts;
+    assert.equal(await readlink(receipt.storePath), output);
+    const build = calls.find(([, args]) => args[0] === 'build')[1];
+    assert.ok(build.includes(`${reference}^bin`));
+    await installer.execute((await installer.plan({ action: 'uninstall', componentId: receipt.id })).id);
+    assert.deepEqual(await readdir(path.join(directory, 'store/nix', receipt.id)), []);
+  }
 });
 
 test('occupied wrapper names and symlinked parent folders are conflicts before writes or builds', async t => {

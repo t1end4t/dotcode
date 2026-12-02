@@ -369,8 +369,7 @@ test('Card Install retains AppImage evidence when detecting and planning a match
       if (args[0] === 'search') return { stdout: JSON.stringify({ 'legacyPackages.x86_64-linux.tool': {} }) };
       if (args[0] === 'flake') return { stdout: JSON.stringify({ locked: { rev: nixpkgsCommit } }) };
       assert.equal(args[0], 'eval', 'Planning must not build or install');
-      return { stdout: JSON.stringify(args[2] === 'nixpkgs#tool' ? { homepage: githubUrl }
-        : { mainProgram: 'tool', outputName: 'out', outputPath: '/nix/store/tool' }) };
+      return { stdout: JSON.stringify({ homepage: githubUrl, mainProgram: 'tool', outputName: 'out', outputPath: '/nix/store/tool' }) };
     },
     fetchRemote: async url => {
       const { pathname } = new URL(url);

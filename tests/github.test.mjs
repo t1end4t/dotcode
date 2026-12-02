@@ -244,7 +244,7 @@ test('Search and Detect use runnable evidence ahead of reference badges', async 
           });
         }
         nixpkgsReads++;
-        return { stdout: JSON.stringify(args[0] === 'search' ? { review: {} } : { homepage: githubUrl }) };
+        return { stdout: JSON.stringify(args[0] === 'search' ? { review: {} } : { homepage: githubUrl, mainProgram: 'review' }) };
       },
     });
     assert.deepEqual((await installer.search(githubUrl)).results[0].detection.badges, [badge]);
@@ -543,6 +543,7 @@ test('a Skill Card saves nixpkgs CLI evidence only for a matching Detector candi
   t.after(() => rm(directory, { recursive: true, force: true }));
   const githubUrl = 'https://github.com/example/review';
   let homepage = githubUrl + '-other';
+  let mainProgram = 'review';
   let searchError;
   const commands = [];
   const app = express();
@@ -556,7 +557,7 @@ test('a Skill Card saves nixpkgs CLI evidence only for a matching Detector candi
       assert.equal(program, 'nix');
       assert.ok(['search', 'eval'].includes(args[0]));
       if (args[0] === 'search' && searchError) throw Object.assign(new Error('Nix search failed'), { stderr: searchError });
-      return { stdout: JSON.stringify(args[0] === 'search' ? { 'legacyPackages.x86_64-linux.review': {} } : { homepage }) };
+      return { stdout: JSON.stringify(args[0] === 'search' ? { 'legacyPackages.x86_64-linux.review': {} } : { homepage, mainProgram, outputName: 'out', pname: 'review' }) };
     },
   } });
   const server = app.listen(0, '127.0.0.1');
@@ -576,6 +577,13 @@ test('a Skill Card saves nixpkgs CLI evidence only for a matching Detector candi
   assert.equal((await refresh(forged)).status, 409);
 
   homepage = githubUrl;
+  for (const name of [null, '../review']) {
+    mainProgram = name;
+    assert.equal((await search()).detection.nixpkgsCli, false, 'URL metadata without CLI evidence is not enough');
+    const { candidates } = await (await write('/api/installer/detect', { githubUrl })).json();
+    assert.deepEqual(candidates, []);
+  }
+  mainProgram = 'review';
   const { detection } = await search();
   assert.deepEqual(detection.badges, ['Skill']);
   assert.equal(detection.commit, skillOnly.detection.commit);

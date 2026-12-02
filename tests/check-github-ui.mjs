@@ -45,6 +45,7 @@ evaluate(`
   }));
   const legacy = { ...references[0], id: 'fixture-legacy', name: 'review-legacy', repo: 'example/review-legacy', githubUrl: 'https://github.com/example/review-legacy' };
   const updated = { ...references[1], detection: { ...references[1].detection, commit: 'b'.repeat(40), badges: ['npm CLI'] } };
+  const verified = { ...card, detection: { ...card.detection, badges: ['Skill', 'npm CLI'] } };
   const mixed = { ...card, detection: { ...card.detection, nixpkgsCli: true } };
   const skill = { id: 'review-skill', name: 'review', kind: 'skill', status: 'enabled', version: 'a'.repeat(40),
     recipe: { backend: 'files', source: { githubUrl: card.githubUrl, subpath: 'skills/review', ref: 'HEAD' } },
@@ -79,18 +80,18 @@ evaluate(`
       if (q === 'slow') await new Promise(resolve => { window.__slowSearch = resolve; });
       if (q === 'limited') return Response.json({ error: 'GitHub rate limit. Retry later.' }, { status: 429 });
       if (q.startsWith('https://example.com')) return Response.json({ error: 'Use a GitHub repository URL.' }, { status: 400 });
-      return Response.json({ results: q === 'empty' ? [] : q === 'references' ? [...references, legacy] : q === 'update' ? [updated] : q === 'mixed' ? [mixed] : [card], warning: 'No GitHub token found. Anonymous limits apply.' });
+      return Response.json({ results: q === 'empty' ? [] : q === 'references' ? [...references, legacy] : q === 'update' ? [updated] : q === 'verified' ? [verified] : q === 'mixed' ? [mixed] : [card], warning: 'No GitHub token found. Anonymous limits apply.' });
     }
     if (url.pathname === '/api/catalog/cards') {
       const request = JSON.parse(options.body);
       if (request.refreshDetection) {
         window.__refreshRequests.push(request.refreshDetection);
         const evidence = request.refreshDetection;
-        const searchResult = request.githubUrl === mixed.githubUrl ? mixed : updated;
+        const searchResult = ({ mixed, verified, update: updated })[window.__searchCalls.at(-1)];
         if (JSON.stringify(evidence) !== JSON.stringify(searchResult.detection)) throw new Error('Refresh did not send the displayed evidence.');
         if (window.__staleRefresh) return Response.json({ error: 'This detection result is out of date. Search again before refreshing the Card.' }, { status: 409 });
         const index = window.__savedCards.findIndex(item => item.id === searchResult.id);
-        if (searchResult === mixed) window.__savedCards[index] = { ...window.__savedCards[index], detection: evidence };
+        if (searchResult !== updated) window.__savedCards[index] = { ...window.__savedCards[index], detection: evidence };
         else if (++window.__refreshAttempts === 1) {
           window.__savedCards[index] = { ...window.__savedCards[index], detection: evidence };
           throw new Error('Connection lost after saving.');
@@ -108,8 +109,11 @@ evaluate(`
       if (options.headers.authorization !== 'Bearer ' + 'p'.repeat(43)) throw new Error('Decisions must send the pairing token.');
       window.__pendingPlans = window.__pendingPlans.filter(plan => plan.id !== body.planId);
       if (url.pathname.endsWith('/approve')) {
-        receipts.push(receipts.length ? cliReceipt : skill);
-        window.__savedCards = window.__savedCards.map(item => item.id === card.id ? { ...item, githubUrl: card.githubUrl + '.GIT/' } : item);
+        const installingSkill = !receipts.length;
+        receipts.push(installingSkill ? skill : cliReceipt);
+        window.__savedCards = window.__savedCards.map(item => item.id === card.id ? { ...item, githubUrl: card.githubUrl + '.GIT/',
+          ...(installingSkill && { detection: { ...verified.detection, source: undefined } }),
+        } : item);
       }
       return Response.json({ ok: true });
     }
@@ -304,9 +308,13 @@ try {
   command('wait', '--selector', `${reviewCard} [aria-label="Enable review for Codex"]`);
   assert.doesNotMatch(evaluate(`return document.querySelector('${reviewCard}').textContent;`), /Install CLI/);
   open();
-  input('mixed'); submit();
   const refreshReview = '[aria-label="Refresh detection for example/review"]';
-  command('wait', '--selector', refreshReview);
+  input('verified'); submit(); command('wait', '--selector', refreshReview);
+  click(refreshReview); command('wait', '--selector', '[aria-label="example/review is in Library"]');
+  close();
+  command('wait', '--text', 'Install CLI');
+  open();
+  input('mixed'); submit(); command('wait', '--selector', refreshReview);
   click(refreshReview); command('wait', '--selector', '[aria-label="example/review is in Library"]');
   close();
   command('wait', '--text', 'Install CLI');

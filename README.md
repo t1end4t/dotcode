@@ -200,8 +200,10 @@ are not installable yet.
 The installer API supports CLI Recipes on NixOS. `POST /api/installer/detect`
 with `{ "githubUrl": "https://github.com/owner/repo" }` returns ordered
 `candidates` with a `recipe` and ranking `reason`: the repository's default
-flake package first, then nixpkgs packages whose source or metadata matches
-the repository. Variant selection is not implemented yet.
+flake package first, then nixpkgs packages with a URL matching the repository
+and either a valid `meta.mainProgram` or a separate `bin` output. CLIs without
+these metadata signals may not be discovered. DotCode checks for the executable
+only after an approved build. Variant selection is not implemented yet.
 Discovery failures are returned in `warnings`; a failed nixpkgs lookup does
 not prevent installing a detected flake.
 

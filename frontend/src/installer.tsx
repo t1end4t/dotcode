@@ -64,8 +64,8 @@ export function InstallerControls({ item, onChanged, onInstall, installDisabled 
   const hasCli = receipts.some(receipt => receipt.kind === 'cli');
   // Card evidence is advisory; the installer verifies the selected Recipe again before planning.
   const detection = item.detection;
-  const mayHaveCli = detection?.badges.some(badge => ['Nix flake', 'npm CLI', 'AppImage'].includes(badge)) ||
-    detection?.source === 'github-detector' && detection.nixpkgsCli === true;
+  const mayHaveCli = detection?.source === 'github-detector' && !detection.error &&
+    (detection.nixpkgsCli === true || detection.badges.some(badge => ['Nix flake', 'npm CLI', 'AppImage'].includes(badge)));
   const hasRemainingSkill = detection?.skillPaths.some(subpath =>
     !receipts.some(receipt => receipt.kind === 'skill' && receipt.recipe.source.subpath === subpath));
   const installButton = (label: string, kind?: 'skill' | 'cli') => <button type="button" disabled={working || installDisabled}
