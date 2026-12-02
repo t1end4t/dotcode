@@ -165,6 +165,69 @@ test('Card Install hands fresh server-owned context to Codex and only proposes a
   await assert.rejects(stat(path.join(directory, 'store')), { code: 'ENOENT' });
 });
 
+test('Card Install still proposes a skill Plan when optional nixpkgs discovery times out', async t => {
+  const clock = Date.parse('2026-11-21T12:00:00Z');
+  const commit = 'a'.repeat(40);
+  const card = { id: 'example--tool', name: 'Tool', repo: 'example/tool', githubUrl, category: 'Skills', categoryLabel: 'Skills',
+    description: '', primaryLanguage: '', tags: [], defaultInstallCommand: '', customNotes: '', customCommand: '',
+    detection: { source: 'github-detector', checkedAt: new Date(clock).toISOString(), commit, badges: ['Skill'], skillPaths: [''] } };
+  const clientSignal = AbortSignal.timeout(2000);
+  const chat = new AbortController(), lookup = new AbortController();
+  t.mock.method(AbortSignal, 'timeout', ms => {
+    if (ms === 120000) return chat.signal;
+    assert.equal(ms, 5000, 'The optional lookup must leave time for chat to answer');
+    return lookup.signal;
+  });
+  const calls = [];
+  const { directory, origin, assistantToken } = await serve(t, ({ config, env }) => ({ startThread: () => ({ run: async input => {
+    assert.deepEqual(JSON.parse(input).card.detection, card.detection, 'A timeout is not a negative nixpkgs match');
+    const { result } = await (await fetch(config.mcp_servers.dotcode.url, { method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${env.DOTCODE_MCP_TOKEN}` },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'plan', arguments: { action: 'install', githubUrl, subpath: '' } } }),
+    })).json();
+    assert.ok(!result.isError, result.content[0].text);
+    return { finalResponse: 'Skill Plan ready.' };
+  } }) }), '127.0.0.1', {
+    now: () => clock,
+    run: async (program, args, { signal }) => {
+      calls.push([program, args[0], signal]);
+      if (args[0] === 'search') return { stdout: JSON.stringify({ tool: {}, tool2: {} }) };
+      // An unbounded lookup exhausts the chat deadline; a bounded one only exhausts its own budget.
+      (signal ? lookup : chat).abort(new DOMException('Timed out', 'TimeoutError'));
+      (signal ?? chat.signal).throwIfAborted();
+    },
+  });
+  await writeFile(path.join(directory, 'catalog.json'), JSON.stringify([card]));
+  const response = await fetch(`${origin}/api/ai/chat`, { method: 'POST', signal: clientSignal,
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${await assistantToken()}` },
+    body: JSON.stringify({ message: 'Install Tool as a skill.', installCardId: card.id }),
+  });
+  assert.equal(response.status, 200);
+  const { reply, plans } = await response.json();
+  assert.equal(reply, 'Skill Plan ready.');
+  assert.deepEqual(plans.map(({ status, version }) => ({ status, version })), [{ status: 'pending', version: commit }]);
+  assert.deepEqual(calls, [['nix', 'search', lookup.signal], ['nix', 'eval', lookup.signal]], 'Search and eval share one budget; skip the second eval');
+});
+
+test('Card Install returns 504 if the chat deadline expires while preparing the Card', async t => {
+  const chat = new AbortController();
+  const timeout = AbortSignal.timeout;
+  t.mock.method(AbortSignal, 'timeout', ms => ms === 120000 ? chat.signal : timeout(ms));
+  const { directory, post } = await serve(t, () => assert.fail('Do not start Codex after the deadline'), '127.0.0.1', {
+    run: async () => {
+      chat.abort(new DOMException('Timed out', 'TimeoutError'));
+      return { stdout: '' };
+    },
+    fetchRemote: async () => new Response(null, { status: 404 }),
+  });
+  const card = { id: 'example--tool', name: 'Tool', repo: 'example/tool', githubUrl, category: 'Skills', categoryLabel: 'Skills',
+    description: '', primaryLanguage: '', tags: [], defaultInstallCommand: '', customNotes: '', customCommand: '' };
+  await writeFile(path.join(directory, 'catalog.json'), JSON.stringify([card]));
+  const response = await post({ message: 'Install Tool.', installCardId: card.id });
+  assert.equal(response.status, 504);
+  assert.match((await response.json()).error, /Preparing the Card for Install took too long/);
+});
+
 test('Card Install of a Nix CLI plans the detected Recipe over MCP and approval adds the Receipt to the Card', async t => {
   const clock = Date.parse('2026-11-21T12:00:00Z');
   const commit = 'c'.repeat(40);

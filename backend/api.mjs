@@ -330,9 +330,12 @@ export function attachApi(app, {
       let card;
       if (installCardId !== undefined) {
         try { card = await cardContext(installCardId); }
-        catch (error) { return installerFailure(res, error); }
+        catch (error) {
+          signal.throwIfAborted();
+          return installerFailure(res, error);
+        }
       }
-      if (signal.aborted) return;
+      signal.throwIfAborted();
       const tools = card ? [...readTools, 'plan', 'plan_status'] : readTools;
       const scope = assistant = { token: newBearer(), tools, card, planIds: new Set() };
       const { reply, choices } = await answerChat({ message: message.trim(), githubUrl: card?.githubUrl ?? repo, card,
@@ -343,7 +346,7 @@ export function attachApi(app, {
       // SDK errors can contain raw provider responses, URLs or credentials.
       const auth = /\b(?:401|unauthorized|authentication|not logged in|api key)\b/i.test(error.message);
       if (!res.destroyed) res.status(signal.aborted ? 504 : 502).json({ error: signal.aborted
-        ? 'Codex took too long to answer. Try again.' : auth
+        ? (assistant ? 'Codex took too long to answer. Try again.' : 'Preparing the Card for Install took too long. Try again.') : auth
           ? 'Codex sign-in failed. Set CODEX_API_KEY or sign in with the default file-backed Codex credential store.'
           : 'Could not reach Codex or DotCode MCP. Check the connection and try again.' });
     } finally { assistant = undefined; chatRunning = false; }

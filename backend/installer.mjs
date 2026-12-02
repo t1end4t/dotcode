@@ -560,7 +560,12 @@ export function createInstaller({ directory, home = homedir(), run = promisify(e
   const shellQuote = value => "'" + value.replaceAll("'", "'\\''") + "'";
   const wrapper = receipt => `#!/bin/sh\n# managed-by: dotcode\n# component: ${receipt.id}\nexec ${shellQuote(path.join(receipt.storePath, 'bin', receipt.name))} "$@"\n`;
 
-  const nixJSON = async args => JSON.parse((await run('nix', args, { timeout: 120000, maxBuffer: 4 * 1024 * 1024 })).stdout);
+  const nixJSON = async (args, signal) => {
+    signal?.throwIfAborted();
+    const { stdout } = await run('nix', args, { signal, timeout: 120000, maxBuffer: 4 * 1024 * 1024 });
+    signal?.throwIfAborted();
+    return JSON.parse(stdout);
+  };
   const hasNixCliSignal = metadata => validName(metadata.mainProgram) || metadata.outputName === 'bin';
   const nixpkgsCliName = ({ mainProgram, outputName, pname }) => {
     if (validName(mainProgram)) return mainProgram;
@@ -616,10 +621,10 @@ export function createInstaller({ directory, home = homedir(), run = promisify(e
     return { candidates, version, warnings };
   }
 
-  async function* nixpkgsMatches(githubUrl, warnings) {
+  async function* nixpkgsMatches(githubUrl, warnings, signal) {
     let packages;
     try {
-      packages = await nixJSON(['search', '--json', 'nixpkgs', '(' + githubUrl.split('/').at(-1).replaceAll('.', '[._-]') + ')']);
+      packages = await nixJSON(['search', '--json', 'nixpkgs', '(' + githubUrl.split('/').at(-1).replaceAll('.', '[._-]') + ')'], signal);
       if (!packages || typeof packages !== 'object' || Array.isArray(packages)) throw new Error('Nix returned an invalid search result.');
     } catch (error) {
       if (!error.stderr?.includes('no results for the given search term')) warnings.push(`Could not search nixpkgs: ${error.message}`);
@@ -631,9 +636,13 @@ export function createInstaller({ directory, home = homedir(), run = promisify(e
       let meta;
       try {
         meta = await nixJSON(['eval', '--json', `nixpkgs#${attribute}`, '--apply',
-          `p: assert (p.type or null) == "derivation"; { ${nixCliFields} homepage = p.meta.homepage or null; changelog = p.meta.changelog or null; sourceUrl = p.src.url or null; }`]);
+          `p: assert (p.type or null) == "derivation"; { ${nixCliFields} homepage = p.meta.homepage or null; changelog = p.meta.changelog or null; sourceUrl = p.src.url or null; }`], signal);
         if (!meta || typeof meta !== 'object' || Array.isArray(meta)) throw new Error('Nix returned invalid package metadata.');
-      } catch (error) { warnings.push(`Could not inspect nixpkgs ${attribute}: ${error.message}`); continue; }
+      } catch (error) {
+        warnings.push(`Could not inspect nixpkgs ${attribute}: ${error.message}`);
+        if (signal?.aborted) return;
+        continue;
+      }
       // ponytail: require a CLI metadata signal; confirm the executable only after an approved build.
       if (!nixpkgsCliName(meta)) continue;
       const urls = [meta.homepage, meta.changelog, meta.sourceUrl].flat();
@@ -643,11 +652,12 @@ export function createInstaller({ directory, home = homedir(), run = promisify(e
 
   async function withNixpkgsCli(card) {
     const detection = card.detection;
-    // ponytail: probe only Skill Cards without existing CLI hints; never block a Skill Plan on an unavailable Nix lookup.
     if (!freshDetection(detection) || detection.nixpkgsCli !== undefined || !detection.skillPaths.length ||
         detection.badges.some(badge => ['Nix flake', 'npm CLI', 'AppImage'].includes(badge))) return card;
     const warnings = [];
-    for await (const _ of nixpkgsMatches(githubKey(card.githubUrl), warnings)) {
+    // ponytail: give optional CLI discovery one short budget; retry through Card refresh if it expires.
+    const signal = AbortSignal.timeout(5000);
+    for await (const _ of nixpkgsMatches(githubKey(card.githubUrl), warnings, signal)) {
       return { ...card, detection: { ...detection, nixpkgsCli: true } };
     }
     return warnings.length ? card : { ...card, detection: { ...detection, nixpkgsCli: false } };
