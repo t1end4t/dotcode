@@ -1,11 +1,45 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Github, Loader2, Search, Star } from 'lucide-react';
+import { Github, Loader2, Paperclip, Search, Star } from 'lucide-react';
 import type { ManageableItem } from '../data/items';
 import { readApiJson } from '../useCatalog';
 
-const repoKey = (url: string) => url.toLowerCase().replace(/\/$/, '').replace(/\.git$/, '');
+export const repoKey = (url: string) => url.toLowerCase().replace(/\/$/, '').replace(/\.git$/, '');
+const repoDragType = 'application/x-dotcode-repository';
 
-export function GitHubResults({ results, items, adding, onAdd }: { results: ManageableItem[]; items: ManageableItem[]; adding: string; onAdd: (item: ManageableItem, refresh?: ManageableItem['detection']) => void }) {
+export function repoDrag(githubUrl: string) {
+  return { draggable: true, onDragStart: (event: React.DragEvent) => {
+    event.dataTransfer.effectAllowed = 'copy';
+    event.dataTransfer.setData(repoDragType, githubUrl);
+  } };
+}
+
+export function AttachRepoButton({ repo, onClick }: { repo: string; onClick: () => void }) {
+  return <button type="button" className="text-button" aria-label={`Attach ${repo} to chat`} onClick={onClick}><Paperclip size={14} aria-hidden="true" />Attach to chat</button>;
+}
+
+export function repoDrop(onAttach: (githubUrl: string) => void) {
+  return {
+    onDragOver(event: React.DragEvent) {
+      if (!event.dataTransfer.types.includes(repoDragType)) return;
+      event.preventDefault();
+      event.dataTransfer.dropEffect = 'copy';
+    },
+    onDrop(event: React.DragEvent) {
+      if (!event.dataTransfer.types.includes(repoDragType)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      onAttach(event.dataTransfer.getData(repoDragType));
+    },
+  };
+}
+
+export function RepoDropTarget({ onAttach, count }: { onAttach: (githubUrl: string) => void; count: number }) {
+  return <p className="chat-drop" role="status" {...repoDrop(onAttach)}>{count
+    ? `${count} ${count === 1 ? 'repository' : 'repositories'} attached to chat`
+    : 'Drop repositories here to attach to chat'}</p>;
+}
+
+export function GitHubResults({ results, items, adding, onAdd, onAttach }: { results: ManageableItem[]; items: ManageableItem[]; adding: string; onAdd: (item: ManageableItem, refresh?: ManageableItem['detection']) => void; onAttach: (githubUrl: string) => void }) {
   if (!results.length) return <div role="status" className="discovery-message"><Search size={25} /><h3>No repositories found</h3><p>Try another keyword or repository URL.</p></div>;
   return <div aria-label="GitHub results">
     {results.map(item => {
@@ -14,7 +48,7 @@ export function GitHubResults({ results, items, adding, onAdd }: { results: Mana
       const canRefresh = saved && detection?.commit && !detection.error &&
         (saved.detection?.commit !== detection.commit || saved.detection.badges.join() !== detection.badges.join() ||
           JSON.stringify(saved.detection.skillPaths) !== JSON.stringify(detection.skillPaths));
-      return <article key={item.githubUrl} className="discovery-result" aria-label={item.repo}>
+      return <article key={item.githubUrl} className="discovery-result" aria-label={item.repo} {...repoDrag(item.githubUrl)}>
         <span className="owner-avatar">{item.iconUrl ? <img src={item.iconUrl} width="32" height="32" alt="" /> : <Github size={26} />}</span>
         <div className="discovery-result-body">
           <h3><a href={item.githubUrl} target="_blank" rel="noreferrer">{item.repo}</a></h3>
@@ -31,13 +65,13 @@ export function GitHubResults({ results, items, adding, onAdd }: { results: Mana
           aria-label={canRefresh ? `Refresh detection for ${item.repo}` : saved ? `${item.repo} is in Library` : `Add ${item.repo} to Library`}
           disabled={Boolean(adding) || Boolean(saved && !canRefresh)} onClick={() => onAdd(item, canRefresh ? detection : undefined)}>
           {adding === item.githubUrl ? 'Saving…' : canRefresh ? 'Refresh detection' : saved ? 'In Library' : 'Add'}
-        </button></div>
+        </button><AttachRepoButton repo={item.repo} onClick={() => onAttach(item.githubUrl)} /></div>
       </article>;
     })}
   </div>;
 }
 
-export function GitHubSearch({ items, onCatalogChanged }: { items: ManageableItem[]; onCatalogChanged: (added: boolean) => Promise<void> }) {
+export function GitHubSearch({ items, onCatalogChanged, onAttach }: { items: ManageableItem[]; onCatalogChanged: (added: boolean) => Promise<void>; onAttach: (githubUrl: string) => void }) {
   const [query, setQuery] = useState('');
   const [results, setResults] = useState<ManageableItem[] | null>(null);
   const [searching, setSearching] = useState(false);
@@ -86,7 +120,7 @@ export function GitHubSearch({ items, onCatalogChanged }: { items: ManageableIte
     <div className="discovery-results" aria-busy={searching || Boolean(adding)}>
       {error && <div className="discovery-message search-error"><p role="alert">{error}</p></div>}
       {searching && <div role="status" className="discovery-message"><Loader2 size={24} className="spinner" /><p>Searching GitHub and detecting repository capabilities…</p></div>}
-      {results ? <GitHubResults results={results} items={items} adding={adding} onAdd={(item, refresh) => void add(item, refresh)} /> : !error && !searching && <div className="discovery-message"><Github size={30} /><h3>What would you like to add?</h3><p>Try a name, a topic or a tool you already use.</p></div>}
+      {results ? <GitHubResults results={results} items={items} adding={adding} onAdd={(item, refresh) => void add(item, refresh)} onAttach={onAttach} /> : !error && !searching && <div className="discovery-message"><Github size={30} /><h3>What would you like to add?</h3><p>Try a name, a topic or a tool you already use.</p></div>}
     </div>
   </section>;
 }

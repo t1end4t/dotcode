@@ -121,6 +121,28 @@ const cardSelector = name => `.tool-card[aria-label="${name}"]`;
 const click = selector => evaluate(`document.querySelector(${JSON.stringify(selector)}).click(); return true;`);
 const close = () => click('.discovery > footer button');
 const open = () => click('.library-heading .button');
+const attach = repo => `[aria-label="Attach ${repo} to chat"]`;
+const activateAttachment = selector => {
+  assert.equal(evaluate(`
+    const button = document.querySelector(${JSON.stringify(selector)});
+    button.focus();
+    return button instanceof HTMLButtonElement && button === document.activeElement;
+  `), true, 'Attachments must have a focusable native keyboard control');
+  // Some Orca hosts acknowledge keypress without delivering a DOM event.
+  if (process.env.DOTCODE_UI_CLICK_ATTACH) click(selector);
+  else command('keypress', '--key', 'Enter');
+};
+const dragRepo = (source, target) => evaluate(`
+  const from = document.querySelector(${JSON.stringify(source)});
+  const to = document.querySelector(${JSON.stringify(target)});
+  const dataTransfer = new DataTransfer();
+  const event = type => new DragEvent(type, { dataTransfer, bubbles: true, cancelable: true });
+  from.dispatchEvent(event('dragstart'));
+  if (to.dispatchEvent(event('dragover'))) throw new Error('The target does not accept repository drags.');
+  to.dispatchEvent(event('drop'));
+  from.dispatchEvent(event('dragend'));
+  return true;
+`);
 const capture = (name, states) => {
   const dimensions = evaluate('await document.fonts.ready; return { width: innerWidth, height: innerHeight, overflow: document.documentElement.scrollWidth > innerWidth };');
   assert.equal(dimensions.overflow, false);
@@ -149,11 +171,15 @@ try {
   input('references'); submit(); command('wait', '--selector', '[aria-label="example/review-hook"] .kind-label');
   assert.match(evaluate('return document.querySelector(\'[aria-label="example/review-hook"]\').textContent;'), /Latest release: No releases/);
   assert.match(evaluate('return document.querySelector(\'[aria-label="example/review-library"]\').textContent;'), /Latest release: Unavailable/);
+  activateAttachment(attach('example/review-hook'));
+  dragRepo('[aria-label="example/review-library"].discovery-result', '.discovery .chat-drop');
+  assert.equal(evaluate('return document.querySelector(".discovery [role=status].chat-drop").textContent;'), '2 repositories attached to chat');
+  assert.deepEqual(evaluate('return [window.__savedCards.length, window.__installRequests.length, window.__chatRequests.length];'), [1, 0, 0], 'Attaching unsaved results does not Add, Install or send');
   for (const [name, badge] of [['review-hook', 'Hook'], ['review-library', 'Library']]) {
     const selector = `[aria-label="example/${name}"]`;
     assert.equal(evaluate(`return document.querySelector('${selector} .kind-label').textContent;`), badge);
-    assert.deepEqual(evaluate(`return Array.from(document.querySelectorAll('${selector} button'), button => button.textContent.trim());`), ['Add']);
-    evaluate(`document.querySelector('${selector} button').click(); return true;`);
+    assert.deepEqual(evaluate(`return Array.from(document.querySelectorAll('${selector} button'), button => button.textContent.trim());`), ['Add', 'Attach to chat']);
+    click(addButton(name));
     command('wait', '--selector', `[aria-label="example/${name} is in Library"]`);
   }
   click(addButton('review-legacy'));
@@ -165,10 +191,19 @@ try {
     command('wait', '--selector', selector);
     assert.equal(evaluate(`return document.querySelector('${selector} .kind-label').textContent;`), badge);
     assert.equal(evaluate(`return document.querySelector('${selector} .status').textContent;`), 'Not installable');
-    assert.deepEqual(evaluate(`return Array.from(document.querySelectorAll('${selector} footer button'), button => button.textContent.trim());`), ['Ask assistant']);
-    evaluate(`document.querySelector('${selector} .ask-ai').click(); return true;`);
-    assert.equal(evaluate('return document.querySelector(".chat-context .context-actions").textContent;'), 'Not installable');
+    assert.deepEqual(evaluate(`return Array.from(document.querySelectorAll('${selector} footer button'), button => button.textContent.trim());`), ['Attach to chat']);
   }
+  const attachedRepos = () => evaluate(`return Array.from(document.querySelectorAll('.chat-context li'), chip => chip.querySelector('span').textContent);`);
+  assert.deepEqual(attachedRepos(), ['example/review-hook', 'example/review-library']);
+  activateAttachment(attach('example/review-library')); // A saved Card and its Search result remain one attachment.
+  assert.deepEqual(attachedRepos(), ['example/review-hook', 'example/review-library']);
+  activateAttachment(attach('example/review-legacy'));
+  assert.deepEqual(attachedRepos(), ['example/review-hook', 'example/review-library', 'example/review-legacy']);
+  click('[aria-label="Remove example/review-hook from chat"]');
+  click('[aria-label="Remove example/review-legacy from chat"]');
+  dragRepo(cardSelector('review'), '#assistant .chat-drop');
+  assert.deepEqual(attachedRepos(), ['example/review-library', 'example/review']);
+  assert.deepEqual(evaluate('return [window.__savedCards.length, window.__installRequests.length, window.__chatRequests.length];'), [4, 0, 0]);
   const sendChat = value => evaluate(`
     const node = document.querySelector('#chat-input');
     Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(node, ${JSON.stringify(value)});
@@ -187,7 +222,7 @@ try {
   `);
   command('wait', '--selector', '#chat-input');
   assert.equal(evaluate('return document.body.textContent.includes(' + JSON.stringify('p'.repeat(43)) + ');'), false, 'The pairing token must not be rendered');
-  sendChat('What does this repository do?');
+  sendChat('Compare these repositories.');
   command('wait', '--text', 'The README describes a code review library.');
   assert.equal(evaluate(`
     const log = document.querySelector('.chat-messages');
@@ -197,7 +232,7 @@ try {
     return reply.height > 0 && reply.top >= viewport.top && reply.bottom <= viewport.bottom;
   `), true, 'The first reply must be visible inside the conversation viewport');
   assert.deepEqual(evaluate('return window.__chatRequests[0];'), {
-    message: 'What does this repository do?', githubUrl: 'https://github.com/example/review-library', history: [],
+    message: 'Compare these repositories.', githubUrls: ['https://github.com/example/review-library', 'https://github.com/example/review'], history: [],
   });
   sendChat('How do I use it?');
   command('wait', '--text', 'Codex sign-in failed.');
@@ -209,10 +244,7 @@ try {
   const legacyCard = cardSelector('review-legacy');
   command('wait', '--selector', `${legacyCard} .status.unmanaged`);
   assert.match(evaluate(`return document.querySelector('${legacyCard}').textContent;`), /Installed · Unmanaged.*1\.2\.3/s);
-  assert.deepEqual(evaluate(`return Array.from(document.querySelectorAll('${legacyCard} footer button'), button => button.textContent.trim());`), ['Ask assistant']);
-  click(`${legacyCard} .ask-ai`);
-  assert.equal(evaluate('return document.querySelector(".chat-context .context-actions").textContent;'), 'Installed · Unmanaged');
-  click('[aria-label="Close assistant"]');
+  assert.deepEqual(evaluate(`return Array.from(document.querySelectorAll('${legacyCard} footer button'), button => button.textContent.trim());`), ['Attach to chat']);
   command('wait', '--selector', '.unmanaged-inventory .unmanaged-warnings');
   assert.match(evaluate('return document.querySelector(".unmanaged-warnings").textContent;'), /Port 20128 is declared by/);
   click('.unmanaged-inventory summary');

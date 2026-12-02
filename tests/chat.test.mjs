@@ -293,9 +293,26 @@ test('chat answers using allowlisted DotCode MCP tools, with server-owned creden
     const { result } = await rpc('tools/call', { name: 'repo_info', arguments: { githubUrl } });
     return { finalResponse: JSON.parse(result.content[0].text).readme.split('\n').at(-1) };
   } }) }));
-  const response = await post({ message: 'What does this repository do?', githubUrl });
+  const response = await post({ message: 'What does this repository do?', githubUrls: [githubUrl] });
   assert.equal(response.status, 200);
   assert.deepEqual(await response.json(), { reply: 'Checks YAML syntax.' });
+});
+
+test('chat forwards exactly the attached repositories to Codex without requiring saved Cards', async t => {
+  const question = 'Compare these repositories.';
+  const otherUrl = 'https://github.com/another/repo';
+  const prompts = [];
+  const { post } = await serve(t, () => ({ startThread: () => ({ run: async input => {
+    prompts.push(JSON.parse(input));
+    return { finalResponse: 'Comparison.' };
+  } }) }));
+  for (const githubUrls of [null, githubUrl, [githubUrl, 'https://example.test/another/repo']]) {
+    assert.equal((await post({ message: question, githubUrls })).status, 400);
+  }
+  const response = await post({ message: question, githubUrls: [githubUrl, 'https://github.com/Another/Repo.git/'] });
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { reply: 'Comparison.' });
+  assert.deepEqual(prompts, [{ message: question, githubUrls: [githubUrl, otherUrl], history: [] }]);
 });
 
 test('Codex bypasses provider proxies for authenticated local MCP', { timeout: 20000 }, async t => {
@@ -425,7 +442,7 @@ test('chat rejects foreign origins and invalid input, and surfaces safe errors f
   } }) }));
   assert.equal((await post({ message: 'Read the repo' }, { origin: 'https://foreign.test' })).status, 403);
   assert.equal((await post({ message: ' ' })).status, 400);
-  assert.equal((await post({ message: 'Read the repo', githubUrl: 'http://127.0.0.1:9' })).status, 400);
+  assert.equal((await post({ message: 'Read the repo', githubUrls: ['http://127.0.0.1:9'] })).status, 400);
   assert.equal(attempts, 0);
   for (const message of [/sign-in failed/, /Check the connection/]) {
     const response = await post({ message: 'Read the repo' });
