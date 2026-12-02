@@ -572,14 +572,14 @@ export function createInstaller({ directory, home = homedir(), run = promisify(e
     if (outputName === 'bin' && validName(pname)) return pname;
   };
   const nixCliFields = 'mainProgram = p.meta.mainProgram or null; pname = p.pname or null; outputName = (p.bin or p).outputName or "out";';
-  const nixPackage = (reference, flake) => nixJSON(['eval', '--json', reference, '--apply',
+  const nixPackage = (reference, flake, signal) => nixJSON(['eval', '--json', reference, '--apply',
     `p: assert (p.type or null) == "derivation"; { ${nixCliFields} outputPath = (p.bin or p).outPath; }`,
     ...(flake ? ['--no-accept-flake-config', '--no-write-lock-file', '--option', 'pure-eval', 'true', '--option', 'allow-import-from-derivation', 'false'] : []),
-  ]);
-  const github = createGithub({ fetchRemote, run, now, env, probeFlakeCli: async (repo, commit) => {
+  ], signal);
+  const github = createGithub({ fetchRemote, run, now, env, probeFlakeCli: async (repo, commit, signal) => {
     const reference = `github:${repo}/${commit}`;
     let metadata;
-    try { metadata = await nixPackage(`${reference}#`, true); }
+    try { metadata = await nixPackage(`${reference}#`, true, signal); }
     catch (error) {
       if (error.stderr?.includes(`error: flake '${reference}' does not provide attribute 'packages.`)) return false;
       throw error;
@@ -650,16 +650,20 @@ export function createInstaller({ directory, home = homedir(), run = promisify(e
     }
   }
 
-  async function withNixpkgsCli(card) {
+  async function withNixpkgsCli(card, parentSignal) {
+    parentSignal?.throwIfAborted();
     const detection = card.detection;
     if (!freshDetection(detection) || detection.nixpkgsCli !== undefined || !detection.skillPaths.length ||
         detection.badges.some(badge => ['Nix flake', 'npm CLI', 'AppImage'].includes(badge))) return card;
     const warnings = [];
     // ponytail: give optional CLI discovery one short budget; retry through Card refresh if it expires.
-    const signal = AbortSignal.timeout(5000);
+    const budget = AbortSignal.timeout(5000);
+    const signal = parentSignal ? AbortSignal.any([budget, parentSignal]) : budget;
     for await (const _ of nixpkgsMatches(githubKey(card.githubUrl), warnings, signal)) {
+      parentSignal?.throwIfAborted();
       return { ...card, detection: { ...detection, nixpkgsCli: true } };
     }
+    parentSignal?.throwIfAborted();
     return warnings.length ? card : { ...card, detection: { ...detection, nixpkgsCli: false } };
   }
 
@@ -727,17 +731,17 @@ export function createInstaller({ directory, home = homedir(), run = promisify(e
   return { snapshot, plan, planStatus, listPlans, reject, execute, unmanaged, inventory, info: github.info, detect,
     search: async query => {
       const { results, warning } = await github.search(query);
-      return { results: await Promise.all(results.map(withNixpkgsCli)), warning };
+      return { results: await Promise.all(results.map(card => withNixpkgsCli(card))), warning };
     },
     inspect: async githubUrl => withNixpkgsCli(await github.inspect(githubUrl)),
-    refreshDetection: async (card, { requireFresh = false } = {}) => {
-      if (freshDetection(card.detection)) return withNixpkgsCli(card);
-      const { detection, latestReleaseAt } = await github.detect(card.githubUrl);
+    refreshDetection: async (card, { requireFresh = false, signal } = {}) => {
+      if (freshDetection(card.detection)) return withNixpkgsCli(card, signal);
+      const { detection, latestReleaseAt } = await github.detect(card.githubUrl, { signal });
       if (detection.error) {
         if (requireFresh) throw new InstallerError('SOURCE_ERROR', detection.error);
         return card;
       }
-      return withNixpkgsCli({ ...card, detection, ...(latestReleaseAt !== undefined && { latestReleaseAt }) });
+      return withNixpkgsCli({ ...card, detection, ...(latestReleaseAt !== undefined && { latestReleaseAt }) }, signal);
     },
   };
 }

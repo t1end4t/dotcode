@@ -47,19 +47,26 @@ export function githubRepo(value) {
 }
 
 export function createGithub({ fetchRemote = globalThis.fetch, run = promisify(execFile), now = Date.now, env = process.env, probeFlakeCli } = {}) {
-  const token = async () => {
+  const token = async signal => {
+    signal?.throwIfAborted();
     if (env.GITHUB_TOKEN?.trim()) return env.GITHUB_TOKEN.trim();
-    try { return (await run('gh', ['auth', 'token', '--hostname', 'github.com'], { timeout: 10000, maxBuffer: 8192 })).stdout.trim(); }
-    catch { return ''; }
+    try { return (await run('gh', ['auth', 'token', '--hostname', 'github.com'], { signal, timeout: 10000, maxBuffer: 8192 })).stdout.trim(); }
+    catch {
+      signal?.throwIfAborted();
+      return '';
+    }
   };
-  async function request(endpoint, credential, optional = false) {
+  async function request(endpoint, credential, optional = false, signal) {
+    signal?.throwIfAborted();
     try {
       const url = new URL(endpoint, 'https://api.github.com');
       if (url.origin !== 'https://api.github.com') throw invalid();
+      const budget = AbortSignal.timeout(15000);
       const response = await fetchRemote(url.href, {
         headers: { accept: 'application/vnd.github+json', 'user-agent': 'DotCode', ...(credential ? { authorization: `Bearer ${credential}` } : {}) },
-        redirect: 'error', signal: AbortSignal.timeout(15000),
+        redirect: 'error', signal: signal ? AbortSignal.any([signal, budget]) : budget,
       });
+      signal?.throwIfAborted();
       if (optional && response.status === 404) return null;
       if (!response.ok) throw Object.assign(new Error(isRateLimit(response.status)
         ? rateLimitWarning
@@ -68,20 +75,22 @@ export function createGithub({ fetchRemote = globalThis.fetch, run = promisify(e
         : `GitHub request failed (HTTP ${response.status}).`), { code: 'SOURCE_ERROR', status: response.status });
       return await response.json();
     } catch (error) {
+      signal?.throwIfAborted();
       if (error.code === 'SOURCE_ERROR' || error.code === 'INVALID_INPUT') throw error;
       throw Object.assign(new Error('Could not read GitHub. Check your connection and retry.'), { code: 'SOURCE_ERROR' });
     }
   }
-  async function repository(repo, credential, ref) {
-    const revision = await request(`/repos/${repo}/commits/${encodeURIComponent(ref)}`, credential);
+  async function repository(repo, credential, ref, signal) {
+    const revision = await request(`/repos/${repo}/commits/${encodeURIComponent(ref)}`, credential, false, signal);
     if (!/^[\da-f]{40}$/.test(revision?.sha)) throw new Error('GitHub returned an invalid commit.');
-    const tree = await request(`/repos/${repo}/git/trees/${revision.sha}?recursive=1`, credential);
+    const tree = await request(`/repos/${repo}/git/trees/${revision.sha}?recursive=1`, credential, false, signal);
     if (!Array.isArray(tree?.tree) || tree.truncated) throw new Error('Cannot detect from an incomplete GitHub tree.');
     return { version: revision.sha, tree: tree.tree };
   }
-  async function detectRepo(repo, credential, { topics, ref = 'HEAD', onRateLimit, appImage = false } = {}) {
+  async function detectRepo(repo, credential, { topics, ref = 'HEAD', onRateLimit, appImage = false, signal } = {}) {
     const warnings = [];
     const probe = (promise, label) => promise.catch(error => {
+      signal?.throwIfAborted();
       warnings.push(`Could not verify ${label}.`);
       if (isRateLimit(error.status)) {
         if (!warnings.includes(rateLimitWarning)) warnings.push(rateLimitWarning);
@@ -89,14 +98,15 @@ export function createGithub({ fetchRemote = globalThis.fetch, run = promisify(e
       }
     });
     const [{ version, tree }, release, detectedTopics] = await Promise.all([
-      repository(repo, credential, ref),
-      ref === 'HEAD' ? probe(request(`/repos/${repo}/releases/latest`, credential, true), releaseLabel) : null,
-      topics ?? probe(request(`/repos/${repo}`, credential).then(repoTopics), 'GitHub repository topics'),
+      repository(repo, credential, ref, signal),
+      ref === 'HEAD' ? probe(request(`/repos/${repo}/releases/latest`, credential, true, signal), releaseLabel) : null,
+      topics ?? probe(request(`/repos/${repo}`, credential, false, signal).then(repoTopics), 'GitHub repository topics'),
     ]);
+    signal?.throwIfAborted();
     const files = tree.filter(entry => entry.type === 'blob' && ['100644', '100755'].includes(entry.mode));
     const paths = new Set(files.map(entry => entry.path));
     const text = async file => {
-      const data = await request(`/repos/${repo}/contents/${file}?ref=${version}`, credential);
+      const data = await request(`/repos/${repo}/contents/${file}?ref=${version}`, credential, false, signal);
       if (typeof data?.content !== 'string') throw new Error(`GitHub returned an invalid ${file}.`);
       return base64Text(data.content);
     };
@@ -112,7 +122,7 @@ export function createGithub({ fetchRemote = globalThis.fetch, run = promisify(e
     const skillPaths = [...paths].filter(file => /(^|\/)(SKILL|skill)\.md$/.test(file)).map(file => file.includes('/') ? file.slice(0, file.lastIndexOf('/')) : '');
     const badges = [];
     if (skillPaths.length) badges.push('Skill');
-    const flakeCli = paths.has('flake.nix') && await probe(probeFlakeCli(repo, version), 'a default package in the repository flake');
+    const flakeCli = paths.has('flake.nix') && await probe(probeFlakeCli(repo, version, signal), 'a default package in the repository flake');
     if (flakeCli === true) badges.push('Nix flake');
     if (appImage || (Array.isArray(release?.assets) && release.assets.some(asset => /\.appimage$/i.test(asset?.name)))) badges.push('AppImage');
     if (detectedTopics?.some(topic => ['mcp', 'mcp-server', 'model-context-protocol'].includes(topic))) badges.push('MCP');
@@ -154,6 +164,7 @@ export function createGithub({ fetchRemote = globalThis.fetch, run = promisify(e
       else if (library && !plugin) badges.push('Library');
     }
     if (flakeCli === 'candidate' && !badges.includes('Library')) badges.push('Nix flake');
+    signal?.throwIfAborted();
     const error = warnings.join(' ');
     // ponytail: badges describe repository signals; ranked Recipes belong to each Backend's follow-up issue.
     return { detection: { source: detectorSource, checkedAt: new Date(now()).toISOString(), commit: version, badges: badges.length ? badges : ['Unknown'], skillPaths, ...(error && { error }) }, latestReleaseAt: releaseDate(release), warnings };
@@ -188,7 +199,7 @@ export function createGithub({ fetchRemote = globalThis.fetch, run = promisify(e
   }
   return {
     repository: async (githubUrl, ref) => repository(githubRepo(githubUrl), await token(), ref),
-    detect: async (githubUrl, options) => detectRepo(githubRepo(githubUrl), await token(), options),
+    detect: async (githubUrl, options) => detectRepo(githubRepo(githubUrl), await token(options?.signal), options),
     inspect: async githubUrl => inspectRepo(githubRepo(githubUrl), await token()),
     info: async githubUrl => {
       const repo = githubRepo(githubUrl);

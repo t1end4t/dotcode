@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { lstat, mkdir, readFile, readdir, realpath, rename, stat, symlink, writeFile } from 'node:fs/promises';
+import { addAbortListener } from 'node:events';
+import { lstat, mkdir, readFile, readdir, realpath, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -153,8 +154,8 @@ export function attachApi(app, {
   let initializingCatalog = false;
   const statePath = path.join(directory, 'inventory.json');
   const catalogPath = path.join(directory, 'catalog.json');
-  const loadCatalog = async () => {
-    try { return validateCatalog(JSON.parse(await readFile(catalogPath, 'utf8'))); }
+  const loadCatalog = async signal => {
+    try { return validateCatalog(JSON.parse(await readFile(catalogPath, { encoding: 'utf8', signal }))); }
     catch (error) { if (error.code === 'ENOENT') return null; throw error; }
   };
   const workspace = path.join(directory, 'workspace');
@@ -185,11 +186,18 @@ export function attachApi(app, {
     return { ...state, installations };
   };
   const installer = createInstaller({ ...installerOptions, directory, loadInstallations: async () => (await loadInstallations()).installations });
-  const save = async (state, file = statePath) => {
+  const save = async (state, file = statePath, signal) => {
     await prepare();
+    signal?.throwIfAborted();
     const temporary = `${file}.${randomUUID()}.tmp`;
-    await writeFile(temporary, JSON.stringify(state, null, 2), { mode: 0o600 });
-    await rename(temporary, file);
+    try {
+      await writeFile(temporary, JSON.stringify(state, null, 2), { mode: 0o600, signal });
+      signal?.throwIfAborted();
+      await rename(temporary, file);
+    } catch (error) {
+      await rm(temporary, { force: true });
+      throw error;
+    }
   };
   const prepared = prepare();
   const token = prepared.then(() => fileBearer(path.join(directory, 'mcp-token')));
@@ -210,16 +218,18 @@ export function attachApi(app, {
   const installerFailure = (res, error) => res.status(['CONFLICT', 'BUSY'].includes(error.code) ? 409 : error.code === 'NOT_FOUND' ? 404 : 400)
     .json({ error: error.message, code: error.code });
   // Callers hold the busy lock; `cards` is the Library that `card` was read from.
-  const refreshCard = async (cards, card) => {
-    const refreshed = await installer.refreshDetection(card, { requireFresh: true });
-    if (refreshed !== card) await save(validateCatalog(cards.map(entry => entry === card ? refreshed : entry)), catalogPath);
+  const refreshCard = async (cards, card, signal) => {
+    const refreshed = await installer.refreshDetection(card, { requireFresh: true, signal });
+    signal?.throwIfAborted();
+    if (refreshed !== card) await save(validateCatalog(cards.map(entry => entry === card ? refreshed : entry)), catalogPath, signal);
     return refreshed;
   };
-  const cardContext = exclusive(async id => {
-    const cards = await loadCatalog() ?? [];
+  const cardContext = exclusive(async (id, signal) => {
+    const cards = await loadCatalog(signal) ?? [];
+    signal.throwIfAborted();
     const card = cards.find(card => card.id === id);
     if (!card) throw new InstallerError('NOT_FOUND', 'Choose a Card from the Library.');
-    return refreshCard(cards, card);
+    return refreshCard(cards, card, signal);
   });
   // The busy lock keeps Library writes out while a scoped tool uses the current Card.
   const currentScopedCard = (cards, captured) => {
@@ -329,8 +339,15 @@ export function attachApi(app, {
     try {
       let card;
       if (installCardId !== undefined) {
-        try { card = await cardContext(installCardId); }
-        catch (error) {
+        try {
+          signal.throwIfAborted();
+          const { promise: aborted, reject } = Promise.withResolvers();
+          const onAbort = addAbortListener(signal, () => reject(signal.reason));
+          try {
+            // Answer on deadline even if cancellation takes time; preparation still owns the busy lock.
+            card = await Promise.race([cardContext(installCardId, signal), aborted]);
+          } finally { onAbort[Symbol.dispose](); }
+        } catch (error) {
           signal.throwIfAborted();
           return installerFailure(res, error);
         }

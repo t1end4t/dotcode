@@ -206,26 +206,53 @@ test('Card Install still proposes a skill Plan when optional nixpkgs discovery t
   const { reply, plans } = await response.json();
   assert.equal(reply, 'Skill Plan ready.');
   assert.deepEqual(plans.map(({ status, version }) => ({ status, version })), [{ status: 'pending', version: commit }]);
-  assert.deepEqual(calls, [['nix', 'search', lookup.signal], ['nix', 'eval', lookup.signal]], 'Search and eval share one budget; skip the second eval');
+  const lookupSignal = calls[0][2];
+  assert.deepEqual(calls, [['nix', 'search', lookupSignal], ['nix', 'eval', lookupSignal]], 'Search and eval share one budget; skip the second eval');
+  assert.equal(lookupSignal.reason, lookup.signal.reason);
 });
 
-test('Card Install returns 504 if the chat deadline expires while preparing the Card', async t => {
+test('Card Install returns 504 and cancels Card preparation while flake evaluation is still pending', async t => {
   const chat = new AbortController();
   const timeout = AbortSignal.timeout;
   t.mock.method(AbortSignal, 'timeout', ms => ms === 120000 ? chat.signal : timeout(ms));
-  const { directory, post } = await serve(t, () => assert.fail('Do not start Codex after the deadline'), '127.0.0.1', {
-    run: async () => {
-      chat.abort(new DOMException('Timed out', 'TimeoutError'));
-      return { stdout: '' };
+  const commit = 'a'.repeat(40);
+  const evaluation = Promise.withResolvers();
+  const finishEvaluation = () => evaluation.resolve({ stdout: JSON.stringify({ mainProgram: 'tool', outputPath: '/nix/store/tool' }) });
+  t.after(finishEvaluation);
+  let evalSignal;
+  const { directory, origin, assistantToken } = await serve(t, () => assert.fail('Do not start Codex after the deadline'), '127.0.0.1', {
+    env: { GITHUB_TOKEN: 'fixture' },
+    run: (program, args, { signal }) => {
+      assert.equal(program, 'nix');
+      assert.deepEqual(args.slice(0, 3), ['eval', '--json', `github:example/tool/${commit}#`]);
+      evalSignal = signal;
+      setImmediate(() => chat.abort(new DOMException('Timed out', 'TimeoutError')));
+      // Keep the lookup pending even after cancellation, as a child process can take time to stop.
+      return evaluation.promise;
     },
-    fetchRemote: async () => new Response(null, { status: 404 }),
+    fetchRemote: async url => {
+      if (url.includes('/commits/')) return Response.json({ sha: commit });
+      if (url.includes('/git/trees/')) return Response.json({ tree: [{ path: 'flake.nix', type: 'blob', mode: '100644' }] });
+      if (url.endsWith('/releases/latest')) return new Response(null, { status: 404 });
+      return Response.json({});
+    },
   });
   const card = { id: 'example--tool', name: 'Tool', repo: 'example/tool', githubUrl, category: 'Skills', categoryLabel: 'Skills',
     description: '', primaryLanguage: '', tags: [], defaultInstallCommand: '', customNotes: '', customCommand: '' };
-  await writeFile(path.join(directory, 'catalog.json'), JSON.stringify([card]));
-  const response = await post({ message: 'Install Tool.', installCardId: card.id });
+  const catalog = path.join(directory, 'catalog.json');
+  await writeFile(catalog, JSON.stringify([card]));
+  const body = { message: 'Install Tool.', installCardId: card.id };
+  const response = await fetch(`${origin}/api/ai/chat`, { method: 'POST', signal: timeout(2000),
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${await assistantToken()}` }, body: JSON.stringify(body),
+  });
   assert.equal(response.status, 504);
   assert.match((await response.json()).error, /Preparing the Card for Install took too long/);
+  assert.equal(evalSignal?.aborted, true);
+  const busy = await fetch(`${origin}/api/installer`);
+  assert.equal(busy.status, 409, 'Keep the installer lock until preparation unwinds');
+  finishEvaluation();
+  assert.equal((await fetch(`${origin}/api/installer`)).status, 200, 'Release the installer lock after cancellation');
+  assert.deepEqual(JSON.parse(await readFile(catalog, 'utf8')), [card], 'Do not save the late Detector result');
 });
 
 test('Card Install of a Nix CLI plans the detected Recipe over MCP and approval adds the Receipt to the Card', async t => {
