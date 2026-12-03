@@ -7,7 +7,7 @@ installation controls.
 ## What You Can Do
 
 - **Library:** Search GitHub, save repositories as Cards, and check releases.
-- **Install:** Install skills (files Backend) and CLIs (Nix Backend) from a Card.
+- **Install:** Approve a Plan to install skills or CLIs from a Card. The Detector prefers mise for compatible CLIs and falls back to Nix.
 
 ## Get Started
 
@@ -111,7 +111,7 @@ The loopback check uses the immediate socket peer. A reverse proxy that connects
 
 ## Ask an agent over MCP
 
-DotCode serves a read-only MCP endpoint at `http://127.0.0.1:3000/mcp`
+DotCode serves an MCP endpoint at `http://127.0.0.1:3000/mcp`
 (Streamable HTTP, JSON responses). Tools:
 
 | Tool | Returns |
@@ -121,6 +121,8 @@ DotCode serves a read-only MCP endpoint at `http://127.0.0.1:3000/mcp`
 | `detect` | Ranked candidate Recipes from the Detector. |
 | `list_components` | Installed Components from Receipts, with Activation status. |
 | `list_unmanaged` | The read-only Unmanaged inventory and its conflict warnings. |
+| `plan` | An install Plan for a detected skill or CLI, with a link for approval in DotCode. |
+| `plan_status` | The status of an existing Plan. |
 
 No tool adds Cards, writes Receipts, or installs anything. `search` and `detect`
 may evaluate a repository's flake, which can fetch its source into the Nix store.
@@ -194,32 +196,43 @@ Activations, the Store version and its Receipt, preserving the Card.
 Existing files, real directories, foreign symlinks and symlinked parent
 folders cause a conflict; DotCode leaves them untouched. Skills currently
 support regular files and directories. Repositories without a skill marker
-are not installable yet.
+cannot be installed as skills.
 
-### Nix CLI backend
+### CLI installation on NixOS
 
-The installer API supports CLI Recipes on NixOS. `POST /api/installer/detect`
-with `{ "githubUrl": "https://github.com/owner/repo" }` returns ordered
-`candidates` with a `recipe` and ranking `reason`: the repository's default
-flake package first, then nixpkgs packages with a URL matching the repository
-and either a valid `meta.mainProgram` or a separate `bin` output with a valid
-`pname`. A package with only `pname` and an executable under `out/bin` is not
-eligible, even if the name matches. DotCode checks for the executable only
-after an approved build. Variant selection is not implemented yet.
-Discovery failures are returned in `warnings`; a failed nixpkgs lookup does
-not prevent installing a detected flake.
+Click **Install** on a Library Card. The Assistant proposes a versioned Plan;
+review it in **Pending Plans** and approve to install. Installed Cards show the
+version and let you enable, disable, or uninstall the Component.
 
-On a Card with the Nix flake badge, **Install** asks the Assistant, which runs
-`detect` and proposes a Plan through the MCP `plan` tool. The top-ranked
-Recipe is the default; an explicit choice takes precedence. A repository
-flake Plan uses the same commit as the Card's Detector result. After approval,
-the Card shows the CLI's Nix source, pinned version, status, wrapper path,
-a PATH switch (enable/disable) and **Uninstall**. **Install skill** remains
-available when the Card has detected skills without Receipts. A Card with a
-Skill Receipt can show **Install CLI** even with only a Skill badge if the
-Detector found a matching nixpkgs Recipe. The optional CLI lookup on Skill
-Cards has a five-second budget; if it times out, skill installation remains
-available and CLI availability stays unknown. Search for the repository and
+`POST /api/installer/detect` returns ranked Recipes: compatible mise candidates
+first, then the repository's default flake package and matching nixpkgs packages.
+For npm, PyPI, and Cargo, the exact published version must link back to the Card's
+repository. PyPI requires a wheel; Cargo uses `cargo-binstall` without a source
+build fallback. Go projects can use GitHub Releases or Nix; mise's Go backend is
+not offered because it compiles source.
+
+The Detector recognizes conventional root manifests and Linux release archives
+with architecture markers and a shared command name. It does not resolve custom
+monorepo layouts, arbitrary Requirements, or release variants. The release binary
+must already work on the host; automatic `nix-alien` selection belongs to #46.
+
+DotCode obtains its own pinned mise and Component Requirements from Nix. mise's
+data, config, cache, and state stay under `DOTCODE_HOME/mise`; tool files and
+Requirement out-links stay under `DOTCODE_HOME/store/mise/<component>/<version>`.
+Uninstall removes the version and its out-links, not shared caches or application
+data. Activation calls the Store executable directly, with Requirements added to
+PATH only for that invocation. No mise shims or global PATH edits are used.
+
+The top-ranked Recipe is the default unless the user chooses another. A flake
+Plan uses the Card's detected commit. A nixpkgs match needs a repository URL
+match and either a valid `meta.mainProgram` or a separate `bin` output with a
+valid `pname`. Discovery failures appear in `warnings`; a failed nixpkgs lookup
+does not block a detected mise or flake Recipe.
+
+A mixed Card offers **Install skill** for remaining skill directories and
+**Install CLI** when the Detector has CLI evidence. The optional nixpkgs lookup
+on Skill Cards has a five-second budget; if it times out, skills remain
+installable and CLI availability stays unknown. Search for the repository and
 use **Refresh detection** to pick up new evidence on a previously saved Card.
 
 Pass the chosen `recipe`, the same `githubUrl`, and `action: "install"` to

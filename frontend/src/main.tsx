@@ -5,7 +5,7 @@ import { createRoot } from "react-dom/client";
 import { ArrowRight, ArrowUpRight, BookOpen, Check, ChevronDown, Download, Github, Library, MessageSquare, Monitor, PanelRightClose, PanelRightOpen, Plus, Search, Star, Loader2, Terminal, X, Zap } from "lucide-react";
 import "./index.css";
 import { readApiJson, useCatalog } from "./useCatalog";
-import { InstallerControls, installationState, primaryReceipt } from "./installer";
+import { InstallerControls, displayVersion, installationState, primaryReceipt } from "./installer";
 import { AttachRepoButton, GitHubSearch, RepoDropTarget, repoDrag, repoDrop, repoKey } from "./components/GitHubSearch";
 import { attachToChat, chatScope, updateChatScope } from "./chatScope";
 import type { ManageableItem } from "./data/items";
@@ -107,7 +107,7 @@ function Prototype({ catalog }: { catalog?: ReturnType<typeof useCatalog> }) {
     const badges = item.detection?.badges ?? [];
     const primary = primaryReceipt(item.installedComponents);
     const referenceBadge = !item.installed && badges.length === 1 ? badges.find(badge => badge === "Hook" || badge === "Library") : undefined;
-    const kind = primary?.kind ?? item.kind ?? (badges.includes("Skill") ? "skill" : badges.includes("MCP") ? "mcp" : badges.includes("AppImage") ? "desktop-app" : badges.some(badge => ["npm CLI", "Nix flake"].includes(badge)) ? "cli" : undefined);
+    const kind = primary?.kind ?? item.kind ?? (badges.includes("Skill") ? "skill" : badges.includes("MCP") ? "mcp" : badges.includes("AppImage") ? "desktop-app" : badges.some(badge => ["CLI", "npm CLI", "Nix flake"].includes(badge)) ? "cli" : undefined);
     return { name: item.name, repo: item.repo, description: item.description, kind: referenceBadge ? undefined : kind, referenceBadge, language: item.primaryLanguage, avatar: item.iconUrl ?? `https://github.com/${encodeURIComponent(item.repo.split('/')[0])}.png?size=80`,
       backend: primary?.recipe.backend ?? (item.receipt ? /nix/i.test(item.receipt.method) ? "nix" : /npm/i.test(item.receipt.method) ? "npm" : item.receipt.method : "—"), version: item.currentVersion ?? "—",
       state: installationState(item), source: item };
@@ -387,7 +387,7 @@ function Prototype({ catalog }: { catalog?: ReturnType<typeof useCatalog> }) {
           {!pairingToken && plans.length > 0 && <p>Pair this page in the Assistant to approve or reject.</p>}
           {plans.length ? <ul aria-label="Pending Plans">{plans.map(plan => <li key={plan.id} id={`plan-${plan.id}`}>
             <strong>{plan.description}</strong>
-            <br />Version <code>{plan.version.slice(0, 12)}</code> · expires <time dateTime={new Date(plan.expiresAt).toISOString()}>{new Date(plan.expiresAt).toLocaleTimeString()}</time>
+            <br />Version <code>{displayVersion(plan.version)}</code> · expires <time dateTime={new Date(plan.expiresAt).toISOString()}>{new Date(plan.expiresAt).toLocaleTimeString()}</time>
             <div className="plan-actions"><button className="button primary" disabled={decidingPlan || !pairingToken} onClick={() => void decidePlan(plan, "approve")}>Approve</button><button className="button" disabled={decidingPlan || !pairingToken} onClick={() => void decidePlan(plan, "reject")}>Reject</button></div>
           </li>)}</ul> : <p>No pending Plans.</p>}
         </section>}

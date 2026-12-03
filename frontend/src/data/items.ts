@@ -28,7 +28,7 @@ export interface ManageableItem {
   iconUrl?: string;
   kind?: 'cli' | 'desktop-app' | 'skill' | 'mcp';
   latestReleaseAt?: string | null;
-  detection?: { source?: 'github-detector'; checkedAt: string; commit: string | null; badges: string[]; skillPaths: string[]; nixpkgsCli?: boolean; error?: string };
+  detection?: { source?: 'github-detector'; checkedAt: string; commit: string | null; badges: string[]; skillPaths: string[]; nixpkgsCli?: boolean; releaseTag?: string; error?: string };
 }
 
 const RAW_ITEMS: ManageableItem[] = [

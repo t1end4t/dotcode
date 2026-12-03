@@ -1,26 +1,33 @@
 import React, { useState } from 'react';
 import type { ManageableItem } from './data/items';
 
-export type SkillReceipt = {
+type ReceiptFields = {
   id: string;
   name: string;
-  kind: 'skill';
-  recipe: { backend: 'files'; source: { githubUrl: string; subpath: string; ref: string } };
   version: string;
   storePath: string;
   status: 'enabled' | 'disabled' | 'conflict';
   error?: string;
-  activations: Record<'codex' | 'claude', { path: string; enabled: boolean }>;
 };
-
-export type CliReceipt = Omit<SkillReceipt, 'kind' | 'recipe' | 'activations'> & {
+type Source = { githubUrl: string; subpath: string; ref: string };
+type Activation = { path: string; enabled: boolean };
+export type SkillReceipt = ReceiptFields & {
+  kind: 'skill';
+  recipe: { backend: 'files'; source: Source };
+  activations: Record<'codex' | 'claude', Activation>;
+};
+export type CliReceipt = ReceiptFields & {
   kind: 'cli';
-  recipe: { backend: 'nix'; binary: string; source: { githubUrl: string; subpath: string; ref: string; type: 'flake' | 'nixpkgs'; attribute: string } };
-  activations: { cli: { path: string; enabled: boolean } };
+  recipe:
+    | { backend: 'nix'; binary: string; source: Source & { type: 'flake' | 'nixpkgs'; attribute: string } }
+    | { backend: 'mise'; binary: string; version: string; requirements: string[]; source: Source & { type: 'npm' | 'pipx' | 'cargo' | 'go' | 'github'; package: string } };
+  activations: { cli: Activation };
   needsPath?: boolean;
 };
 
 export type Receipt = SkillReceipt | CliReceipt;
+
+export const displayVersion = (version: string) => /^[a-f\d]{40}$/.test(version) ? version.slice(0, 12) : version;
 
 // ponytail: summarize the first CLI in the Card header; show each CLI's details in its own row.
 export function primaryReceipt(receipts: Receipt[] = []) {
@@ -32,7 +39,7 @@ export function mergeInstallerReceipts(items: ManageableItem[], receipts: Receip
   return items.map(item => {
     const installedComponents = receipts.filter(receipt => key(receipt.recipe.source.githubUrl) === key(item.githubUrl));
     const primary = primaryReceipt(installedComponents);
-    return { ...item, installedComponents, ...(primary && { installed: true, currentVersion: primary.version.slice(0, 12), hasUpdate: false, updateStatus: undefined }) };
+    return { ...item, installedComponents, ...(primary && { installed: true, currentVersion: displayVersion(primary.version), hasUpdate: false, updateStatus: undefined }) };
   });
 }
 
@@ -65,7 +72,7 @@ export function InstallerControls({ item, onChanged, onInstall, installDisabled 
   // Card evidence is advisory; the installer verifies the selected Recipe again before planning.
   const detection = item.detection;
   const mayHaveCli = detection?.source === 'github-detector' && !detection.error &&
-    (detection.nixpkgsCli === true || detection.badges.some(badge => ['Nix flake', 'npm CLI', 'AppImage'].includes(badge)));
+    (detection.nixpkgsCli === true || detection.badges.some(badge => ['CLI', 'Nix flake', 'npm CLI', 'AppImage'].includes(badge)));
   const hasRemainingSkill = detection?.skillPaths.some(subpath =>
     !receipts.some(receipt => receipt.kind === 'skill' && receipt.recipe.source.subpath === subpath));
   const installButton = (label: string, kind?: 'skill' | 'cli') => <button type="button" disabled={working || installDisabled}
@@ -83,9 +90,9 @@ export function InstallerControls({ item, onChanged, onInstall, installDisabled 
   };
   return <div className="skill-controls flex flex-col gap-2" onClick={event => event.stopPropagation()} aria-busy={working}>
     {receipts.map(receipt => receipt.kind === 'cli' ? <div key={receipt.id} className="flex flex-wrap items-center gap-2">
-      <span className="text-xs">CLI {receipt.name} · {receipt.recipe.source.type === 'flake' ? 'repository flake' : `nixpkgs#${receipt.recipe.source.attribute}`} · {receipt.version.slice(0, 12)} · {receipt.status}</span>
+      <span className="text-xs">CLI {receipt.name} · {receipt.recipe.backend === 'mise' ? `mise (${receipt.recipe.source.type}:${receipt.recipe.source.package})` : receipt.recipe.source.type === 'flake' ? 'repository flake' : `nixpkgs#${receipt.recipe.source.attribute}`} · {displayVersion(receipt.version)} · {receipt.status}</span>
       <code className="text-xs">{receipt.activations.cli.path}</code>
-      {/* One wrapper per CLI: the switch adds or removes DotCode's own wrapper; the Nix out-link stays. */}
+      {/* One wrapper per CLI: the switch adds or removes DotCode's own wrapper; the Store version stays. */}
       <button type="button" role="switch" aria-label={`Enable ${receipt.name} on PATH`} aria-checked={receipt.activations.cli.enabled}
         disabled={working || receipt.status === 'conflict'} className="rt-button" onClick={() => void apply({ action: receipt.activations.cli.enabled ? 'disable' : 'enable', componentId: receipt.id })}>
         PATH: {receipt.activations.cli.enabled ? 'On' : 'Off'}
@@ -95,12 +102,16 @@ export function InstallerControls({ item, onChanged, onInstall, installDisabled 
       {receipt.error && <p role="alert" className="text-xs text-(--ctp-red)">{receipt.error}</p>}
     </div> : <div key={receipt.id} className="flex flex-wrap items-center gap-2">
       <span className="text-xs">{receipt.name}</span>
-      {(['codex', 'claude'] as const).map(agent => <button key={agent} type="button" role="switch"
-        aria-label={`Enable ${receipt.name} for ${agent === 'codex' ? 'Codex' : 'Claude'}`} aria-checked={receipt.activations[agent].enabled}
-        disabled={working} className="rt-button" onClick={() => void apply({ action: receipt.activations[agent].enabled ? 'disable' : 'enable', componentId: receipt.id, agent })}>
-        {agent === 'codex' ? 'Codex' : 'Claude'}: {receipt.activations[agent].enabled ? 'On' : 'Off'}
-      </button>)}
-      <button type="button" disabled={working} className="rt-button" onClick={() => void apply({ action: 'uninstall', componentId: receipt.id })}>Uninstall</button>
+      {(['codex', 'claude'] as const).map(agent => {
+        const activation = receipt.activations[agent];
+        const label = agent === 'codex' ? 'Codex' : 'Claude';
+        return <button key={agent} type="button" role="switch"
+          aria-label={`Enable ${receipt.name} for ${label}`} aria-checked={activation.enabled}
+          disabled={working || receipt.status === 'conflict'} className="rt-button" onClick={() => void apply({ action: activation.enabled ? 'disable' : 'enable', componentId: receipt.id, agent })}>
+          {label}: {activation.enabled ? 'On' : 'Off'}
+        </button>;
+      })}
+      <button type="button" disabled={working || receipt.status === 'conflict'} className="rt-button" onClick={() => void apply({ action: 'uninstall', componentId: receipt.id })}>Uninstall</button>
       {receipt.error && <p role="alert" className="text-xs text-(--ctp-red)">{receipt.error}</p>}
     </div>)}
     {/* Without a Receipt, an existing installation remains display-only. */}

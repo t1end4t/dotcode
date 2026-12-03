@@ -129,7 +129,11 @@ test('Card Install hands fresh server-owned context to Codex and only proposes a
     return { finalResponse: 'Plan ready for approval.' };
   } }) }), '127.0.0.1', {
     home: '/unused', now: () => clock,
-    run: async program => { assert.equal(program, 'gh', 'Planning must not check out or install the skill'); return { stdout: '' }; },
+    run: async (program, args) => {
+      if (program === 'nix' && args[0] === 'search') throw new Error('Nix discovery unavailable');
+      assert.equal(program, 'gh', 'Planning must not check out or install the skill');
+      return { stdout: '' };
+    },
     fetchRemote: async url => {
       fetches.push(url);
       if (url.includes('/commits/')) return Response.json({ sha: latest });
@@ -628,6 +632,96 @@ test('an external MCP Plan saves the refreshed Detector result and links to the 
   const [saved] = (await (await fetch(origin + '/api/catalog')).json()).items;
   assert.equal(saved.detection.commit, latest);
   assert.deepEqual(saved.detection.skillPaths, ['skills/tool']);
+});
+
+test('Card Install can propose the preferred mise CLI Recipe but cannot approve it', async t => {
+  const commit = 'b'.repeat(40);
+  let head = commit;
+  let pinned = commit;
+  const releaseRequests = [];
+  const card = { id: 'example--tool', name: 'Tool', repo: 'example/tool', githubUrl, category: 'Developer tools', categoryLabel: 'Developer tools',
+    description: '', primaryLanguage: 'JavaScript', tags: [], defaultInstallCommand: '', customCommand: '', customNotes: '',
+    detection: { checkedAt: new Date().toISOString(), commit: 'a'.repeat(40), badges: ['npm CLI', 'Nix flake'], skillPaths: [] } };
+  let proposal, builds = 0;
+  const home = await mkdtemp(path.join(tmpdir(), 'dotcode-cli-home-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const output = path.join(home, 'nix-output');
+  await mkdir(output);
+  const { directory, origin, post, assistantToken } = await serve(t, ({ config, env }) => ({ startThread: () => ({ run: async input => {
+    assert.equal(JSON.parse(input).card.detection.commit, commit);
+    head = 'c'.repeat(40); // Subsequent detection must use the Card's evidence, not the new HEAD.
+    assert.match(config.developer_instructions, /prefer mise/i);
+    const call = async (name, args) => {
+      const { result } = await (await fetch(config.mcp_servers.dotcode.url, { method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${env.DOTCODE_MCP_TOKEN}` },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+      })).json();
+      return { ...result, value: JSON.parse(result.content[0].text) };
+    };
+    const { value: { candidates } } = await call('detect', { githubUrl });
+    assert.deepEqual(candidates.map(({ recipe }) => [recipe.backend, recipe.source.type]),
+      [['mise', 'npm'], ['mise', 'github'], ['nix', 'nixpkgs']]);
+    assert.equal(candidates[1].recipe.version, 'v1.2.3');
+    const request = { action: 'install', githubUrl, recipe: candidates[0].recipe };
+    assert.ok((await call('plan', { ...request, recipe: { ...request.recipe, version: '9.9.9' } })).isError);
+    pinned = head;
+    assert.equal((await call('plan', request)).value.code, 'CONFLICT');
+    pinned = commit;
+    const result = await call('plan', request);
+    assert.ok(!result.isError, JSON.stringify(result.value));
+    proposal = result.value;
+    assert.equal(proposal.status, 'pending');
+    assert.match(proposal.description, /tool.*1\.2\.3.*mise/i);
+    return { finalResponse: 'Plan ready for approval.' };
+  } }) }), '127.0.0.1', {
+    home, searchPath: '', nixRoots: [output],
+    run: async (program, args) => {
+      if (args[0] === 'build') {
+        builds++;
+        if (args.includes('--out-link')) await symlink(output, args.at(-1));
+        return { stdout: output };
+      }
+      if (program === path.join(output, 'bin/mise')) {
+        const bin = path.join(args.at(-1), 'bin');
+        await mkdir(bin, { recursive: true });
+        await writeFile(path.join(bin, 'tool'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+        return { stdout: '' };
+      }
+      return { stdout: program === 'gh' ? '' : args[0] === 'search' ? '{"tool":{}}' : JSON.stringify({ homepage: githubUrl, mainProgram: 'tool' }) };
+    },
+    fetchRemote: async url => {
+      if (url.includes('/commits/')) return Response.json({ sha: url.endsWith('/HEAD') ? head : pinned });
+      if (url.includes('/git/trees/')) return Response.json({ tree: ['package.json', 'cli.js'].map(path => ({ path, type: 'blob', mode: '100644' })) });
+      if (url.includes('/contents/package.json')) return Response.json({ content: Buffer.from('{"name":"tool","version":"1.2.3","bin":"cli.js"}').toString('base64') });
+      if (url === 'https://registry.npmjs.org/tool/1.2.3') return Response.json({ name: 'tool', version: '1.2.3', repository: githubUrl, bin: 'cli.js', dist: { tarball: 'https://registry.npmjs.org/tool/-/tool-1.2.3.tgz' } });
+      if (url.includes('/releases/')) {
+        releaseRequests.push(new URL(url).pathname);
+        const tag = head === commit || url.endsWith('/tags/v1.2.3') ? 'v1.2.3' : 'v9.9.9';
+        return Response.json({ tag_name: tag, assets: [{ name: `tool-${tag}-linux-x86_64-aarch64.tar.gz` }] });
+      }
+      return Response.json({});
+    },
+  });
+  await writeFile(path.join(directory, 'catalog.json'), JSON.stringify([card]));
+  const response = await post({ message: 'Prepare an install Plan.', installCardId: card.id });
+  assert.equal(response.status, 200);
+  assert.equal((await response.json()).plans[0].id, proposal.planId);
+  assert.deepEqual([...new Set(releaseRequests)], ['/repos/example/tool/releases/latest', '/repos/example/tool/releases/tags/v1.2.3']);
+  const execute = (route, token) => fetch(`${origin}/api/installer/${route}`, { method: 'POST', headers: {
+    'content-type': 'application/json', ...(token && { authorization: `Bearer ${token}` }),
+  }, body: JSON.stringify({ planId: proposal.planId }) });
+  assert.equal((await execute('execute')).status, 400);
+  assert.equal((await execute('approve')).status, 401);
+  assert.equal(builds, 0);
+  assert.deepEqual(await (await fetch(origin + '/api/installer')).json(), { receipts: [] });
+  await assert.rejects(stat(path.join(directory, 'store')), { code: 'ENOENT' });
+  assert.equal((await execute('approve', await assistantToken())).status, 200);
+  assert.equal((await execute('approve', await assistantToken())).status, 400);
+  const { receipts: [receipt] } = await (await fetch(origin + '/api/installer')).json();
+  assert.equal(receipt.recipe.backend, 'mise');
+  assert.equal(receipt.version, '1.2.3');
+  assert.equal(receipt.status, 'enabled');
+  assert.equal(builds, 2, 'mise and Node.js are realized once');
 });
 
 test('chat refuses a pairing token that other local users can read', async t => {

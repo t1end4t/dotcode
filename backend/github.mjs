@@ -1,6 +1,16 @@
 import { execFile } from 'node:child_process';
 import { posix } from 'node:path';
 import { promisify } from 'node:util';
+import { miseRecipe, validBinary } from './mise.mjs';
+
+// ponytail: recognize literal fields in conventional root manifests; use a TOML parser for workspace/dynamic fields.
+const section = (text, name) => text.split(/^\s*\[/m).find(part => part.startsWith(`${name}]`))?.split('\n').slice(1).join('\n') ?? '';
+const field = (text, name) => new RegExp(`^${name}\\s*=\\s*['"]([^'"\\r\\n]+)['"]\\s*(?:#.*)?$`, 'm').exec(text)?.[1];
+const commands = text => [...text.matchAll(/^[ \t]*['"]?([\w.+-]+)['"]?[ \t]*=[ \t]*['"][^'"\r\n]+['"]/gm)].map(match => match[1]);
+const releaseArchive = name => {
+  const arch = { x64: /(?:^|[-_.])(?:x86_64|amd64|x64)(?:[-_.]|$)/i, arm64: /(?:^|[-_.])(?:aarch64|arm64)(?:[-_.]|$)/i }[process.arch];
+  return process.platform === 'linux' && typeof name === 'string' && arch?.test(name) && /[-_.]linux[-_.]/i.test(name) && /\.(?:tar\.(?:gz|xz|bz2|zst)|tgz|zip)$/i.test(name);
+};
 
 const invalid = () => Object.assign(new Error('Use a GitHub repository URL such as https://github.com/owner/repo.'), { code: 'INVALID_INPUT' });
 const nonempty = value => typeof value === 'string' && Boolean(value.trim());
@@ -13,6 +23,45 @@ const releaseLabel = 'the latest GitHub release';
 const isRateLimit = status => status === 403 || status === 429;
 const rateLimitWarning = 'GitHub rate limit or access restriction. Wait and retry, or configure GITHUB_TOKEN.';
 const npmBinPath = file => posix.join('/', file.replace(/[\\:]/g, '/')).slice(1);
+const npmBins = pkg => typeof pkg?.bin === 'string' && typeof pkg.name === 'string' ? [[pkg.name.split('/').at(-1), pkg.bin]]
+  : pkg?.bin && typeof pkg.bin === 'object' && !Array.isArray(pkg.bin) ? Object.entries(pkg.bin) : [];
+const registryRepo = url => {
+  try { return githubRepo(url.replace(/^git\+/i, '').replace(/^git:\/\//i, 'https://').replace(/^github:/i, 'https://github.com/')); }
+  catch { return null; }
+};
+const pythonName = name => name?.toLowerCase().replace(/[-_.]+/g, '-');
+const releaseCommand = asset => asset.split(/[-_.](?:v?\d+\.\d+\.\d+|linux|x86_64|amd64|x64|aarch64|arm64)(?:[-_.]|$)/i)[0];
+const releaseBinaries = release => !release?.draft && !release?.prerelease && Array.isArray(release?.assets)
+  ? new Set(release.assets.map(asset => asset?.name).filter(releaseArchive).map(releaseCommand).filter(validBinary)) : new Set();
+
+async function registryRelease(fetchRemote, { source: { type, package: name }, version }, repo, signal) {
+  const packageKey = encodeURIComponent(name), versionKey = encodeURIComponent(version);
+  const endpoint = {
+    npm: `https://registry.npmjs.org/${packageKey}/${versionKey}`,
+    pipx: `https://pypi.org/pypi/${packageKey}/${versionKey}/json`,
+    cargo: `https://crates.io/api/v1/crates/${packageKey}/${versionKey}`,
+  }[type];
+  // Registry evidence describes a published version. It is not a provenance attestation.
+  const budget = AbortSignal.timeout(10000);
+  const response = await fetchRemote(endpoint, { headers: { accept: 'application/json', 'user-agent': 'DotCode' }, redirect: 'error', signal: signal ? AbortSignal.any([signal, budget]) : budget });
+  if (response.status === 404) return null;
+  if (!response.ok) throw new Error(`Registry request failed (HTTP ${response.status}).`);
+  const data = await response.json();
+  if (type === 'npm') {
+    const url = typeof data?.repository === 'string' ? data.repository : data?.repository?.url;
+    return data?.name === name && data.version === version && registryRepo(url) === repo && data.dist?.tarball
+      ? new Set(npmBins(data).filter(([, file]) => nonempty(file)).map(([binary]) => binary)) : null;
+  }
+  if (type === 'cargo') {
+    const published = data?.version;
+    return published?.crate === name && published.num === version && published.yanked === false && registryRepo(published.repository) === repo
+      ? Array.isArray(published.bin_names) ? new Set(published.bin_names) : true : null;
+  }
+  const info = data?.info;
+  const urls = [info?.home_page, ...Object.values(info?.project_urls ?? {})];
+  return typeof info?.name === 'string' && pythonName(info.name) === pythonName(name) && info.version === version &&
+    urls.some(url => registryRepo(url) === repo) && Array.isArray(data.urls) && data.urls.some(file => file?.yanked === false && file.packagetype === 'bdist_wheel');
+}
 // ponytail: a standalone Hook repo holds only hook files, support scripts, docs and metadata; widen when real hook repos carry more.
 const hookRepoFile = /^(?:(?:hooks|\.?githooks|\.claude|\.codex|scripts|docs|\.github)\/.+|[^/]+\.md|(?:LICENSE|COPYING)[^/]*|\.[^/]+|package(?:-lock)?\.json|flake\.(?:nix|lock))$/i;
 // ponytail: recognize conventional single-package layouts; use a TOML parser for custom packaging layouts.
@@ -87,7 +136,7 @@ export function createGithub({ fetchRemote = globalThis.fetch, run = promisify(e
     if (!Array.isArray(tree?.tree) || tree.truncated) throw new Error('Cannot detect from an incomplete GitHub tree.');
     return { version: revision.sha, tree: tree.tree };
   }
-  async function detectRepo(repo, credential, { topics, ref = 'HEAD', onRateLimit, appImage = false, signal } = {}) {
+  async function detectRepo(repo, credential, { topics, ref = 'HEAD', onRateLimit, appImage = false, signal, includeRecipes = false, releaseTag, recipeRef = ref } = {}) {
     const warnings = [];
     const probe = (promise, label) => promise.catch(error => {
       signal?.throwIfAborted();
@@ -97,12 +146,14 @@ export function createGithub({ fetchRemote = globalThis.fetch, run = promisify(e
         onRateLimit?.();
       }
     });
-    const [{ version, tree }, release, detectedTopics] = await Promise.all([
+    const releasePath = releaseTag ? `tags/${encodeURIComponent(releaseTag)}` : ref === 'HEAD' ? 'latest' : null;
+    const [{ version, tree }, publishedRelease, detectedTopics] = await Promise.all([
       repository(repo, credential, ref, signal),
-      ref === 'HEAD' ? probe(request(`/repos/${repo}/releases/latest`, credential, true, signal), releaseLabel) : null,
+      releasePath ? probe(request(`/repos/${repo}/releases/${releasePath}`, credential, true, signal), releaseLabel) : null,
       topics ?? probe(request(`/repos/${repo}`, credential, false, signal).then(repoTopics), 'GitHub repository topics'),
     ]);
     signal?.throwIfAborted();
+    const release = releaseTag && publishedRelease?.tag_name !== releaseTag ? null : publishedRelease;
     const files = tree.filter(entry => entry.type === 'blob' && ['100644', '100755'].includes(entry.mode));
     const paths = new Set(files.map(entry => entry.path));
     const text = async file => {
@@ -128,6 +179,12 @@ export function createGithub({ fetchRemote = globalThis.fetch, run = promisify(e
     if (detectedTopics?.some(topic => ['mcp', 'mcp-server', 'model-context-protocol'].includes(topic))) badges.push('MCP');
     const webApp = paths.has('index.html') || paths.has('public/index.html');
     const plugin = [...paths].some(file => /^\.(?:claude|codex)-plugin\/(?:plugin|marketplace)\.json$/.test(file));
+    let recipes = [];
+    const source = { githubUrl: `https://github.com/${repo}`, ref: recipeRef, subpath: '' };
+    const offer = (type, name, version, binary) => {
+      const recipe = miseRecipe(source, type, name, version, binary);
+      if (recipe) recipes.push(recipe);
+    };
     let library = false, npmApp = false;
     const pkg = paths.has('package.json') ? await probe(manifest('package.json'), 'package.json') : null;
     if (pkg) {
@@ -135,9 +192,13 @@ export function createGithub({ fetchRemote = globalThis.fetch, run = promisify(e
       const binDirectory = typeof pkg.directories?.bin === 'string' ? npmBinPath(pkg.directories.bin).replace(/\/+$/, '') : '';
       const binPaths = new Set(bins.filter(nonempty).map(npmBinPath).filter(Boolean));
       const builds = ['build', 'prepare', 'prepack'].some(script => nonempty(pkg.scripts?.[script]));
-      const generatedBin = [...binPaths].some(file => (builds || /^(lib|dist|build|out)\//.test(file)) && !tree.some(({ path }) => path === file));
-      if (generatedBin || files.some(({ path, size }) => size !== 0 && (binPaths.has(path) || binDirectory && path.startsWith(`${binDirectory}/`)))) {
+      const runnable = file => file && (files.some(entry => entry.path === file && entry.size !== 0) ||
+        (builds || /^(lib|dist|build|out)\//.test(file)) && !tree.some(entry => entry.path === file));
+      if ([...binPaths].some(runnable) || binDirectory && files.some(entry => entry.size !== 0 && entry.path.startsWith(`${binDirectory}/`))) {
         badges.push('npm CLI');
+        if (!pkg.private) for (const [command, target] of npmBins(pkg)) {
+          if (nonempty(target) && runnable(npmBinPath(target))) offer('npm', pkg.name, pkg.version, command);
+        }
       }
       npmApp = nonempty(pkg.scripts?.start) || paths.has('server.js') || webApp && nonempty(pkg.scripts?.dev);
       library = !npmApp && nonempty(pkg.name) && !pkg.private && !pkg.workspaces &&
@@ -146,12 +207,53 @@ export function createGithub({ fetchRemote = globalThis.fetch, run = promisify(e
       npmApp ||= !library && (paths.has('index.js') || nonempty(pkg.main) && paths.has(posix.normalize(pkg.main)));
       if (pkg.dependencies?.['@modelcontextprotocol/sdk'] && !badges.includes('MCP')) badges.push('MCP');
     }
+    const releaseNames = releaseBinaries(release);
+    let [releaseBinary] = releaseNames;
+    const cargo = paths.has('Cargo.toml') ? await probe(text('Cargo.toml'), 'Cargo.toml') : '';
+    if (cargo) {
+      const project = section(cargo, 'package');
+      const name = field(project, 'name');
+      const packageVersion = field(project, 'version');
+      const binaries = new Set([...cargo.matchAll(/^\s*\[\[bin\]\][^\S\n]*\n([^[]*)/gm)].map(match => field(match[1], 'name')).filter(validBinary));
+      if (paths.has('src/main.rs') && validBinary(name)) binaries.add(name);
+      if (binaries.size && !badges.includes('npm CLI')) badges.push('CLI');
+      // A crate-named archive may contain a differently named command, e.g. ripgrep/rg.
+      if (releaseBinary === name && binaries.size === 1) [releaseBinary] = binaries;
+      // Only offer prebuilt Cargo installs with evidence of a release for this crate version.
+      const releaseTag = release?.tag_name;
+      if (typeof releaseTag === 'string' && releaseTag.replace(/^v/, '') === packageVersion) {
+        for (const binary of binaries) if (releaseNames.has(binary) || releaseBinary === binary) offer('cargo', name, packageVersion, binary);
+      }
+    }
+    const python = paths.has('pyproject.toml') ? await probe(text('pyproject.toml'), 'pyproject.toml') : '';
+    if (python) {
+      const project = section(python, 'project');
+      for (const binary of commands(section(python, 'project.scripts'))) offer('pipx', field(project, 'name'), field(project, 'version'), binary);
+    }
+    // mise's Go backend compiles source. Use the GitHub backend for Go projects with a prebuilt release.
+    // ponytail: use the shared archive stem as a command hint. Verify it after approval; variant selection belongs to #46.
+    if (releaseNames.size === 1) offer('github', repo, release.tag_name, releaseBinary);
+    if (!badges.includes('CLI') && !badges.includes('npm CLI') && recipes.some(recipe => recipe.source.type !== 'npm')) badges.push('CLI');
+    if (includeRecipes) {
+      const lookups = new Map();
+      recipes = (await Promise.all(recipes.map(async recipe => {
+        const { source: { type, package: name }, version, binary } = recipe;
+        if (!['npm', 'pipx', 'cargo'].includes(type)) return recipe;
+        const key = `${type}:${name}@${version}`;
+        if (!lookups.has(key)) lookups.set(key, registryRelease(fetchRemote, recipe, repo, signal).catch(() => {
+          signal?.throwIfAborted();
+          warnings.push(`Could not verify ${key} on its public registry.`);
+        }));
+        const published = await lookups.get(key);
+        return published === true || published instanceof Set && published.has(binary) ? recipe : null;
+      }))).filter(Boolean);
+    }
     if (!badges.length && release !== undefined) {
       if (!plugin && !npmApp && paths.has('Cargo.toml')) {
-        library = paths.has('src/lib.rs') && cargoLibrary(paths, await probe(text('Cargo.toml'), 'Cargo.toml') ?? '');
+        library = paths.has('src/lib.rs') && cargoLibrary(paths, cargo ?? '');
       }
       if (!plugin && !npmApp && !paths.has('Cargo.toml') && paths.has('pyproject.toml')) {
-        library = Boolean(pythonLibrary(paths, await probe(text('pyproject.toml'), 'pyproject.toml') ?? ''));
+        library = Boolean(pythonLibrary(paths, python ?? ''));
       }
       let hook = false;
       if (flakeCli !== 'candidate' && pkg !== undefined && !plugin && !library && !npmApp && [...paths].every(file => hookRepoFile.test(file))) {
@@ -166,8 +268,10 @@ export function createGithub({ fetchRemote = globalThis.fetch, run = promisify(e
     if (flakeCli === 'candidate' && !badges.includes('Library')) badges.push('Nix flake');
     signal?.throwIfAborted();
     const error = warnings.join(' ');
-    // ponytail: badges describe repository signals; ranked Recipes belong to each Backend's follow-up issue.
-    return { detection: { source: detectorSource, checkedAt: new Date(now()).toISOString(), commit: version, badges: badges.length ? badges : ['Unknown'], skillPaths, ...(error && { error }) }, latestReleaseAt: releaseDate(release), warnings };
+    return { detection: { source: detectorSource, checkedAt: new Date(now()).toISOString(), commit: version, badges: badges.length ? badges : ['Unknown'], skillPaths,
+      ...(releaseNames.size && typeof release?.tag_name === 'string' && release.tag_name.length <= 200 &&
+        release.tag_name && !['.', '..'].includes(release.tag_name) && { releaseTag: release.tag_name }), ...(error && { error }) },
+    recipes, latestReleaseAt: releaseDate(release), warnings };
   }
   async function inspectRepo(repo, credential, onRateLimit) {
     const metadata = await request(`/repos/${repo}`, credential);
@@ -189,7 +293,7 @@ export function createGithub({ fetchRemote = globalThis.fetch, run = promisify(e
       result = { detection: { checkedAt: new Date(now()).toISOString(), commit: null, badges: ['Unknown'], skillPaths: [], error: error.message }, latestReleaseAt: releaseDate(release) };
     }
     const badges = result.detection.badges;
-    const category = badges.includes('Skill') ? 'Skills' : badges.includes('MCP') ? 'MCP servers' : badges.includes('AppImage') ? 'Desktop apps' : badges.includes('npm CLI') || badges.includes('Nix flake') ? 'Developer tools' : badges.includes('Hook') ? 'Hooks' : badges.includes('Library') ? 'Libraries' : topics[0] || 'Other';
+    const category = badges.includes('Skill') ? 'Skills' : badges.includes('MCP') ? 'MCP servers' : badges.includes('AppImage') ? 'Desktop apps' : badges.some(badge => ['CLI', 'npm CLI', 'Nix flake'].includes(badge)) ? 'Developer tools' : badges.includes('Hook') ? 'Hooks' : badges.includes('Library') ? 'Libraries' : topics[0] || 'Other';
     return {
       id: repo.replace('/', '--'), name: repo.split('/')[1], ...repoSummary(repo, metadata),
       category, categoryLabel: category, tags: topics, primaryLanguage: metadata.language || 'Unknown',

@@ -42,6 +42,7 @@ evaluate(`
   window.__chatRequests = [];
   window.__pendingPlans = [];
   const receipts = [];
+  const planReceipts = new Map();
   window.__slowSearch = null;
   window.__catalogReads = 0;
   window.__refreshAttempts = 0;
@@ -65,6 +66,10 @@ evaluate(`
   const cliReceipt = { id: 'review-cli', name: 'review', kind: 'cli', status: 'disabled', version: 'b'.repeat(40),
     recipe: { backend: 'nix', binary: 'review', source: { githubUrl: card.githubUrl, type: 'nixpkgs', attribute: 'review', subpath: '', ref: 'HEAD' } },
     activations: { cli: { path: '/fixture/bin/review', enabled: false } } };
+  const miseReceipt = { id: 'library-cli', name: 'review-library', kind: 'cli', status: 'enabled', version: '12.34.56-beta.1',
+    recipe: { backend: 'mise', binary: 'review-library', version: '12.34.56-beta.1', requirements: ['nodejs'],
+      source: { githubUrl: updated.githubUrl, type: 'npm', package: 'review-library', subpath: '', ref: 'HEAD' } },
+    activations: { cli: { path: '/fixture/bin/review-library', enabled: true } } };
   window.fetch = async (input, options) => {
     const url = new URL(String(input), location.href);
     if (url.pathname === '/api/ai/chat') {
@@ -79,9 +84,10 @@ evaluate(`
           { label: 'Default', description: 'Uses the default package or skill.' }, { label: 'Alternative', description: 'Uses the alternative setup.' },
         ] });
         const id = 'fixture-plan-' + window.__chatRequests.length;
-        const cli = receipts.length > 0;
-        const plan = { id, link: '/#plan-' + id, status: 'pending', description: cli ? 'Install CLI review from nixpkgs.' : 'Install review from skills/review for Codex and Claude.',
-          version: (cli ? 'b' : 'a').repeat(40), expiresAt: Date.now() + 3600000 };
+        const receipt = request.installCardId === updated.id ? miseReceipt : receipts.includes(skill) ? cliReceipt : skill;
+        const description = receipt === miseReceipt ? 'Install review-library via mise.' : receipt === cliReceipt ? 'Install CLI review from nixpkgs.' : 'Install review from skills/review for Codex and Claude.';
+        const plan = { id, link: '/#plan-' + id, status: 'pending', description, version: receipt.version, expiresAt: Date.now() + 3600000 };
+        planReceipts.set(id, receipt);
         window.__pendingPlans.push(plan);
         return Response.json({ reply: 'Plan ready for approval.', plans: [plan] });
       }
@@ -125,11 +131,13 @@ evaluate(`
       window.__installRequests.push([url.pathname, body]);
       if (options.headers.authorization !== 'Bearer ' + 'p'.repeat(43)) throw new Error('Decisions must send the pairing token.');
       window.__pendingPlans = window.__pendingPlans.filter(plan => plan.id !== body.planId);
+      const receipt = planReceipts.get(body.planId);
+      planReceipts.delete(body.planId);
       if (url.pathname.endsWith('/approve')) {
-        const installingSkill = !receipts.length;
-        receipts.push(installingSkill ? skill : cliReceipt);
-        window.__savedCards = window.__savedCards.map(item => item.id === card.id ? { ...item, githubUrl: card.githubUrl + '.GIT/',
-          ...(installingSkill && { detection: { ...verified.detection, source: undefined } }),
+        if (!receipt) throw new Error('Unknown fixture Plan.');
+        receipts.push(receipt);
+        if (receipt !== miseReceipt) window.__savedCards = window.__savedCards.map(item => item.id === card.id ? { ...item, githubUrl: card.githubUrl + '.GIT/',
+          ...(receipt === skill && { detection: { ...verified.detection, source: undefined } }),
         } : item);
       }
       return Response.json({ ok: true });
@@ -432,10 +440,22 @@ try {
   command('wait', '--selector', `${reviewCard} .status.disabled`);
   assert.match(evaluate(`return document.querySelector('${reviewCard}').textContent;`), /CLI.*Installed · Disabled.*bbbbbbbbbbbbnix.*nixpkgs#review · bbbbbbbbbbbb · disabled/s);
   assert.equal(evaluate(`return document.querySelector('${reviewCard} [aria-label="Enable review for Codex"]').getAttribute('aria-checked');`), 'true');
+  const miseCard = cardSelector('review-library');
+  click(`${miseCard} .rt-primary`);
+  command('wait', '--selector', choice);
+  click(`${choice}:first-child`);
+  command('wait', '--text', 'Install review-library via mise.');
+  const approvedMise = pendingPlan();
+  command('wait', '--selector', `#plan-${approvedMise} button`);
+  assert.equal(evaluate(`return document.querySelector('#plan-${approvedMise} code').textContent;`), '12.34.56-beta.1');
+  click(`#plan-${approvedMise} button:first-child`);
+  command('wait', '--selector', `${miseCard} [aria-label="Enable review-library on PATH"]`);
+  assert.match(evaluate(`return document.querySelector('${miseCard}').textContent;`), /mise \(npm:review-library\) · 12\.34\.56-beta\.1/);
   assert.deepEqual(evaluate('return window.__installRequests;'), [
     ['/api/installer/reject', { planId: rejected }],
     ['/api/installer/approve', { planId: approvedSkill }],
     ['/api/installer/approve', { planId: approvedCli }],
+    ['/api/installer/approve', { planId: approvedMise }],
   ]);
   capture('mixed-cli', ['Skill and CLI receipts matched a saved .GIT URL', 'CLI revision and disabled status', 'Skill remains enabled']);
   console.log('GitHub UI checks passed.');

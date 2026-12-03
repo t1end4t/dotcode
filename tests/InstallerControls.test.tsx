@@ -71,7 +71,7 @@ test('a Nix CLI Receipt shows its source, version, status and PATH switch, even 
   assert.doesNotMatch(render({ ...skillFirst, detection: skillOnlyBadge }), />Install CLI<\/button>/);
   assert.match(render({ ...skillFirst, detection: { ...skillOnlyBadge, nixpkgsCli: true } }), />Install CLI<\/button>/);
   assert.doesNotMatch(render({ ...skillFirst, detection: { ...skillOnlyBadge, source: undefined, nixpkgsCli: true } }), />Install CLI<\/button>/);
-  for (const badge of ['Nix flake', 'npm CLI', 'AppImage']) {
+  for (const badge of ['CLI', 'Nix flake', 'npm CLI', 'AppImage']) {
     const legacy = { ...detection, badges: ['Skill', badge] };
     assert.doesNotMatch(render({ ...skillFirst, detection: legacy }), />Install CLI<\/button>/);
     const verified = { ...legacy, source: 'github-detector' as const };
@@ -80,6 +80,24 @@ test('a Nix CLI Receipt shows its source, version, status and PATH switch, even 
   }
   assert.doesNotMatch(render({ ...mixed, detection: { ...skillOnlyBadge, nixpkgsCli: true } }), />Install(?: CLI| skill)?<\/button>/, 'Installed Components do not need another Install button');
   assert.match(render({ ...mixed, detection: { ...detection, skillPaths: ['skills/review', ''] } }), />Install skill<\/button>/, 'A root skill can still be missing');
+});
+
+test('a mise Receipt shows the exact CLI version and PATH controls', () => {
+  const original = { ...INITIAL_ITEMS[0], installed: false };
+  const version = '12.34.56-beta.1';
+  const saved: CliReceipt = {
+    id: 'tool', name: 'tool', kind: 'cli', version, storePath: '/data/store/mise/tool', status: 'enabled',
+    recipe: { backend: 'mise', version, binary: 'tool', requirements: ['nodejs'],
+      source: { githubUrl: original.githubUrl, subpath: '', ref: 'HEAD', type: 'npm', package: 'tool' } },
+    activations: { cli: { path: '/home/.dotcode/bin/tool', enabled: true } }, needsPath: true,
+  };
+  const [item] = mergeInstallerReceipts([original], [saved]);
+  assert.equal(item.currentVersion, version);
+  assert.equal(installationState(item), 'enabled');
+  const html = renderToStaticMarkup(<InstallerControls item={item} onChanged={async () => {}} onInstall={() => {}} />);
+  assert.ok(html.includes('mise (npm:tool) · ' + version));
+  assert.match(html, /role="switch" aria-label="Enable tool on PATH" aria-checked="true"/);
+  assert.doesNotMatch(html, /Codex|Claude|>Install<\/button>/);
 });
 
 test('an installed app without a Receipt is Unmanaged and display-only', () => {

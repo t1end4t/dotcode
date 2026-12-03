@@ -27,7 +27,9 @@ function validateCatalog(items, { imported = false } = {}) {
         (item.detection.error === undefined || typeof item.detection.error === 'string' && item.detection.error.length > 0 && item.detection.error.length <= 1000) &&
         (/^[a-f\d]{40}$/.test(item.detection.commit) || item.detection.commit === null && item.detection.error && item.detection.skillPaths?.length === 0) &&
         (item.detection.nixpkgsCli === undefined || item.detection.source === detectorSource && !item.detection.error && typeof item.detection.nixpkgsCli === 'boolean') &&
-        Array.isArray(item.detection.badges) && item.detection.badges.length <= 10 && item.detection.badges.every(badge => ['Skill', 'MCP', 'Nix flake', 'npm CLI', 'AppImage', 'Hook', 'Library', 'Unknown'].includes(badge)) &&
+        (item.detection.releaseTag === undefined || item.detection.source === detectorSource && typeof item.detection.releaseTag === 'string' &&
+          item.detection.releaseTag.length > 0 && item.detection.releaseTag.length <= 200 && !['.', '..'].includes(item.detection.releaseTag)) &&
+        Array.isArray(item.detection.badges) && item.detection.badges.length <= 10 && item.detection.badges.every(badge => ['Skill', 'MCP', 'CLI', 'Nix flake', 'npm CLI', 'AppImage', 'Hook', 'Library', 'Unknown'].includes(badge)) &&
         Array.isArray(item.detection.skillPaths) && item.detection.skillPaths.length <= 10000 && item.detection.skillPaths.every(value => typeof value === 'string' && value.length <= 1000 && !value.includes('\\') && !value.startsWith('/') && !value.split('/').some(part => ['.', '..'].includes(part)))) ) ||
       new Set(items.map(item => item.id)).size !== items.length ||
       new Set(items.map(item => catalogKey(item.githubUrl))).size !== items.length) throw new Error('Invalid catalog. File unchanged.');
@@ -35,6 +37,7 @@ function validateCatalog(items, { imported = false } = {}) {
     ...(!imported && item.detection && { detection: {
       ...(item.detection.source === detectorSource && { source: detectorSource }),
       checkedAt: item.detection.checkedAt, commit: item.detection.commit, badges: item.detection.badges, skillPaths: item.detection.skillPaths,
+      ...(item.detection.releaseTag && { releaseTag: item.detection.releaseTag }),
       ...(item.detection.nixpkgsCli !== undefined && { nixpkgsCli: item.detection.nixpkgsCli }), ...(item.detection.error && { error: item.detection.error }),
     } }),
   }));
@@ -218,8 +221,8 @@ export function attachApi(app, {
   const installerFailure = (res, error) => res.status(['CONFLICT', 'BUSY'].includes(error.code) ? 409 : error.code === 'NOT_FOUND' ? 404 : 400)
     .json({ error: error.message, code: error.code });
   // Callers hold the busy lock; `cards` is the Library that `card` was read from.
-  const refreshCard = async (cards, card, signal) => {
-    const refreshed = await installer.refreshDetection(card, { requireFresh: true, signal });
+  const refreshCard = async (cards, card, { signal, force } = {}) => {
+    const refreshed = await installer.refreshDetection(card, { requireFresh: true, signal, force });
     signal?.throwIfAborted();
     if (refreshed !== card) await save(validateCatalog(cards.map(entry => entry === card ? refreshed : entry)), catalogPath, signal);
     return refreshed;
@@ -229,7 +232,9 @@ export function attachApi(app, {
     signal.throwIfAborted();
     const card = cards.find(card => card.id === id);
     if (!card) throw new InstallerError('NOT_FOUND', 'Choose a Card from the Library.');
-    return refreshCard(cards, card, signal);
+    // Refresh mise-capable Cards at the start of an Install turn, then pin the resulting evidence.
+    const force = card.detection?.badges.some(badge => badge === 'CLI' || badge === 'npm CLI');
+    return refreshCard(cards, card, { signal, force });
   });
   // The busy lock keeps Library writes out while a scoped tool uses the current Card.
   const currentScopedCard = (cards, captured) => {
@@ -272,7 +277,7 @@ export function attachApi(app, {
     { name: 'list_unmanaged', description: 'List Unmanaged CLIs, skills, subagents, plugins, user units and older apps with name and port conflict warnings. Display only.',
       inputSchema: { type: 'object', properties: {} },
       call: whenIdle(() => installer.unmanaged()) },
-    { name: 'plan', readOnlyHint: false, description: 'Propose installing a detected skill (subpath) or Nix CLI (recipe) from a Library Card. Returns a Plan for the user to approve; does not install anything.',
+    { name: 'plan', readOnlyHint: false, description: 'Propose installing a detected skill or CLI from a Library Card. Returns a Plan for the user to approve; does not install anything.',
       inputSchema: { type: 'object', additionalProperties: false, properties: {
         action: { type: 'string', enum: ['install'] }, githubUrl: githubUrlSchema,
         subpath: { type: 'string', description: 'Skill directory from Detector skillPaths. Use an empty string for a root skill.' },
@@ -280,7 +285,8 @@ export function attachApi(app, {
       }, required: ['action', 'githubUrl'] },
       call: exclusive(async (args, scope, req) => {
         const { action, githubUrl, subpath, recipe } = args;
-        if (action !== 'install' || (recipe === undefined) === (subpath === undefined) || (subpath !== undefined && typeof subpath !== 'string') ||
+        const skill = recipe === undefined;
+        if (action !== 'install' || (skill ? typeof subpath !== 'string' : subpath !== undefined || !['mise', 'nix'].includes(recipe?.backend)) ||
             Object.keys(args).some(key => !['action', 'githubUrl', 'subpath', 'recipe'].includes(key))) {
           throw new InstallerError('INVALID_INPUT', 'Select a detected skill directory or CLI Recipe for an install Plan.');
         }
@@ -289,10 +295,10 @@ export function attachApi(app, {
         const cards = await loadCatalog(scope?.signal) ?? [];
         const card = scope ? currentScopedCard(cards, scope.card) : cards.find(card => catalogKey(card.githubUrl) === key);
         if (!card) throw new InstallerError('INVALID_INPUT', 'Choose the selected Card from the Library.');
-        const detected = scope ? card : await refreshCard(cards, card);
-        if (subpath !== undefined && !detected.detection.skillPaths.includes(subpath)) throw new InstallerError('INVALID_INPUT', 'Select a skill directory from the current Detector result.');
-        const proposal = await installer.plan({ action, githubUrl: card.githubUrl, ...(recipe ? { recipe } : { subpath }) },
-          detected.detection, 'mcp', Boolean(scope), scope?.signal);
+        const detected = scope ? card : await refreshCard(cards, card, { force: recipe?.backend === 'mise' });
+        if (skill && !detected.detection.skillPaths.includes(subpath)) throw new InstallerError('INVALID_INPUT', 'Select a skill directory from the current Detector result.');
+        const proposal = await installer.plan({ action, githubUrl: card.githubUrl, ...(skill ? { subpath } : { recipe }) },
+          detected.detection, 'mcp', true, scope?.signal);
         scope?.planIds.add(proposal.id);
         return mcpPlan(proposal, req);
       }) },
@@ -416,7 +422,7 @@ export function attachApi(app, {
           const refreshed = await installer.refreshDetection(card);
           if (refreshed !== card) await save(validateCatalog(cards.map(entry => entry === card ? refreshed : entry)), catalogPath);
           detection = refreshed.detection;
-          if (body.recipe?.backend !== 'nix' && body.subpath === undefined && detection?.source === detectorSource && detection.skillPaths.length === 1) {
+          if ((!body.recipe || body.recipe.backend === 'files') && body.subpath === undefined && detection?.source === detectorSource && detection.skillPaths.length === 1) {
             body = { ...body, subpath: detection.skillPaths[0] };
           }
         }
