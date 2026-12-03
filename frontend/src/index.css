@@ -97,6 +97,7 @@ input::placeholder, textarea::placeholder { color: #818181; }
 .empty { display: flex; flex-direction: column; align-items: center; gap: 14px; padding: 90px 20px; color: #999; text-align: center; }
 .empty h2 { color: #ddd; font-size: 18px; font-weight: 500; }
 .empty p { font-size: 12px; }
+.assistant-dock, .assistant-host { display: contents; }
 aside.assistant[hidden] { display: none; }
 aside.assistant { position: sticky; top: 12px; display: flex; flex-direction: column; align-self: flex-start; flex: 0 0 340px; height: calc(100dvh - 82px); max-height: calc(100dvh - 82px); border-left: 1px solid #ffffff14; background: #1d1d1d;  flex-basis: 350px;  margin: 12px 12px 12px 0;  border: 1px solid #ffffff14;  border-radius: 18px;  overflow: hidden; }
 .assistant-header { display: flex; align-items: center; justify-content: space-between; padding: 14px 18px; border-bottom: 1px solid #ffffff0d; }
@@ -120,11 +121,14 @@ aside.assistant { position: sticky; top: 12px; display: flex; flex-direction: co
 .chat-choice span, .chat-choices small { color: #999; font-size: 12px; line-height: 1.45; }
 .chat-message.user { padding: 12px; border-radius: 12px; background: #282828; }
 .chat-error { color: #f0b6ac; }
+.chat-drop { flex-shrink: 0; margin: 8px 16px 0; padding: 8px 10px; border: 1px dashed #ffffff36; border-radius: 8px; color: #b7b7b7; font-size: 12px; text-align: center; }
 .chat-context { margin: 12px 16px 0; padding: 10px 12px; border: 1px solid #3d3d3d; border-radius: 10px; background: #222;  border-color: #ffffff14; }
 .chat-context > div:first-child { display: flex; align-items: center; gap: 7px; }
 .chat-context strong { font-size: 13px; font-weight: 500; }
 .chat-context .icon-button { margin-left: auto; width: 24px; height: 24px; }
 .chat-context > span { display: block; font-size: 12px; color: #999; overflow-wrap: anywhere; }
+.chat-attachments { display: flex; flex-wrap: wrap; gap: 6px; flex-shrink: 0; max-height: 20vh; overflow: auto; list-style: none; padding: 6px; }
+.chat-attachments > li { display: flex; align-items: center; gap: 4px; max-width: 100%; padding-left: 7px; border-radius: 6px; background: #303030; color: #ddd; font-size: 12px; overflow-wrap: anywhere; }
 .context-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin-top: 10px; }
 .context-actions > span { color: #999; font-size: 12px; }
 .context-actions .button { min-height: 32px; font-size: 12px; }
@@ -141,20 +145,16 @@ aside.assistant { position: sticky; top: 12px; display: flex; flex-direction: co
 .action-announcement { position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%); z-index: 5; display: flex; align-items: center; gap: 8px; max-width: calc(100vw - 24px); padding: 8px 10px 8px 15px; border: 1px solid #666; border-radius: 10px; background: #303030; color: #ddd; font-size: 12px; box-shadow: 0 4px 20px #0003; }
 .dialog { width: min(460px, calc(100vw - 32px)); padding: 24px; border: 1px solid #555; border-radius: 18px; background: #242424; color: #ddd;  border-color: #ffffff26; }
 .dialog::backdrop { background: #0009; }
-.dialog header { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 16px; }
-.dialog h2 { font-size: 18px; font-weight: 500; }
-.dialog p { margin-top: 12px; font-size: 14px; line-height: 1.7; }
-.dialog .dialog-note { color: #aaa; font-size: 12px; }
-.dialog label { display: block; margin: 16px 0 8px; font-size: 13px; }
-.dialog input { width: 100%; min-height: 40px; padding: 8px 10px; border: 1px solid #666; border-radius: 8px; background: #1a1a1a; color: #eee; font-size: 14px; }
-.dialog input[aria-invalid=true] { border-color: #dc9a90; }
-.dialog .field-error { color: #efaea4; font-size: 12px; }
-.dialog footer { display: flex; justify-content: flex-end; gap: 8px; margin-top: 24px; }
+.dialog > form > header { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 16px; }
+.dialog > form h2 { font-size: 18px; font-weight: 500; }
+.dialog > form > p { margin-top: 12px; font-size: 14px; line-height: 1.7; }
+.dialog > form .dialog-note { color: #aaa; font-size: 12px; }
+.dialog > form > footer { display: flex; justify-content: flex-end; gap: 8px; margin-top: 24px; }
 .button.danger { border-color: #914e45; background: #703c35; color: #ffe3df; }
 .button.danger:hover { background: #8a493f; }
 @container (min-width: 1070px) { .card-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
 @container (max-width: 590px) { .card-grid { grid-template-columns: 1fr; } .toolbar { align-items: stretch; flex-direction: column; gap: 14px; } .search-filters { width: 100%; } .search { width: auto; flex: 1; } }
-@media (max-width: 800px) { aside.assistant { position: fixed; inset: 70px 12px 12px auto; margin: 0; z-index: 8; width: min(370px, calc(100% - 24px)); height: calc(100dvh - 82px); box-shadow: -12px 0 30px #0005; } .local-label { display: none; } .library { padding: 30px 24px; } .toolbar { gap: 16px; } }
+@media (max-width: 800px) { .topbar { position: sticky; top: 0; z-index: 8; } aside.assistant { position: fixed; inset: 70px 12px 12px auto; margin: 0; z-index: 8; width: min(370px, calc(100% - 24px)); height: calc(100dvh - 82px); box-shadow: -12px 0 30px #0005; } .local-label { display: none; } .library { padding: 30px 24px; } .toolbar { gap: 16px; } }
 @media (max-width: 560px) { .topbar { padding: 0 18px; gap: 20px; } .header-location { display: none; } .topbar-actions { gap: 12px; } .prototype-label { font-size: 10px; } .library { padding: 28px 18px; } .library-heading { gap: 12px; margin-bottom: 25px; } .library-heading h1 { font-size: 26px; } .library-heading p { font-size: 12px; } .library-heading .button { padding: 0 10px; font-size: 12px; } .status-tabs button { padding: 0 8px; font-size: 12px; } .status-tabs button:first-child { margin-left: -8px; }  .library-footer { font-size: 11px; } .action-announcement { font-size: 11px; } }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { scroll-behavior: auto !important; } }
 
@@ -171,19 +171,23 @@ aside.assistant { position: sticky; top: 12px; display: flex; flex-direction: co
 .context-actions > .status.enabled { color: #b1e3bf; }
 .context-actions > .status.disabled { color: #e8ca8c; }
 .library-badge { display: inline-flex; align-items: center; justify-content: center; gap: 6px; padding: 6px 10px; border: 1px solid #6db3875c; border-radius: 8px; background: #64b57d24; color: #b1e3bf; font-size: 13px; font-weight: 600; white-space: nowrap; }
-.dialog.discovery { width: min(800px, calc(100vw - 32px)); max-height: min(780px, calc(100dvh - 40px)); padding: 0; overflow: hidden; }
-.discovery[open] { display: flex; flex-direction: column; }
-.discovery > header { flex-shrink: 0; align-items: flex-start; margin: 0; padding: 22px 24px 18px; }
+.discovery-dialog { width: min(800px, calc(100vw - 32px)); max-height: min(780px, calc(100dvh - 40px)); padding: 0; overflow: hidden; }
+.discovery-dialog[open] { display: flex; }
+.discovery { display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; }
+.discovery-dialog:has(.assistant:not([hidden])) { width: min(1150px, calc(100vw - 32px)); height: min(780px, calc(100dvh - 40px)); }
+.discovery-dialog aside.assistant { position: static; align-self: stretch; flex: 0 0 min(350px, 40%); width: auto; height: auto; min-width: 0; max-height: none; margin: 0; border-width: 0 0 0 1px; border-radius: 0; box-shadow: none; }
+.discovery > header { display: flex; flex-shrink: 0; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 22px 24px 18px; }
+.discovery-actions { display: flex; flex-shrink: 0; align-items: center; gap: 4px; }
 .discovery h2 { display: flex; align-items: center; gap: 9px; font-size: 20px; }
-.discovery > header p { margin-top: 6px; color: #aaa; font-size: 13px; }
+.discovery > header p { margin-top: 6px; color: #aaa; font-size: 13px; line-height: 1.7; }
 .discovery-search { display: flex; flex-shrink: 0; gap: 10px; padding: 0 24px; }
-.dialog .discovery-query { display: flex; flex: 1; min-width: 0; align-items: center; gap: 9px; margin: 0 !important; padding: 0 12px; border: 1px solid #ffffff30; border-radius: 9px; background: #1a1a1a; color: #aaa; }
+.discovery-query { display: flex; flex: 1; min-width: 0; align-items: center; gap: 9px; margin: 0 !important; padding: 0 12px; border: 1px solid #ffffff30; border-radius: 9px; background: #1a1a1a; color: #aaa; }
 .discovery-query:focus-within { outline: 2px solid #bfcac5; outline-offset: 2px; }
 .discovery-query:has(input[aria-invalid=true]) { border-color: #dc9a90; }
-.dialog .discovery-query input { width: 100%; min-width: 0; min-height: 42px; padding: 0; border: 0; outline: 0; background: transparent; font-size: 14px; }
+.discovery-query input { width: 100%; min-width: 0; min-height: 42px; padding: 0; border: 0; outline: 0; background: transparent; color: #eee; font-size: 14px; }
 .discovery-search > .button { min-height: 42px; }
 .discovery .discovery-help { flex-shrink: 0; margin: 10px 24px 18px; color: #aaa; font-size: 12px; }
-.discovery-results { min-height: 230px; flex: 1; overflow-y: auto; overscroll-behavior: contain; border-top: 1px solid #ffffff10; }
+.discovery-results { min-height: 0; flex: 1; overflow-y: auto; overscroll-behavior: contain; border-top: 1px solid #ffffff10; }
 .connected-discovery { display: flex; flex-direction: column; min-height: 0; }
 .skill-controls { display: flex; flex-direction: column; gap: 8px; font-size: 12px; }
 .skill-controls > div { display: flex; flex-wrap: wrap; gap: 8px; }
@@ -222,8 +226,15 @@ aside.assistant { position: sticky; top: 12px; display: flex; flex-direction: co
 .discovery .discovery-notice { min-width: 0; margin: 0; color: #aaa; font-size: 12px; }
 .spinner { animation: spin 1s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
+@media (max-width: 760px) {
+  .discovery-dialog { flex-direction: column; }
+  .discovery-dialog aside.assistant { flex: 0 0 min(42%, 280px); min-height: 0; overflow-y: auto; border-width: 1px 0 0; }
+  .discovery-dialog .assistant-header { padding-block: 6px; }
+  .discovery-dialog .chat-composer { margin-block: 8px; }
+  .discovery-dialog .chat-messages { padding-block: 6px; }
+}
 @media (max-width: 560px) {
-  .dialog.discovery { width: calc(100vw - 24px); max-height: calc(100dvh - 24px); }
+  .discovery-dialog, .discovery-dialog:has(.assistant:not([hidden])) { width: calc(100vw - 24px); max-height: calc(100dvh - 24px); }
   .discovery > header { padding: 18px 16px 16px; }
   .discovery-search { gap: 8px; padding: 0 16px; }
   .discovery-search > .button { padding: 0 10px; }

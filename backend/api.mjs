@@ -316,7 +316,7 @@ export function attachApi(app, {
     next();
   };
   app.post('/api/ai/chat', requirePairing, express.json({ limit: '128kb' }), async (req, res) => {
-    const { message, githubUrl, installCardId, history = [] } = req.body ?? {};
+    const { message, githubUrls = [], installCardId, history = [] } = req.body ?? {};
     if (typeof message !== 'string' || !message.trim() || message.length > 4000 || !Array.isArray(history) || history.length > 8 ||
         history.some(entry => !['user', 'assistant'].includes(entry?.role) || typeof entry.text !== 'string' || entry.text.length > 4000)) {
       return res.status(400).json({ error: 'Enter a message of up to 4,000 characters.' });
@@ -324,11 +324,10 @@ export function attachApi(app, {
     if (installCardId !== undefined && (typeof installCardId !== 'string' || !installCardId)) {
       return res.status(400).json({ error: 'Choose a Card from the Library.' });
     }
-    let repo;
-    if (githubUrl != null) {
-      try { repo = `https://github.com/${githubRepo(githubUrl)}`; }
-      catch (error) { return res.status(400).json({ error: error.message }); }
-    }
+    if (!Array.isArray(githubUrls)) return res.status(400).json({ error: 'Attachments must be a list of GitHub repository URLs.' });
+    let repos;
+    try { repos = [...new Set(githubUrls.map(url => `https://github.com/${githubRepo(url)}`))]; }
+    catch (error) { return res.status(400).json({ error: error.message }); }
     const origin = localOrigin(req);
     if (!origin) return res.status(403).json({ error: 'The Assistant requires a loopback connection.' });
     if (chatRunning) return res.status(409).json({ error: 'The Assistant is answering another question. Try again shortly.' });
@@ -355,7 +354,7 @@ export function attachApi(app, {
       signal.throwIfAborted();
       const tools = card ? [...readTools, 'plan', 'plan_status'] : readTools;
       const scope = assistant = { token: newBearer(), tools, card, planIds: new Set(), signal };
-      const { reply, choices } = await answerChat({ message: message.trim(), githubUrl: card?.githubUrl ?? repo, card,
+      const { reply, choices } = await answerChat({ message: message.trim(), githubUrls: card ? [card.githubUrl] : repos, card,
         history: history.map(({ role, text }) => ({ role, text })), mcpUrl: `${origin}/mcp`,
         token: scope.token, tools, signal, createCodex });
       if (!res.destroyed) res.json({ reply, ...(choices.length && { choices }), ...(card && { plans: installer.listPlans().filter(plan => scope.planIds.has(plan.id)) }) });

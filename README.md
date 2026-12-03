@@ -48,7 +48,8 @@ DotCode does not remove it or run its old lifecycle scripts.
 
 ### Ask the Assistant
 
-Select **Ask assistant** on a Card, or open **Assistant** and include a GitHub
+Select **Attach to chat** on a Card or GitHub search result, or drag it into the
+**Assistant**. Attach multiple repositories to compare them, or include a GitHub
 repository name or URL in your question. The integrated Codex SDK reads repository
 metadata and READMEs through a server-enforced subset of DotCode’s read-only
 MCP tools. The Assistant disables Codex’s shell and code mode and starts in a
