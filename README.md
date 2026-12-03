@@ -48,7 +48,8 @@ DotCode does not remove it or run its old lifecycle scripts.
 
 ### Ask the Assistant
 
-Select **Ask assistant** on a Card, or open **Assistant** and include a GitHub
+Select **Attach to chat** on a Card or GitHub search result, or drag it into the
+**Assistant**. Attach multiple repositories to compare them, or include a GitHub
 repository name or URL in your question. The integrated Codex SDK reads repository
 metadata and READMEs through a server-enforced subset of DotCode’s read-only
 MCP tools. The Assistant disables Codex’s shell and code mode and starts in a
@@ -221,6 +222,18 @@ Requirement out-links stay under `DOTCODE_HOME/store/mise/<component>/<version>`
 Uninstall removes the version and its out-links, not shared caches or application
 data. Activation calls the Store executable directly, with Requirements added to
 PATH only for that invocation. No mise shims or global PATH edits are used.
+
+The top-ranked Recipe is the default unless the user chooses another. A flake
+Plan uses the Card's detected commit. A nixpkgs match needs a repository URL
+match and either a valid `meta.mainProgram` or a separate `bin` output with a
+valid `pname`. Discovery failures appear in `warnings`; a failed nixpkgs lookup
+does not block a detected mise or flake Recipe.
+
+A mixed Card offers **Install skill** for remaining skill directories and
+**Install CLI** when the Detector has CLI evidence. The optional nixpkgs lookup
+on Skill Cards has a five-second budget; if it times out, skills remain
+installable and CLI availability stays unknown. Search for the repository and
+use **Refresh detection** to pick up new evidence on a previously saved Card.
 
 Pass the chosen `recipe`, the same `githubUrl`, and `action: "install"` to
 `POST /api/installer/plan`, then pass the returned `id` as `planId` to

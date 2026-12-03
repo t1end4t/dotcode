@@ -72,13 +72,12 @@ click('[aria-controls="assistant"]');
 assert.equal(evaluate(`return document.activeElement.id;`), 'chat-input');
 input('#chat-input', 'test draft');
 click('[aria-label="Close assistant"]');
-click('[aria-label="Ask assistant about Context7"]');
+click('[aria-label="Attach upstash/context7 to chat"]');
 assert.equal(evaluate(`return document.querySelector("#chat-input").value;`), 'test draft');
-assert.equal(evaluate(`return document.querySelector(".chat-context strong").textContent;`), 'Context7');
+assert.equal(evaluate(`return document.querySelector(".chat-attachments li span").textContent;`), 'upstash/context7');
+assert.equal(evaluate(`return document.querySelectorAll(".chat-message").length;`), 0, 'Attaching does not send');
 click('.chat-composer button[type="submit"]');
 assert.equal(evaluate(`return document.querySelectorAll(".chat-message").length;`), 2);
-click('.context-actions .button');
-assert.equal(checked('Context7'), 'true', 'Chat action must update Card');
 click('[aria-label="Close assistant"]');
 assert.equal(evaluate(`return document.activeElement.getAttribute("aria-controls");`), 'assistant');
 // Deterministic GitHub boundary: no credentials, no live API writes, restored after the check.

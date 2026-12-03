@@ -1,18 +1,19 @@
 import { randomUUID } from 'node:crypto';
-import { lstat, mkdir, readFile, readdir, realpath, rename, stat, symlink, writeFile } from 'node:fs/promises';
+import { addAbortListener } from 'node:events';
+import { lstat, mkdir, readFile, readdir, realpath, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import express from 'express';
 import { createInstaller, InstallerError } from './installer.mjs';
-import { githubKey as catalogKey, githubRepo } from './github.mjs';
+import { detectorSource, githubKey as catalogKey, githubRepo } from './github.mjs';
 import { attachMcp, fileBearer, hasBearer, newBearer } from './mcp.mjs';
 import { answerChat } from './chat.mjs';
 
 const textFields = ['name', 'githubUrl', 'action', 'location', 'method', 'configurationNotes', 'version'];
 const catalogFields = ['id', 'name', 'repo', 'githubUrl', 'category', 'categoryLabel', 'description', 'primaryLanguage', 'defaultInstallCommand', 'customNotes', 'customCommand'];
-function validateCatalog(items) {
+function validateCatalog(items, { imported = false } = {}) {
   if (!Array.isArray(items) || items.length > 200 || !items.every(item => item &&
       catalogFields.every(field => typeof item[field] === 'string' && item[field].length <= 16000) && item.id.trim() && item.name.trim() &&
       item.category.trim() && item.category.length <= 80 && /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/?$/.test(item.githubUrl) &&
@@ -21,16 +22,24 @@ function validateCatalog(items) {
       (item.iconUrl === undefined || typeof item.iconUrl === 'string' && item.iconUrl.length <= 2048 && /^https:\/\/(?:avatars|raw)\.githubusercontent\.com\//.test(item.iconUrl)) &&
       (item.stars === undefined || Number.isSafeInteger(item.stars) && item.stars >= 0) &&
       (item.latestReleaseAt == null || typeof item.latestReleaseAt === 'string' && Number.isFinite(Date.parse(item.latestReleaseAt))) &&
-      (item.detection === undefined || item.detection &&
+      (imported || item.detection === undefined || item.detection &&
         typeof item.detection.checkedAt === 'string' && Number.isFinite(Date.parse(item.detection.checkedAt)) &&
         (item.detection.error === undefined || typeof item.detection.error === 'string' && item.detection.error.length > 0 && item.detection.error.length <= 1000) &&
         (/^[a-f\d]{40}$/.test(item.detection.commit) || item.detection.commit === null && item.detection.error && item.detection.skillPaths?.length === 0) &&
+        (item.detection.nixpkgsCli === undefined || item.detection.source === detectorSource && !item.detection.error && typeof item.detection.nixpkgsCli === 'boolean') &&
+        (item.detection.releaseTag === undefined || item.detection.source === detectorSource && typeof item.detection.releaseTag === 'string' &&
+          item.detection.releaseTag.length > 0 && item.detection.releaseTag.length <= 200 && !['.', '..'].includes(item.detection.releaseTag)) &&
         Array.isArray(item.detection.badges) && item.detection.badges.length <= 10 && item.detection.badges.every(badge => ['Skill', 'MCP', 'CLI', 'Nix flake', 'npm CLI', 'AppImage', 'Hook', 'Library', 'Unknown'].includes(badge)) &&
         Array.isArray(item.detection.skillPaths) && item.detection.skillPaths.length <= 10000 && item.detection.skillPaths.every(value => typeof value === 'string' && value.length <= 1000 && !value.includes('\\') && !value.startsWith('/') && !value.split('/').some(part => ['.', '..'].includes(part)))) ) ||
       new Set(items.map(item => item.id)).size !== items.length ||
       new Set(items.map(item => catalogKey(item.githubUrl))).size !== items.length) throw new Error('Invalid catalog. File unchanged.');
   return items.map(item => ({ ...Object.fromEntries([...catalogFields, 'stars', 'latestReleaseAt', 'kind', 'iconUrl'].filter(field => item[field] !== undefined).map(field => [field, item[field]])), tags: item.tags,
-    ...(item.detection && { detection: { checkedAt: item.detection.checkedAt, commit: item.detection.commit, badges: item.detection.badges, skillPaths: item.detection.skillPaths, ...(item.detection.error && { error: item.detection.error }) } }),
+    ...(!imported && item.detection && { detection: {
+      ...(item.detection.source === detectorSource && { source: detectorSource }),
+      checkedAt: item.detection.checkedAt, commit: item.detection.commit, badges: item.detection.badges, skillPaths: item.detection.skillPaths,
+      ...(item.detection.releaseTag && { releaseTag: item.detection.releaseTag }),
+      ...(item.detection.nixpkgsCli !== undefined && { nixpkgsCli: item.detection.nixpkgsCli }), ...(item.detection.error && { error: item.detection.error }),
+    } }),
   }));
 }
 
@@ -148,8 +157,8 @@ export function attachApi(app, {
   let initializingCatalog = false;
   const statePath = path.join(directory, 'inventory.json');
   const catalogPath = path.join(directory, 'catalog.json');
-  const loadCatalog = async () => {
-    try { return validateCatalog(JSON.parse(await readFile(catalogPath, 'utf8'))); }
+  const loadCatalog = async signal => {
+    try { return validateCatalog(JSON.parse(await readFile(catalogPath, { encoding: 'utf8', signal }))); }
     catch (error) { if (error.code === 'ENOENT') return null; throw error; }
   };
   const workspace = path.join(directory, 'workspace');
@@ -180,11 +189,18 @@ export function attachApi(app, {
     return { ...state, installations };
   };
   const installer = createInstaller({ ...installerOptions, directory, loadInstallations: async () => (await loadInstallations()).installations });
-  const save = async (state, file = statePath) => {
+  const save = async (state, file = statePath, signal) => {
     await prepare();
+    signal?.throwIfAborted();
     const temporary = `${file}.${randomUUID()}.tmp`;
-    await writeFile(temporary, JSON.stringify(state, null, 2), { mode: 0o600 });
-    await rename(temporary, file);
+    try {
+      await writeFile(temporary, JSON.stringify(state, null, 2), { mode: 0o600, signal });
+      signal?.throwIfAborted();
+      await rename(temporary, file);
+    } catch (error) {
+      await rm(temporary, { force: true });
+      throw error;
+    }
   };
   const prepared = prepare();
   const token = prepared.then(() => fileBearer(path.join(directory, 'mcp-token')));
@@ -205,18 +221,29 @@ export function attachApi(app, {
   const installerFailure = (res, error) => res.status(['CONFLICT', 'BUSY'].includes(error.code) ? 409 : error.code === 'NOT_FOUND' ? 404 : 400)
     .json({ error: error.message, code: error.code });
   // Callers hold the busy lock; `cards` is the Library that `card` was read from.
-  const refreshCard = async (cards, card, force = false) => {
-    const refreshed = await installer.refreshDetection(card, { requireFresh: true, force });
-    if (refreshed !== card) await save(validateCatalog(cards.map(entry => entry === card ? refreshed : entry)), catalogPath);
+  const refreshCard = async (cards, card, { signal, force } = {}) => {
+    const refreshed = await installer.refreshDetection(card, { requireFresh: true, signal, force });
+    signal?.throwIfAborted();
+    if (refreshed !== card) await save(validateCatalog(cards.map(entry => entry === card ? refreshed : entry)), catalogPath, signal);
     return refreshed;
   };
-  const cardContext = exclusive(async id => {
-    const cards = await loadCatalog() ?? [];
+  const cardContext = exclusive(async (id, signal) => {
+    const cards = await loadCatalog(signal) ?? [];
+    signal.throwIfAborted();
     const card = cards.find(card => card.id === id);
     if (!card) throw new InstallerError('NOT_FOUND', 'Choose a Card from the Library.');
-    // Start each Install turn at current HEAD, then reject revision changes within the turn.
-    return refreshCard(cards, card, true);
+    // Refresh mise-capable Cards at the start of an Install turn, then pin the resulting evidence.
+    const force = card.detection?.badges.some(badge => badge === 'CLI' || badge === 'npm CLI');
+    return refreshCard(cards, card, { signal, force });
   });
+  // The busy lock keeps Library writes out while a scoped tool uses the current Card.
+  const currentScopedCard = (cards, captured) => {
+    const current = cards.find(card => card.id === captured.id && catalogKey(card.githubUrl) === catalogKey(captured.githubUrl));
+    if (!current || !isDeepStrictEqual(current.detection, captured.detection)) {
+      throw new InstallerError('CONFLICT', 'Detector result changed. Start a new Install chat turn.');
+    }
+    return current;
+  };
   // MCP clients open the link outside the DotCode page, so it needs the server origin.
   const mcpPlan = ({ id, link, ...plan }, req) => ({ planId: id, ...plan, link: (localOrigin(req) || '') + link });
   // Opt in by name on both sides of MCP so the Assistant bearer cannot reach other tools.
@@ -235,8 +262,15 @@ export function attachApi(app, {
       } },
     { name: 'detect', description: 'Run the Detector on a repository and return ranked candidate Recipes. Does not install anything.',
       inputSchema: { type: 'object', properties: { githubUrl: githubUrlSchema, ref: { type: 'string' } }, required: ['githubUrl'] },
-      call: exclusive(({ githubUrl, ref }, scope) => installer.detect({ githubUrl, ref },
-        scope?.card && typeof githubUrl === 'string' && catalogKey(githubUrl) === catalogKey(scope.card.githubUrl) && (ref ?? 'HEAD') === 'HEAD' ? scope.card.detection.commit : undefined)) },
+      call: exclusive(async ({ githubUrl, ref }, scope) => {
+        const card = scope?.card;
+        if (card && `https://github.com/${githubRepo(githubUrl)}` === catalogKey(card.githubUrl)) {
+          if (ref !== undefined && ref !== 'HEAD') throw new InstallerError('INVALID_INPUT', 'Use the selected Card’s detected commit.');
+          const current = currentScopedCard(await loadCatalog(scope.signal) ?? [], card);
+          return installer.detect({ githubUrl, ref }, current.detection, scope.signal);
+        }
+        return installer.detect({ githubUrl, ref }, undefined, scope?.signal);
+      }) },
     { name: 'list_components', description: 'List installed Components from their Receipts with current Activation status.',
       inputSchema: { type: 'object', properties: {} },
       call: whenIdle(() => installer.snapshot()) },
@@ -247,25 +281,24 @@ export function attachApi(app, {
       inputSchema: { type: 'object', additionalProperties: false, properties: {
         action: { type: 'string', enum: ['install'] }, githubUrl: githubUrlSchema,
         subpath: { type: 'string', description: 'Skill directory from Detector skillPaths. Use an empty string for a root skill.' },
-        recipe: { type: 'object', description: 'For a CLI, pass the exact ranked Recipe object returned by detect. Omit subpath.' },
+        recipe: { type: 'object', description: 'A CLI Recipe exactly as returned in detect candidates[].recipe. Omit subpath.' },
       }, required: ['action', 'githubUrl'] },
       call: exclusive(async (args, scope, req) => {
         const { action, githubUrl, subpath, recipe } = args;
         const skill = recipe === undefined;
-        if (action !== 'install' || (skill ? typeof subpath !== 'string' : subpath !== undefined || !recipe || !['mise', 'nix'].includes(recipe.backend))
-          || Object.keys(args).some(key => !['action', 'githubUrl', 'subpath', 'recipe'].includes(key))) {
-          throw new InstallerError('INVALID_INPUT', 'Select a detected Recipe or skill directory for an install Plan.');
+        if (action !== 'install' || (skill ? typeof subpath !== 'string' : subpath !== undefined || !['mise', 'nix'].includes(recipe?.backend)) ||
+            Object.keys(args).some(key => !['action', 'githubUrl', 'subpath', 'recipe'].includes(key))) {
+          throw new InstallerError('INVALID_INPUT', 'Select a detected skill directory or CLI Recipe for an install Plan.');
         }
         const key = `https://github.com/${githubRepo(githubUrl)}`;
-        const cards = scope ? [] : await loadCatalog() ?? [];
-        const card = scope ? scope.card : cards.find(card => catalogKey(card.githubUrl) === key);
-        if (!card || catalogKey(card.githubUrl) !== key) throw new InstallerError('INVALID_INPUT', 'Choose the selected Card from the Library.');
-        // The Assistant's Card was saved by cardContext; persist only results read from the Library here.
-        const detected = scope ? await installer.refreshDetection(card, { requireFresh: true }) : await refreshCard(cards, card, !skill);
+        if (scope && catalogKey(scope.card.githubUrl) !== key) throw new InstallerError('INVALID_INPUT', 'Choose the selected Card from the Library.');
+        const cards = await loadCatalog(scope?.signal) ?? [];
+        const card = scope ? currentScopedCard(cards, scope.card) : cards.find(card => catalogKey(card.githubUrl) === key);
+        if (!card) throw new InstallerError('INVALID_INPUT', 'Choose the selected Card from the Library.');
+        const detected = scope ? card : await refreshCard(cards, card, { force: recipe?.backend === 'mise' });
         if (skill && !detected.detection.skillPaths.includes(subpath)) throw new InstallerError('INVALID_INPUT', 'Select a skill directory from the current Detector result.');
-        // The Assistant must plan against the evidence it received, not a later revision.
-        if (scope && detected !== card) throw new InstallerError('CONFLICT', 'Detector result changed. Start a new Install chat turn.');
-        const proposal = await installer.plan({ action, githubUrl: card.githubUrl, ...(skill ? { subpath } : { recipe }) }, detected.detection, 'mcp');
+        const proposal = await installer.plan({ action, githubUrl: card.githubUrl, ...(skill ? { subpath } : { recipe }) },
+          detected.detection, 'mcp', true, scope?.signal);
         scope?.planIds.add(proposal.id);
         return mcpPlan(proposal, req);
       }) },
@@ -289,7 +322,7 @@ export function attachApi(app, {
     next();
   };
   app.post('/api/ai/chat', requirePairing, express.json({ limit: '128kb' }), async (req, res) => {
-    const { message, githubUrl, installCardId, history = [] } = req.body ?? {};
+    const { message, githubUrls = [], installCardId, history = [] } = req.body ?? {};
     if (typeof message !== 'string' || !message.trim() || message.length > 4000 || !Array.isArray(history) || history.length > 8 ||
         history.some(entry => !['user', 'assistant'].includes(entry?.role) || typeof entry.text !== 'string' || entry.text.length > 4000)) {
       return res.status(400).json({ error: 'Enter a message of up to 4,000 characters.' });
@@ -297,11 +330,10 @@ export function attachApi(app, {
     if (installCardId !== undefined && (typeof installCardId !== 'string' || !installCardId)) {
       return res.status(400).json({ error: 'Choose a Card from the Library.' });
     }
-    let repo;
-    if (githubUrl != null) {
-      try { repo = `https://github.com/${githubRepo(githubUrl)}`; }
-      catch (error) { return res.status(400).json({ error: error.message }); }
-    }
+    if (!Array.isArray(githubUrls)) return res.status(400).json({ error: 'Attachments must be a list of GitHub repository URLs.' });
+    let repos;
+    try { repos = [...new Set(githubUrls.map(url => `https://github.com/${githubRepo(url)}`))]; }
+    catch (error) { return res.status(400).json({ error: error.message }); }
     const origin = localOrigin(req);
     if (!origin) return res.status(403).json({ error: 'The Assistant requires a loopback connection.' });
     if (chatRunning) return res.status(409).json({ error: 'The Assistant is answering another question. Try again shortly.' });
@@ -312,21 +344,31 @@ export function attachApi(app, {
     try {
       let card;
       if (installCardId !== undefined) {
-        try { card = await cardContext(installCardId); }
-        catch (error) { return installerFailure(res, error); }
+        try {
+          signal.throwIfAborted();
+          const { promise: aborted, reject } = Promise.withResolvers();
+          const onAbort = addAbortListener(signal, () => reject(signal.reason));
+          try {
+            // Answer on deadline even if cancellation takes time; preparation still owns the busy lock.
+            card = await Promise.race([cardContext(installCardId, signal), aborted]);
+          } finally { onAbort[Symbol.dispose](); }
+        } catch (error) {
+          signal.throwIfAborted();
+          return installerFailure(res, error);
+        }
       }
-      if (signal.aborted) return;
+      signal.throwIfAborted();
       const tools = card ? [...readTools, 'plan', 'plan_status'] : readTools;
-      const scope = assistant = { token: newBearer(), tools, card, planIds: new Set() };
-      const reply = await answerChat({ message: message.trim(), githubUrl: card?.githubUrl ?? repo, card,
+      const scope = assistant = { token: newBearer(), tools, card, planIds: new Set(), signal };
+      const { reply, choices } = await answerChat({ message: message.trim(), githubUrls: card ? [card.githubUrl] : repos, card,
         history: history.map(({ role, text }) => ({ role, text })), mcpUrl: `${origin}/mcp`,
         token: scope.token, tools, signal, createCodex });
-      if (!res.destroyed) res.json({ reply, ...(card && { plans: installer.listPlans().filter(plan => scope.planIds.has(plan.id)) }) });
+      if (!res.destroyed) res.json({ reply, ...(choices.length && { choices }), ...(card && { plans: installer.listPlans().filter(plan => scope.planIds.has(plan.id)) }) });
     } catch (error) {
       // SDK errors can contain raw provider responses, URLs or credentials.
       const auth = /\b(?:401|unauthorized|authentication|not logged in|api key)\b/i.test(error.message);
       if (!res.destroyed) res.status(signal.aborted ? 504 : 502).json({ error: signal.aborted
-        ? 'Codex took too long to answer. Try again.' : auth
+        ? (assistant ? 'Codex took too long to answer. Try again.' : 'Preparing the Card for Install took too long. Try again.') : auth
           ? 'Codex sign-in failed. Set CODEX_API_KEY or sign in with the default file-backed Codex credential store.'
           : 'Could not reach Codex or DotCode MCP. Check the connection and try again.' });
     } finally { assistant = undefined; chatRunning = false; }
@@ -376,11 +418,11 @@ export function attachApi(app, {
         const cards = await loadCatalog() ?? [];
         const card = cards.find(card => typeof req.body.githubUrl === 'string' && catalogKey(card.githubUrl) === catalogKey(req.body.githubUrl));
         if (!card) throw new Error('Choose a Card from the Library.');
-        if (card.detection) {
+        if ((body.ref ?? 'HEAD') === 'HEAD') {
           const refreshed = await installer.refreshDetection(card);
           if (refreshed !== card) await save(validateCatalog(cards.map(entry => entry === card ? refreshed : entry)), catalogPath);
           detection = refreshed.detection;
-          if ((!body.recipe || body.recipe.backend === 'files') && body.subpath === undefined && (body.ref ?? 'HEAD') === 'HEAD' && detection.skillPaths.length === 1) {
+          if ((!body.recipe || body.recipe.backend === 'files') && body.subpath === undefined && detection?.source === detectorSource && detection.skillPaths.length === 1) {
             body = { ...body, subpath: detection.skillPaths[0] };
           }
         }
@@ -459,7 +501,8 @@ export function attachApi(app, {
         if (!existing) return res.status(404).json({ error: 'Choose a Card from the Library.', code: 'NOT_FOUND' });
         if (isDeepStrictEqual(existing.detection, refresh)) return res.json({ item: existing });
         const detection = found?.detection;
-        if (!isDeepStrictEqual(detection, refresh) || Date.parse(existing.detection?.checkedAt) > Date.parse(detection.checkedAt)) {
+        if (!isDeepStrictEqual(detection, refresh) || (existing.detection?.source === detectorSource &&
+          Date.parse(existing.detection.checkedAt) > Date.parse(detection.checkedAt))) {
           return res.status(409).json({ error: 'This detection result is out of date. Search again before refreshing the Card.', code: 'CONFLICT' });
         }
         const updated = validateCatalog(items.map(item => item === existing ? { ...item, detection } : item));
@@ -479,13 +522,14 @@ export function attachApi(app, {
 
   app.put('/api/catalog', async (req, res) => {
     let items;
-    try { items = validateCatalog(req.body?.items); }
+    // Browser imports carry Card metadata, never Detector evidence.
+    try { items = validateCatalog(req.body?.items, { imported: true }); }
     catch (error) { return res.status(400).json({ error: error.message }); }
     if (busy || initializingCatalog) return res.status(409).json({ error: 'Another task is running. Retry after it finishes.' });
     initializingCatalog = true;
     try {
       if (await loadCatalog() !== null) return res.status(409).json({ error: 'Catalog already initialized. Use chat to change cards.' });
-      await save(items, catalogPath); res.json({ ok: true });
+      await save(items, catalogPath); res.json({ ok: true, items });
     }
     catch (error) { res.status(500).json({ error: error.message }); }
     finally { initializingCatalog = false; }

@@ -34,7 +34,7 @@ const releaseCommand = asset => asset.split(/[-_.](?:v?\d+\.\d+\.\d+|linux|x86_6
 const releaseBinaries = release => !release?.draft && !release?.prerelease && Array.isArray(release?.assets)
   ? new Set(release.assets.map(asset => asset?.name).filter(releaseArchive).map(releaseCommand).filter(validBinary)) : new Set();
 
-async function registryRelease(fetchRemote, { source: { type, package: name }, version }, repo) {
+async function registryRelease(fetchRemote, { source: { type, package: name }, version }, repo, signal) {
   const packageKey = encodeURIComponent(name), versionKey = encodeURIComponent(version);
   const endpoint = {
     npm: `https://registry.npmjs.org/${packageKey}/${versionKey}`,
@@ -42,7 +42,8 @@ async function registryRelease(fetchRemote, { source: { type, package: name }, v
     cargo: `https://crates.io/api/v1/crates/${packageKey}/${versionKey}`,
   }[type];
   // Registry evidence describes a published version. It is not a provenance attestation.
-  const response = await fetchRemote(endpoint, { headers: { accept: 'application/json', 'user-agent': 'DotCode' }, redirect: 'error', signal: AbortSignal.timeout(10000) });
+  const budget = AbortSignal.timeout(10000);
+  const response = await fetchRemote(endpoint, { headers: { accept: 'application/json', 'user-agent': 'DotCode' }, redirect: 'error', signal: signal ? AbortSignal.any([signal, budget]) : budget });
   if (response.status === 404) return null;
   if (!response.ok) throw new Error(`Registry request failed (HTTP ${response.status}).`);
   const data = await response.json();
@@ -82,6 +83,8 @@ const hasHook = (manifest, codex) => Object.values(manifest?.hooks ?? {}).some(g
     return field && (!codex || handler.type === 'command') && nonempty(handler[field]);
   })));
 export const referenceBadge = badges => badges?.length === 1 && ['Hook', 'Library'].includes(badges[0]) ? badges[0] : undefined;
+// Older catalog entries mixed browser imports with Detector results. Refresh entries without this marker before using them.
+export const detectorSource = 'github-detector';
 
 export const githubKey = url => url.replace(/\/$/, '').replace(/\.git$/i, '').toLowerCase();
 
@@ -93,19 +96,26 @@ export function githubRepo(value) {
 }
 
 export function createGithub({ fetchRemote = globalThis.fetch, run = promisify(execFile), now = Date.now, env = process.env, probeFlakeCli } = {}) {
-  const token = async () => {
+  const token = async signal => {
+    signal?.throwIfAborted();
     if (env.GITHUB_TOKEN?.trim()) return env.GITHUB_TOKEN.trim();
-    try { return (await run('gh', ['auth', 'token', '--hostname', 'github.com'], { timeout: 10000, maxBuffer: 8192 })).stdout.trim(); }
-    catch { return ''; }
+    try { return (await run('gh', ['auth', 'token', '--hostname', 'github.com'], { signal, timeout: 10000, maxBuffer: 8192 })).stdout.trim(); }
+    catch {
+      signal?.throwIfAborted();
+      return '';
+    }
   };
-  async function request(endpoint, credential, optional = false) {
+  async function request(endpoint, credential, optional = false, signal) {
+    signal?.throwIfAborted();
     try {
       const url = new URL(endpoint, 'https://api.github.com');
       if (url.origin !== 'https://api.github.com') throw invalid();
+      const budget = AbortSignal.timeout(15000);
       const response = await fetchRemote(url.href, {
         headers: { accept: 'application/vnd.github+json', 'user-agent': 'DotCode', ...(credential ? { authorization: `Bearer ${credential}` } : {}) },
-        redirect: 'error', signal: AbortSignal.timeout(15000),
+        redirect: 'error', signal: signal ? AbortSignal.any([signal, budget]) : budget,
       });
+      signal?.throwIfAborted();
       if (optional && response.status === 404) return null;
       if (!response.ok) throw Object.assign(new Error(isRateLimit(response.status)
         ? rateLimitWarning
@@ -114,35 +124,40 @@ export function createGithub({ fetchRemote = globalThis.fetch, run = promisify(e
         : `GitHub request failed (HTTP ${response.status}).`), { code: 'SOURCE_ERROR', status: response.status });
       return await response.json();
     } catch (error) {
+      signal?.throwIfAborted();
       if (error.code === 'SOURCE_ERROR' || error.code === 'INVALID_INPUT') throw error;
       throw Object.assign(new Error('Could not read GitHub. Check your connection and retry.'), { code: 'SOURCE_ERROR' });
     }
   }
-  async function repository(repo, credential, ref) {
-    const revision = await request(`/repos/${repo}/commits/${encodeURIComponent(ref)}`, credential);
+  async function repository(repo, credential, ref, signal) {
+    const revision = await request(`/repos/${repo}/commits/${encodeURIComponent(ref)}`, credential, false, signal);
     if (!/^[\da-f]{40}$/.test(revision?.sha)) throw new Error('GitHub returned an invalid commit.');
-    const tree = await request(`/repos/${repo}/git/trees/${revision.sha}?recursive=1`, credential);
+    const tree = await request(`/repos/${repo}/git/trees/${revision.sha}?recursive=1`, credential, false, signal);
     if (!Array.isArray(tree?.tree) || tree.truncated) throw new Error('Cannot detect from an incomplete GitHub tree.');
     return { version: revision.sha, tree: tree.tree };
   }
-  async function detectRepo(repo, credential, topics, ref = 'HEAD', onRateLimit, includeRecipes = false) {
+  async function detectRepo(repo, credential, { topics, ref = 'HEAD', onRateLimit, appImage = false, signal, includeRecipes = false, releaseTag, recipeRef = ref } = {}) {
     const warnings = [];
     const probe = (promise, label) => promise.catch(error => {
+      signal?.throwIfAborted();
       warnings.push(`Could not verify ${label}.`);
       if (isRateLimit(error.status)) {
         if (!warnings.includes(rateLimitWarning)) warnings.push(rateLimitWarning);
         onRateLimit?.();
       }
     });
-    const [{ version, tree }, release, detectedTopics] = await Promise.all([
-      repository(repo, credential, ref),
-      ref === 'HEAD' ? probe(request(`/repos/${repo}/releases/latest`, credential, true), releaseLabel) : null,
-      topics ?? probe(request(`/repos/${repo}`, credential).then(repoTopics), 'GitHub repository topics'),
+    const releasePath = releaseTag ? `tags/${encodeURIComponent(releaseTag)}` : ref === 'HEAD' ? 'latest' : null;
+    const [{ version, tree }, publishedRelease, detectedTopics] = await Promise.all([
+      repository(repo, credential, ref, signal),
+      releasePath ? probe(request(`/repos/${repo}/releases/${releasePath}`, credential, true, signal), releaseLabel) : null,
+      topics ?? probe(request(`/repos/${repo}`, credential, false, signal).then(repoTopics), 'GitHub repository topics'),
     ]);
+    signal?.throwIfAborted();
+    const release = releaseTag && publishedRelease?.tag_name !== releaseTag ? null : publishedRelease;
     const files = tree.filter(entry => entry.type === 'blob' && ['100644', '100755'].includes(entry.mode));
     const paths = new Set(files.map(entry => entry.path));
     const text = async file => {
-      const data = await request(`/repos/${repo}/contents/${file}?ref=${version}`, credential);
+      const data = await request(`/repos/${repo}/contents/${file}?ref=${version}`, credential, false, signal);
       if (typeof data?.content !== 'string') throw new Error(`GitHub returned an invalid ${file}.`);
       return base64Text(data.content);
     };
@@ -158,14 +173,14 @@ export function createGithub({ fetchRemote = globalThis.fetch, run = promisify(e
     const skillPaths = [...paths].filter(file => /(^|\/)(SKILL|skill)\.md$/.test(file)).map(file => file.includes('/') ? file.slice(0, file.lastIndexOf('/')) : '');
     const badges = [];
     if (skillPaths.length) badges.push('Skill');
-    const flakeCli = paths.has('flake.nix') && await probe(probeFlakeCli(repo, version), 'a default package in the repository flake');
+    const flakeCli = paths.has('flake.nix') && await probe(probeFlakeCli(repo, version, signal), 'a default package in the repository flake');
     if (flakeCli === true) badges.push('Nix flake');
-    if (Array.isArray(release?.assets) && release.assets.some(asset => /\.appimage$/i.test(asset?.name))) badges.push('AppImage');
+    if (appImage || (Array.isArray(release?.assets) && release.assets.some(asset => /\.appimage$/i.test(asset?.name)))) badges.push('AppImage');
     if (detectedTopics?.some(topic => ['mcp', 'mcp-server', 'model-context-protocol'].includes(topic))) badges.push('MCP');
     const webApp = paths.has('index.html') || paths.has('public/index.html');
     const plugin = [...paths].some(file => /^\.(?:claude|codex)-plugin\/(?:plugin|marketplace)\.json$/.test(file));
     let recipes = [];
-    const source = { githubUrl: `https://github.com/${repo}`, ref, subpath: '' };
+    const source = { githubUrl: `https://github.com/${repo}`, ref: recipeRef, subpath: '' };
     const offer = (type, name, version, binary) => {
       const recipe = miseRecipe(source, type, name, version, binary);
       if (recipe) recipes.push(recipe);
@@ -218,15 +233,15 @@ export function createGithub({ fetchRemote = globalThis.fetch, run = promisify(e
     // mise's Go backend compiles source. Use the GitHub backend for Go projects with a prebuilt release.
     // ponytail: use the shared archive stem as a command hint. Verify it after approval; variant selection belongs to #46.
     if (releaseNames.size === 1) offer('github', repo, release.tag_name, releaseBinary);
-    if (!badges.includes('CLI') && !badges.includes('npm CLI') && (recipes.some(recipe => recipe.source.type !== 'npm') ||
-      paths.has('go.mod') && [...paths].some(file => /^(?:cmd\/[^/]+\/)?main\.go$/.test(file)))) badges.push('CLI');
+    if (!badges.includes('CLI') && !badges.includes('npm CLI') && recipes.some(recipe => recipe.source.type !== 'npm')) badges.push('CLI');
     if (includeRecipes) {
       const lookups = new Map();
       recipes = (await Promise.all(recipes.map(async recipe => {
         const { source: { type, package: name }, version, binary } = recipe;
         if (!['npm', 'pipx', 'cargo'].includes(type)) return recipe;
         const key = `${type}:${name}@${version}`;
-        if (!lookups.has(key)) lookups.set(key, registryRelease(fetchRemote, recipe, repo).catch(() => {
+        if (!lookups.has(key)) lookups.set(key, registryRelease(fetchRemote, recipe, repo, signal).catch(() => {
+          signal?.throwIfAborted();
           warnings.push(`Could not verify ${key} on its public registry.`);
         }));
         const published = await lookups.get(key);
@@ -251,8 +266,12 @@ export function createGithub({ fetchRemote = globalThis.fetch, run = promisify(e
       else if (library && !plugin) badges.push('Library');
     }
     if (flakeCli === 'candidate' && !badges.includes('Library')) badges.push('Nix flake');
+    signal?.throwIfAborted();
     const error = warnings.join(' ');
-    return { detection: { checkedAt: new Date(now()).toISOString(), commit: version, badges: badges.length ? badges : ['Unknown'], skillPaths, ...(error && { error }) }, recipes, latestReleaseAt: releaseDate(release), warnings };
+    return { detection: { source: detectorSource, checkedAt: new Date(now()).toISOString(), commit: version, badges: badges.length ? badges : ['Unknown'], skillPaths,
+      ...(releaseNames.size && typeof release?.tag_name === 'string' && release.tag_name.length <= 200 &&
+        release.tag_name && !['.', '..'].includes(release.tag_name) && { releaseTag: release.tag_name }), ...(error && { error }) },
+    recipes, latestReleaseAt: releaseDate(release), warnings };
   }
   async function inspectRepo(repo, credential, onRateLimit) {
     const metadata = await request(`/repos/${repo}`, credential);
@@ -263,7 +282,7 @@ export function createGithub({ fetchRemote = globalThis.fetch, run = promisify(e
     const topics = repoTopics(metadata);
     let result;
     try {
-      const { detection, latestReleaseAt } = await detectRepo(repo, credential, topics, 'HEAD', onRateLimit);
+      const { detection, latestReleaseAt } = await detectRepo(repo, credential, { topics, onRateLimit });
       result = { detection, latestReleaseAt };
     }
     catch (error) {
@@ -284,7 +303,7 @@ export function createGithub({ fetchRemote = globalThis.fetch, run = promisify(e
   }
   return {
     repository: async (githubUrl, ref) => repository(githubRepo(githubUrl), await token(), ref),
-    detect: async (githubUrl, topics, ref, includeRecipes) => detectRepo(githubRepo(githubUrl), await token(), topics, ref, undefined, includeRecipes),
+    detect: async (githubUrl, options) => detectRepo(githubRepo(githubUrl), await token(options?.signal), options),
     inspect: async githubUrl => inspectRepo(githubRepo(githubUrl), await token()),
     info: async githubUrl => {
       const repo = githubRepo(githubUrl);

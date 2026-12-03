@@ -23,12 +23,12 @@ export interface ManageableItem {
   updateStatus?: string;
   updatedAt?: string;
   receipt?: Installation;
-  receipts?: Receipt[];
+  installedComponents?: Receipt[];
   stars?: number;
   iconUrl?: string;
   kind?: 'cli' | 'desktop-app' | 'skill' | 'mcp';
   latestReleaseAt?: string | null;
-  detection?: { checkedAt: string; commit: string | null; badges: string[]; skillPaths: string[]; error?: string };
+  detection?: { source?: 'github-detector'; checkedAt: string; commit: string | null; badges: string[]; skillPaths: string[]; nixpkgsCli?: boolean; releaseTag?: string; error?: string };
 }
 
 const RAW_ITEMS: ManageableItem[] = [
