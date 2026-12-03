@@ -25,3 +25,12 @@ test('results show all requested metadata, Detector badges and duplicate-safe Ad
   const empty = renderToStaticMarkup(<GitHubResults results={[]} items={[]} adding="" onAdd={() => {}} onAttach={() => {}} />);
   assert.match(empty, /No repositories found/);
 });
+
+test('Search offers to refresh legacy evidence even when detection results are unchanged', () => {
+  const legacy = { ...INITIAL_ITEMS[0], detection: { checkedAt: '2026-11-21T12:00:00Z', commit: 'a'.repeat(40), badges: ['Skill', 'npm CLI'], skillPaths: ['skills/review'] } };
+  const verified = { ...legacy, detection: { ...legacy.detection, source: 'github-detector' as const } };
+  const render = (result: typeof legacy, saved: typeof legacy) => renderToStaticMarkup(<GitHubResults results={[result]} items={[saved]} adding="" onAdd={() => {}} onAttach={() => {}} />);
+  assert.match(render(verified, legacy), />Refresh detection<\/button>/);
+  assert.doesNotMatch(render(verified, verified), />Refresh detection<\/button>/);
+  assert.doesNotMatch(render(legacy, legacy), />Refresh detection<\/button>/);
+});

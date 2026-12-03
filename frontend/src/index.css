@@ -165,6 +165,8 @@ aside.assistant { position: sticky; top: 12px; display: flex; flex-direction: co
 .status.disabled { border-color: #d1aa5a52; background: #ca9d421c; color: #e8ca8c; }
 .status.disabled .status-dot { border-color: #e8ca8c; }
 .status.available .status-dot { background: #b6bdc7; }
+.status.conflict { border-color: #e0787852; background: #d064641c; color: #f0a8a8; }
+.status.conflict .status-dot { background: #f0a8a8; }
 .context-actions > .status { color: #c6cbd3; }
 .context-actions > .status.enabled { color: #b1e3bf; }
 .context-actions > .status.disabled { color: #e8ca8c; }

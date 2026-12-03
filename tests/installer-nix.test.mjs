@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
+import { watch } from 'node:fs';
 import { mkdtemp, mkdir, readFile, readdir, readlink, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -62,6 +63,36 @@ async function fixture(t, options = {}) {
   return { root, home, directory, output, calls, installer, install };
 }
 
+test('Cancelling a Nix probe waits for a SIGTERM-resistant child to exit', { timeout: 5000 }, async t => {
+  const { installer, root } = await fixture(t, { run: undefined, skill: true });
+  const pidFile = path.join(root, 'pid');
+  await writeFile(path.join(root, 'nix'), `#!${process.execPath}
+const { renameSync, writeFileSync } = require('node:fs');
+process.on('SIGTERM', () => {});
+setTimeout(() => process.exit(), 4000);
+writeFileSync(${JSON.stringify(pidFile + '.tmp')}, String(process.pid));
+renameSync(${JSON.stringify(pidFile + '.tmp')}, ${JSON.stringify(pidFile)});
+`, { mode: 0o755 });
+  const originalPath = process.env.PATH;
+  process.env.PATH = `${root}${path.delimiter}${originalPath}`;
+  t.after(() => { process.env.PATH = originalPath; });
+  const controller = new AbortController();
+  const timeout = AbortSignal.timeout;
+  t.mock.method(AbortSignal, 'timeout', ms => ms === 5000 ? controller.signal : timeout(ms));
+  const ready = Promise.withResolvers();
+  const watcher = watch(root, (_event, name) => { if (name === 'pid') ready.resolve(); });
+  t.after(() => watcher.close());
+  const pending = installer.refreshDetection({ githubUrl, detection: {
+    source: 'github-detector', commit, checkedAt: new Date().toISOString(), badges: ['Skill'], skillPaths: [''],
+  } });
+  await ready.promise;
+  const pid = Number(await readFile(pidFile, 'utf8'));
+  t.after(() => { try { process.kill(pid, 'SIGKILL'); } catch (error) { if (error.code !== 'ESRCH') throw error; } });
+  controller.abort(new DOMException('Timed out', 'TimeoutError'));
+  await pending;
+  assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
+});
+
 test('Detector ranks repository flakes before matching nixpkgs packages and explains both on NixOS', async t => {
   const { installer, directory } = await fixture(t);
   const { candidates } = await installer.detect({ githubUrl });
@@ -86,7 +117,7 @@ test('Detector matches package source URLs and rejects unrelated packages with t
 test('Detect and Plan accept a default flake CLI without meta.mainProgram', async t => {
   const { installer } = await fixture(t, { metadata: { mainProgram: null } });
   const { candidates } = await installer.detect({ githubUrl });
-  assert.deepEqual(candidates.map(({ recipe }) => recipe.source.type), ['flake', 'nixpkgs']);
+  assert.deepEqual(candidates.map(({ recipe }) => recipe.source.type), ['flake']);
   const plan = await installer.plan({ action: 'install', githubUrl, recipe: candidates[0].recipe });
   assert.equal(plan.version, commit);
 });
@@ -223,6 +254,24 @@ test('a shared Receipt file keeps the Store and Activation rules for each Kind',
   }
 });
 
+test('an MCP Plan installs a detected Nix CLI only after approval and rejects mixed or foreign Recipes', async t => {
+  const { installer, home, calls } = await fixture(t, { flake: false });
+  const { candidates: [{ recipe }] } = await installer.detect({ githubUrl });
+  for (const body of [
+    { action: 'install', githubUrl, recipe, subpath: '' },
+    { action: 'install', githubUrl, recipe: { ...recipe, backend: 'files' } },
+    { action: 'install', githubUrl: 'https://github.com/example/other', recipe },
+    { action: 'uninstall', recipe },
+  ]) await assert.rejects(installer.plan(body, undefined, 'mcp'), { code: 'INVALID_INPUT' });
+  const plan = await installer.plan({ action: 'install', githubUrl, recipe }, undefined, 'mcp');
+  assert.equal(plan.description, `Install CLI hello from nixpkgs#hello as ${path.join(home, '.local/bin/hello')}.`);
+  assert.equal(plan.version, nixpkgsRevision);
+  assert.ok(!calls.some(([, args]) => args[0] === 'build'));
+  await assert.rejects(installer.execute(plan.id), { code: 'INVALID_PLAN' });
+  await installer.execute(plan.id, 'mcp');
+  assert.equal((await installer.snapshot()).receipts[0].status, 'enabled');
+});
+
 test('nixpkgs install pins its revision and all external commands stay within the Nix and GitHub boundaries', async t => {
   const { installer, install, calls } = await fixture(t, { flake: false });
   await install('nixpkgs');
@@ -238,15 +287,44 @@ test('nixpkgs install pins its revision and all external commands stay within th
   }
 });
 
-test('packages with a separate bin output build and remove exactly that output link', async t => {
-  const { installer, install, calls, directory, output } = await fixture(t, { outputName: 'bin', metadata: { mainProgram: null } });
-  await install();
+test('nixpkgs Plan falls back to a valid pname for a bin output with malformed mainProgram', async t => {
+  const { installer, home, calls } = await fixture(t, {
+    flake: false,
+    outputName: 'bin',
+    metadata: { mainProgram: 'bin/hello' },
+  });
+  const { candidates: [{ recipe }] } = await installer.detect({ githubUrl });
+  const plan = await installer.plan({ action: 'install', githubUrl, recipe });
+  assert.equal(plan.description, 'install hello');
+  assert.equal(plan.status, 'pending');
+  assert.ok(!calls.some(([, args]) => args[0] === 'build'));
+  await installer.execute(plan.id);
   const [receipt] = (await installer.snapshot()).receipts;
-  assert.equal(await readlink(receipt.storePath), output);
-  const build = calls.find(([, args]) => args[0] === 'build')[1];
-  assert.ok(build.includes(`github:example/hello/${commit}#^bin`));
-  await installer.execute((await installer.plan({ action: 'uninstall', componentId: receipt.id })).id);
-  assert.deepEqual(await readdir(path.join(directory, 'store/nix', receipt.id)), []);
+  assert.equal(receipt.status, 'enabled');
+  assert.equal(receipt.recipe.binary, 'hello');
+  assert.equal(receipt.activations.cli.path, path.join(home, '.local/bin/hello'));
+});
+
+test('Detector excludes nixpkgs packages with no valid executable name in metadata', async t => {
+  const { installer } = await fixture(t, {
+    flake: false,
+    outputName: 'bin',
+    metadata: { mainProgram: 'bin/hello', pname: '../hello' },
+  });
+  assert.deepEqual((await installer.detect({ githubUrl })).candidates, []);
+});
+
+test('packages with a separate bin output build and remove exactly that output link', async t => {
+  for (const [type, reference] of [['flake', `github:example/hello/${commit}#`], ['nixpkgs', `github:NixOS/nixpkgs/${nixpkgsRevision}#hello`]]) {
+    const { installer, install, calls, directory, output } = await fixture(t, { outputName: 'bin', metadata: { mainProgram: null } });
+    await install(type);
+    const [receipt] = (await installer.snapshot()).receipts;
+    assert.equal(await readlink(receipt.storePath), output);
+    const build = calls.find(([, args]) => args[0] === 'build')[1];
+    assert.ok(build.includes(`${reference}^bin`));
+    await installer.execute((await installer.plan({ action: 'uninstall', componentId: receipt.id })).id);
+    assert.deepEqual(await readdir(path.join(directory, 'store/nix', receipt.id)), []);
+  }
 });
 
 test('occupied wrapper names and symlinked parent folders are conflicts before writes or builds', async t => {

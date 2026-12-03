@@ -41,14 +41,15 @@ evaluate(`
   window.__installRequests = [];
   window.__chatRequests = [];
   window.__pendingPlans = [];
+  const receipts = [];
   window.__slowSearch = null;
   window.__catalogReads = 0;
   window.__refreshAttempts = 0;
   window.__staleRefresh = false;
   window.__refreshRequests = [];
   const card = { id: 'fixture-review', name: 'review', repo: 'example/review', githubUrl: 'https://github.com/example/review', category: 'Skills', categoryLabel: 'Skills',
-    description: 'UI test fixture: review code.', tags: ['review'], primaryLanguage: 'TypeScript', stars: 42, latestReleaseAt: '2026-11-20T12:00:00Z',
-    defaultInstallCommand: '', customNotes: '', customCommand: '', detection: { checkedAt: new Date().toISOString(), commit: 'a'.repeat(40), badges: ['Skill'], skillPaths: ['skills/review'] } };
+    description: 'UI test fixture: review code.', tags: ['review'], primaryLanguage: 'Go', stars: 42, latestReleaseAt: '2026-11-20T12:00:00Z',
+    defaultInstallCommand: '', customNotes: '', customCommand: '', detection: { source: 'github-detector', checkedAt: new Date().toISOString(), commit: 'a'.repeat(40), badges: ['Skill'], skillPaths: ['skills/review'] } };
   const references = [['review-hook', 'Hook', 'Hooks'], ['review-library', 'Library', 'Libraries']].map(([name, badge, category]) => ({
     ...card, id: 'fixture-' + name, name, repo: 'example/' + name, githubUrl: 'https://github.com/example/' + name, category, categoryLabel: category,
     latestReleaseAt: badge === 'Hook' ? null : undefined,
@@ -56,6 +57,14 @@ evaluate(`
   }));
   const legacy = { ...references[0], id: 'fixture-legacy', name: 'review-legacy', repo: 'example/review-legacy', githubUrl: 'https://github.com/example/review-legacy' };
   const updated = { ...references[1], detection: { ...references[1].detection, commit: 'b'.repeat(40), badges: ['npm CLI'] } };
+  const verified = { ...card, detection: { ...card.detection, badges: ['Skill', 'npm CLI'] } };
+  const mixed = { ...card, detection: { ...card.detection, nixpkgsCli: true } };
+  const skill = { id: 'review-skill', name: 'review', kind: 'skill', status: 'enabled', version: 'a'.repeat(40),
+    recipe: { backend: 'files', source: { githubUrl: card.githubUrl, subpath: 'skills/review', ref: 'HEAD' } },
+    activations: { codex: { enabled: true }, claude: { enabled: true } } };
+  const cliReceipt = { id: 'review-cli', name: 'review', kind: 'cli', status: 'disabled', version: 'b'.repeat(40),
+    recipe: { backend: 'nix', binary: 'review', source: { githubUrl: card.githubUrl, type: 'nixpkgs', attribute: 'review', subpath: '', ref: 'HEAD' } },
+    activations: { cli: { path: '/fixture/bin/review', enabled: false } } };
   window.fetch = async (input, options) => {
     const url = new URL(String(input), location.href);
     if (url.pathname === '/api/ai/chat') {
@@ -66,11 +75,13 @@ evaluate(`
         if (window.__chatRequests.filter(turn => turn.installCardId).length === 1) {
           await new Promise(resolve => { window.__finishInstall = resolve; });
         }
-        if (window.__chatRequests.filter(turn => turn.installCardId).length <= 3) {
-          return Response.json({ reply: 'Which skill should DotCode install?', choices: [{ label: 'Review skill', description: 'Review changes before merging.' }, { label: 'Lint skill', description: 'Check lint errors.' }] });
-        }
+        if (request.message.startsWith('Install')) return Response.json({ reply: 'Which setup do you need?', choices: [
+          { label: 'Default', description: 'Uses the default package or skill.' }, { label: 'Alternative', description: 'Uses the alternative setup.' },
+        ] });
         const id = 'fixture-plan-' + window.__chatRequests.length;
-        const plan = { id, link: '/#plan-' + id, status: 'pending', description: 'Install review from skills/review for Codex and Claude.', version: 'a'.repeat(40), expiresAt: Date.now() + 3600000 };
+        const cli = receipts.length > 0;
+        const plan = { id, link: '/#plan-' + id, status: 'pending', description: cli ? 'Install CLI review from nixpkgs.' : 'Install review from skills/review for Codex and Claude.',
+          version: (cli ? 'b' : 'a').repeat(40), expiresAt: Date.now() + 3600000 };
         window.__pendingPlans.push(plan);
         return Response.json({ reply: 'Plan ready for approval.', plans: [plan] });
       }
@@ -86,17 +97,19 @@ evaluate(`
       if (q === 'slow') await new Promise(resolve => { window.__slowSearch = resolve; });
       if (q === 'limited') return Response.json({ error: 'GitHub rate limit. Retry later.' }, { status: 429 });
       if (q.startsWith('https://example.com')) return Response.json({ error: 'Use a GitHub repository URL.' }, { status: 400 });
-      return Response.json({ results: q === 'empty' ? [] : q === 'references' ? [...references, legacy] : q === 'update' ? [updated] : [card], warning: 'No GitHub token found. Anonymous limits apply.' });
+      return Response.json({ results: q === 'empty' ? [] : q === 'references' ? [...references, legacy] : q === 'update' ? [updated] : q === 'verified' ? [verified] : q === 'mixed' ? [mixed] : [card], warning: 'No GitHub token found. Anonymous limits apply.' });
     }
     if (url.pathname === '/api/catalog/cards') {
       const request = JSON.parse(options.body);
       if (request.refreshDetection) {
         window.__refreshRequests.push(request.refreshDetection);
         const evidence = request.refreshDetection;
-        if (JSON.stringify(evidence) !== JSON.stringify(updated.detection)) throw new Error('Refresh did not send the displayed evidence.');
+        const searchResult = ({ mixed, verified, update: updated })[window.__searchCalls.at(-1)];
+        if (JSON.stringify(evidence) !== JSON.stringify(searchResult.detection)) throw new Error('Refresh did not send the displayed evidence.');
         if (window.__staleRefresh) return Response.json({ error: 'This detection result is out of date. Search again before refreshing the Card.' }, { status: 409 });
-        const index = window.__savedCards.findIndex(item => item.githubUrl === request.githubUrl);
-        if (++window.__refreshAttempts === 1) {
+        const index = window.__savedCards.findIndex(item => item.id === searchResult.id);
+        if (searchResult !== updated) window.__savedCards[index] = { ...window.__savedCards[index], detection: evidence };
+        else if (++window.__refreshAttempts === 1) {
           window.__savedCards[index] = { ...window.__savedCards[index], detection: evidence };
           throw new Error('Connection lost after saving.');
         }
@@ -112,12 +125,20 @@ evaluate(`
       window.__installRequests.push([url.pathname, body]);
       if (options.headers.authorization !== 'Bearer ' + 'p'.repeat(43)) throw new Error('Decisions must send the pairing token.');
       window.__pendingPlans = window.__pendingPlans.filter(plan => plan.id !== body.planId);
+      if (url.pathname.endsWith('/approve')) {
+        const installingSkill = !receipts.length;
+        receipts.push(installingSkill ? skill : cliReceipt);
+        window.__savedCards = window.__savedCards.map(item => item.id === card.id ? { ...item, githubUrl: card.githubUrl + '.GIT/',
+          ...(installingSkill && { detection: { ...verified.detection, source: undefined } }),
+        } : item);
+      }
       return Response.json({ ok: true });
     }
     if (url.pathname === '/api/catalog' && window.__savedCards.length) {
       window.__catalogReads++;
       return Response.json({ items: window.__savedCards });
     }
+    if (url.pathname === '/api/installer') return Response.json({ receipts });
     if (url.pathname === '/api/inventory') {
       return Response.json({ installations: [{ githubUrl: legacy.githubUrl, installed: true, version: '1.2.3', method: 'legacy', location: '/fixture/review' }] });
     }
@@ -193,7 +214,7 @@ try {
   evaluate('window.__slowSearch(); return true;');
   assert.equal(evaluate('return document.querySelectorAll(\'[aria-label="GitHub results"] article\').length;'), 0, 'Old searches must not replace newer results');
   input('https://github.com/example/review'); submit(); command('wait', '--selector', '[aria-label="Add example/review to Library"]');
-  assert.match(evaluate('return document.querySelector(\'[aria-label="GitHub results"]\').textContent;'), /42 stars.*TypeScript.*2026-11-20.*Skill/s);
+  assert.match(evaluate('return document.querySelector(\'[aria-label="GitHub results"]\').textContent;'), /42 stars.*Go.*2026-11-20.*Skill/s);
   evaluate('document.querySelector(\'[aria-label="Add example/review to Library"]\').click(); return true;');
   command('wait', '--text', 'In Library');
   assert.equal(evaluate('return document.querySelector(\'[aria-label="example/review is in Library"]\').disabled;'), true);
@@ -272,7 +293,11 @@ try {
   command('wait', '--text', 'The README describes a code review library.');
   assert.equal(evaluate(`
     const log = document.querySelector('.chat-messages');
-    await new Promise(resolve => setTimeout(resolve, 50));
+    // Background Orca tabs can suspend animation frames.
+    await Promise.race([
+      new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+      new Promise(resolve => setTimeout(resolve, 150)),
+    ]);
     const reply = log.querySelector('.chat-message.assistant p').getBoundingClientRect();
     const viewport = log.getBoundingClientRect();
     return reply.height > 0 && reply.top >= viewport.top && reply.bottom <= viewport.bottom;
@@ -338,7 +363,16 @@ try {
   command('wait', '--selector', '.tool-card[aria-label="review"]');
   assert.match(evaluate('return document.querySelector(\'.tool-card[aria-label="review"]\').textContent;'), /Skill.*Not installed.*Install/s);
   assert.doesNotMatch(evaluate('return document.querySelector(\'.tool-card[aria-label="review"]\').textContent;'), /Skill directory/);
-  const install = `${cardSelector('review')} .rt-primary`;
+  const reviewCard = cardSelector('review');
+  const install = `${reviewCard} .rt-primary`;
+  const choice = '[aria-label="Suggested answers"] .chat-choice';
+  const lastRequest = () => evaluate('return window.__chatRequests.at(-1);');
+  const pendingPlan = () => evaluate('return window.__pendingPlans.at(-1).id;');
+  const assertAnswer = message => {
+    assert.equal(lastRequest().message, message);
+    assert.equal(lastRequest().installCardId, 'fixture-review');
+    assert.equal(lastRequest().history.at(-1).text, 'Which setup do you need?');
+  };
   click('[aria-label="Remove example/review from chat"]');
   click(install);
   command('wait', '--text', 'Waiting for Codex');
@@ -346,7 +380,7 @@ try {
   assert.deepEqual(attachedRepos(), ['example/review-library']);
   assert.deepEqual(evaluate('return [window.__savedCards.length, window.__installRequests.length, window.__chatRequests.length];'), [4, 0, 5], 'Attaching during Install does not Add, Install or send');
   evaluate('window.__finishInstall(); return true;');
-  command('wait', '--text', 'Which skill should DotCode install?');
+  command('wait', '--text', 'Which setup do you need?');
   assert.equal(evaluate(`return !!document.querySelector('${suggested} button:not(:disabled)');`), false, 'Switching to attachments hides stale Install choices');
   assert.equal(evaluate('return !!document.querySelector(\'[aria-label="Remove repository context"]\');'), false);
   sendChat('Describe the queued repository.');
@@ -355,39 +389,55 @@ try {
     message: 'Describe the queued repository.', githubUrls: ['https://github.com/example/review-library'], history: [],
   });
   click(install);
-  command('wait', '--selector', `${suggested} button`);
-  sendChat('Use the skill for reviewing changes.');
-  command('wait', '--selector', `${suggested} button`);
-  assert.deepEqual(evaluate('return window.__chatRequests.at(-1);'), {
-    message: 'Use the skill for reviewing changes.', installCardId: 'fixture-review', history: [
-      { role: 'user', text: '[example/review] Install review.' },
-      { role: 'assistant', text: 'Which skill should DotCode install?' },
-      { role: 'user', text: '[example/review] Install review.' },
-      { role: 'assistant', text: 'Which skill should DotCode install?' },
-    ],
-  });
-  click(`${suggested} button`);
+  command('wait', '--selector', choice);
+  assert.equal(lastRequest().installCardId, 'fixture-review');
+  click(`${choice}:first-child`);
   command('wait', '--text', 'Plan ready for approval.');
-  assert.equal(evaluate('return window.__chatRequests.at(-1).installCardId;'), 'fixture-review');
-  assert.equal(evaluate('return window.__chatRequests.at(-1).message;'), 'Review skill');
-  assert.equal(evaluate('return "githubUrls" in window.__chatRequests.at(-1);'), false);
-  assert.deepEqual(evaluate('return window.__installRequests;'), [], 'Install and its answers only propose a Plan');
-  click('a[href="/#plan-fixture-plan-9"]');
-  command('wait', '--selector', '#plan-fixture-plan-9 button');
+  assertAnswer('Default');
+  assert.deepEqual(evaluate('return window.__installRequests;'), [], 'Install and choices must only start or continue chat');
+  const rejected = pendingPlan();
+  click(`a[href="/#plan-${rejected}"]`);
+  command('wait', '--selector', `#plan-${rejected} button`);
   capture('plan', ['Install opened the selected Card in chat', 'Plan details', 'Approval and rejection controls']);
-  click('#plan-fixture-plan-9 button:last-child');
+  click(`#plan-${rejected} button:last-child`);
   command('wait', '--text', 'Plan rejected.');
   click(install);
-  command('wait', '--selector', '#plan-fixture-plan-10 button');
-  click('#plan-fixture-plan-10 button:first-child');
-  command('wait', '--text', 'Skill installed.');
+  command('wait', '--selector', choice);
+  sendChat('Use the default skill');
+  command('wait', '--selector', '.pending-plans li button');
+  assertAnswer('Use the default skill');
+  const approvedSkill = pendingPlan();
+  click(`#plan-${approvedSkill} button:first-child`);
+  command('wait', '--selector', `${reviewCard} [aria-label="Enable review for Codex"]`);
+  assert.doesNotMatch(evaluate(`return document.querySelector('${reviewCard}').textContent;`), /Install CLI/);
+  open();
+  const refreshReview = '[aria-label="Refresh detection for example/review"]';
+  input('verified'); submit(); command('wait', '--selector', refreshReview);
+  click(refreshReview); command('wait', '--selector', '[aria-label="example/review is in Library"]');
+  close();
+  command('wait', '--text', 'Install CLI');
+  open();
+  input('mixed'); submit(); command('wait', '--selector', refreshReview);
+  click(refreshReview); command('wait', '--selector', '[aria-label="example/review is in Library"]');
+  close();
+  command('wait', '--text', 'Install CLI');
+  click(install);
+  command('wait', '--selector', choice);
+  assert.equal(lastRequest().message, 'Install a CLI from review.');
+  click(`${choice}:last-of-type`);
+  command('wait', '--selector', '.pending-plans li button');
+  assertAnswer('Alternative');
+  const approvedCli = pendingPlan();
+  click(`#plan-${approvedCli} button:first-child`);
+  command('wait', '--selector', `${reviewCard} .status.disabled`);
+  assert.match(evaluate(`return document.querySelector('${reviewCard}').textContent;`), /CLI.*Installed · Disabled.*bbbbbbbbbbbbnix.*nixpkgs#review · bbbbbbbbbbbb · disabled/s);
+  assert.equal(evaluate(`return document.querySelector('${reviewCard} [aria-label="Enable review for Codex"]').getAttribute('aria-checked');`), 'true');
   assert.deepEqual(evaluate('return window.__installRequests;'), [
-    ['/api/installer/reject', { planId: 'fixture-plan-9' }],
-    ['/api/installer/approve', { planId: 'fixture-plan-10' }],
+    ['/api/installer/reject', { planId: rejected }],
+    ['/api/installer/approve', { planId: approvedSkill }],
+    ['/api/installer/approve', { planId: approvedCli }],
   ]);
-  assert.deepEqual(attachedRepos(), ['example/review-library'], 'Starting another Install preserves queued attachments');
-  click('[aria-label="Remove repository context"]');
-  assert.equal(evaluate('return window.__chatRequests.length;'), 10, 'Removing Install context does not send');
+  capture('mixed-cli', ['Skill and CLI receipts matched a saved .GIT URL', 'CLI revision and disabled status', 'Skill remains enabled']);
   console.log('GitHub UI checks passed.');
 } finally {
   evaluate('window.fetch = window.__searchOriginalFetch; return true;');
