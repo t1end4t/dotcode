@@ -1,13 +1,14 @@
 // The app uses the Library UI with persisted Cards; standalone prototype mode keeps its fixtures.
 // ponytail: one Component per Card; add Component rows when exploring multi-Component repos.
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { ArrowRight, ArrowUpRight, BookOpen, Check, ChevronDown, Download, Github, Library, MessageSquare, Monitor, PanelRightClose, PanelRightOpen, Plus, Search, Star, Loader2, Terminal, X, Zap } from "lucide-react";
 import "./index.css";
 import { readApiJson, useCatalog } from "./useCatalog";
 import { SkillControls } from "./installer";
 import { AttachRepoButton, GitHubSearch, RepoDropTarget, repoDrag, repoDrop, repoKey } from "./components/GitHubSearch";
-import { chatScope, updateChatScope } from "./chatScope";
+import { attachToChat, chatScope, updateChatScope } from "./chatScope";
 import type { ManageableItem } from "./data/items";
 
 type Card = {
@@ -149,6 +150,13 @@ function Prototype({ catalog }: { catalog?: ReturnType<typeof useCatalog> }) {
   const searchRequest = useRef<AbortController | null>(null);
   const uninstallDialog = useRef<HTMLDialogElement>(null);
   const addDialog = useRef<HTMLDialogElement>(null);
+  const addTrigger = useRef<HTMLButtonElement>(null);
+  const assistantDock = useRef<HTMLDivElement>(null);
+  const [assistantHost] = useState(() => {
+    const host = document.createElement("div");
+    host.className = "assistant-host";
+    return host;
+  });
   const chatInput = useRef<HTMLTextAreaElement>(null);
   const pairingInput = useRef<HTMLInputElement>(null);
   const chatToggle = useRef<HTMLButtonElement>(null);
@@ -163,6 +171,25 @@ function Prototype({ catalog }: { catalog?: ReturnType<typeof useCatalog> }) {
     && `${card.name} ${card.repo} ${card.description}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()));
 
   const focusComposer = () => (chatInput.current ?? pairingInput.current)?.focus();
+  useLayoutEffect(() => {
+    const dialog = addDialog.current!;
+    // Move the same Assistant DOM into the modal. showModal() makes everything outside it inert.
+    const parent = discoveryOpen && chatOpen ? dialog : assistantDock.current;
+    const moved = assistantHost.parentElement !== parent;
+    if (moved) parent?.append(assistantHost);
+    if (discoveryOpen) {
+      const opening = !dialog.open;
+      if (opening) dialog.showModal();
+      if (opening || (moved && !chatOpen)) {
+        (dialog.querySelector<HTMLInputElement>('input[type="search"]:enabled') ?? dialog.querySelector<HTMLButtonElement>("header button"))?.focus();
+      }
+    } else if (dialog.open) {
+      dialog.close();
+      if (didAttachInDiscovery.current && chatOpen) focusComposer();
+      else addTrigger.current?.focus();
+      didAttachInDiscovery.current = false;
+    }
+  }, [assistantHost, chatOpen, discoveryOpen]);
   useEffect(() => { if (chatOpen && !addDialog.current?.open) focusComposer(); }, [chatOpen]);
   useEffect(() => { if (chatOpen) chatEnd.current?.scrollIntoView({ block: "nearest" }); }, [chatOpen, messages, chatPending, chatError]);
   useEffect(() => () => searchRequest.current?.abort(), []);
@@ -189,8 +216,9 @@ function Prototype({ catalog }: { catalog?: ReturnType<typeof useCatalog> }) {
     if (!/^https:\/\/github\.com\/[a-z\d-]{1,39}\/[\w.-]{1,100}\/?$/i.test(url)) return;
     const key = repoKey(url);
     if (['', '.', '..'].includes(key.split('/').at(-1) ?? '')) return;
-    setAttachments(previous => previous.some(attached => repoKey(attached) === key) ? previous : [...previous, url]);
-    if (!installCardId && !installCard) setContextRepo(null);
+    setScope(previous => attachToChat(previous, url));
+    setContextRepo(null);
+    setInstallCard(null);
     setChatOpen(true);
     if (addDialog.current?.open) didAttachInDiscovery.current = true;
     else if (chatOpen) focusComposer();
@@ -276,8 +304,7 @@ function Prototype({ catalog }: { catalog?: ReturnType<typeof useCatalog> }) {
     setRepoInput(value); setRepoError(""); setRepoInvalid(false); setRepoLoading(false); setRepoResults(null);
   };
   const closeDiscovery = () => {
-    searchRequest.current?.abort(); setRepoLoading(false); setDiscoveryOpen(false); addDialog.current?.close();
-    if (didAttachInDiscovery.current) { didAttachInDiscovery.current = false; focusComposer(); }
+    searchRequest.current?.abort(); setRepoLoading(false); setDiscoveryOpen(false);
   };
   const searchGitHub = async (value = repoInput) => {
     searchRequest.current?.abort();
@@ -343,7 +370,7 @@ function Prototype({ catalog }: { catalog?: ReturnType<typeof useCatalog> }) {
     </header>
     <div className="workspace">
       <main id="library" className="library" tabIndex={-1}>
-        <div className="library-heading"><div><h1>Library</h1><p>{cards.length} repositories <span> / </span> {installed} installed</p></div><button className="button primary" onClick={() => { editRepoQuery(""); setDiscoveryOpen(true); setAnnouncement(""); addDialog.current?.showModal(); }}><Plus size={16} />Add repository</button></div>
+        <div className="library-heading"><div><h1>Library</h1><p>{cards.length} repositories <span> / </span> {installed} installed</p></div><button ref={addTrigger} className="button primary" onClick={() => { editRepoQuery(""); setDiscoveryOpen(true); setAnnouncement(""); }}><Plus size={16} />Add repository</button></div>
         <div className="toolbar"><div className="status-tabs" role="group" aria-label="Installation status">{[["all", "All repositories", cards.length], ["installed", "Installed", installed], ["available", "Not installed", cards.filter(notInstalled).length]].map(([value, label, count]) => <button key={value} aria-pressed={status === value} className={status === value ? "active" : ""} onClick={() => setStatus(String(value))}>{label}<span>{count}</span></button>)}</div><div className="search-filters"><label className="search"><Search size={15} /><span className="sr-only">Search Library</span><input type="search" value={query} onChange={event => setQuery(event.target.value)} placeholder="Search repositories…" /></label><label className="kind-filter"><span className="sr-only">Kind</span><select value={kind} onChange={event => setKind(event.target.value)}><option value="all">All kinds</option>{Object.entries(kindLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select><ChevronDown size={13} /></label></div></div>
         {catalog?.inventoryError && <p role="alert" className="library-error">{catalog.inventoryError}</p>}
         {catalog && !catalog.catalogLoaded ? <p role="status">Loading Library…</p> : visible.length ? <div className="card-grid">{visible.map(card => { const Icon = card.referenceBadge === "Hook" ? Zap : card.referenceBadge === "Library" ? Library : card.kind ? icons[card.kind] : Github; const url = card.source?.githubUrl ?? `https://github.com/${card.repo}`; return <article key={card.repo} className={`tool-card ${chatOpen && (contextRepo === card.repo || attachments.some(attached => repoKey(attached) === repoKey(url))) ? "in-context" : ""}`} aria-label={card.name} {...repoDrag(url)}>
@@ -381,7 +408,8 @@ function Prototype({ catalog }: { catalog?: ReturnType<typeof useCatalog> }) {
         </section>}
         <footer className="library-footer"><span><Github size={13} />Repository descriptions from GitHub About.</span><span>{catalog ? "Cards saved to Library · installs need your approval" : "Demo installations · reload to reset"}</span></footer>
       </main>
-      <aside id="assistant" className="assistant" aria-label="Assistant" hidden={!chatOpen} {...repoDrop(attachRepo)} onKeyDown={event => { if (event.key === "Escape") closeChat(); }}>
+      <div ref={assistantDock} className="assistant-dock" />
+      {createPortal(<aside id="assistant" className="assistant" aria-label="Assistant" hidden={!chatOpen} {...repoDrop(attachRepo)} onKeyDown={event => { if (event.key === "Escape" && !discoveryOpen) closeChat(); }}>
         <header className="assistant-header"><div><MessageSquare size={16} /><h2>Assistant</h2><span className="demo-label">{catalog ? "Approval required" : "Demo"}</span></div><button className="icon-button" onClick={closeChat} aria-label="Close assistant"><PanelRightClose size={17} /></button></header>
         <div className="chat-messages" role="log" aria-label="Conversation"><div className="chat-intro"><h3>{context ? context.name : "Ask about a repository"}</h3><p>{context ? context.description : "Drag in a Card or GitHub result, or use its Attach to chat button."}</p><div className="assistant-mode">{catalog ? "Powered by Codex. The Assistant can look up repositories and propose Plans. Nothing installs until you approve a Plan." : "Preview only. AI is not connected."}</div>{!catalog && <button className="chat-suggestion" onClick={() => { setAttachments(() => []); setContextRepo("ggml-org/llama.cpp"); setDraft("Help me install llama.cpp on this machine"); chatInput.current?.focus(); }}><span>Install llama.cpp</span><ArrowRight size={14} /></button>}<button className="chat-suggestion" disabled={chatPending} onClick={() => { setDraft("Review the tools I have installed"); chatInput.current?.focus(); }}><span>Review installed tools</span><ArrowRight size={14} /></button></div>{messages.map((message, index) => <div key={index} className={`chat-message ${message.role}`}><span>{message.role === "user" ? "You" : catalog ? "Assistant" : "Assistant · demo"}</span><p>{message.text}</p>{message.planIds?.map(id => <a key={id} className="text-button" href={`/#plan-${id}`}>Review Plan</a>)}{!!message.choices?.length && message.choiceGeneration === scope.choiceGeneration && index === messages.length - 1 && <div className="chat-choices" role="group" aria-label="Suggested answers">{message.choices.map(choice => <button key={choice.label} className="chat-choice" disabled={chatPending || !pairingToken} onClick={() => answerChoice(choice)}><strong>{choice.label}</strong>{choice.description && <span>{choice.description}</span>}</button>)}<small>Or type your own answer. Choosing does not approve a Plan.</small></div>}</div>)}{chatPending && <p className="chat-message" role="status">Waiting for Codex…</p>}{chatError && <p className="chat-message chat-error" role="alert">{chatError}</p>}<div ref={chatEnd} /></div>
         {context && <div className="chat-context"><div><Github size={14} /><strong>{context.name}</strong><button className="icon-button" aria-label="Remove repository context" disabled={chatPending} onClick={() => { setContextRepo(null); setInstallCardId(null); setInstallCard(null); focusComposer(); }}><X size={13} /></button></div><span>{context.repo}</span><div className="context-actions">{!catalog && !context.referenceBadge && context.state !== "unmanaged" && (context.state === "available" ? ["install"] as const : [context.state === "enabled" ? "disable" : "enable"] as const).map(action => <button key={action} className="button" disabled={context.backend === "—"} onClick={() => { const result = act(context, action); setMessages(previous => [...previous, { role: "assistant", text: `${result} Simulated action; your machine is unchanged.` }]); }}>{actionLabels[action]} {context.name}</button>)}<span className={`status ${context.state}`}><span className="status-dot" />{context.referenceBadge ? "Not installable" : stateLabels[context.state]}</span></div></div>}
@@ -401,12 +429,19 @@ function Prototype({ catalog }: { catalog?: ReturnType<typeof useCatalog> }) {
           if (installCard) startInstall(installCard, value);
         }}><label htmlFor="assistant-token">Pair this page</label><p id="assistant-token-help">Paste the token from <code>DOTCODE_HOME/assistant-token</code> (default <code>~/.dotcode</code>). It stays in this page until you reload.</p><div><input ref={pairingInput} id="assistant-token" type="password" autoComplete="off" spellCheck={false} value={pairingDraft} onChange={event => setPairingDraft(event.target.value)} aria-describedby="assistant-token-help" /><button className="button" type="submit" disabled={!pairingDraft.trim()}>Pair</button></div></form> :
         <form className="chat-composer" onSubmit={submitChat}><label className="sr-only" htmlFor="chat-input">Message assistant</label><textarea ref={chatInput} id="chat-input" value={draft} onChange={event => setDraft(event.target.value)} placeholder="Ask about your tools…" rows={3} maxLength={4000} readOnly={chatPending} onKeyDown={event => { if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); event.currentTarget.form?.requestSubmit(); } }} /><div><span>Enter to send · Shift + Enter for a new line</span><button className="send-button" type="submit" disabled={!draft.trim() || chatPending} aria-label="Send message"><ArrowRight size={16} /></button></div></form>}
-      </aside>
+      </aside>, assistantHost)}
     </div>
     <div className="action-announcement" role="status">{announcement && <><Check size={15} />{announcement}<button className="icon-button" onClick={() => setAnnouncement("")} aria-label="Dismiss notification"><X size={14} /></button></>}</div>
     <dialog ref={uninstallDialog} className="dialog" onCancel={closeUninstall}><form method="dialog"><header><h2>Uninstall {uninstallCard?.name}?</h2><button type="button" className="icon-button" onClick={closeUninstall} aria-label="Close dialog"><X size={18} /></button></header><p>The installation will be removed. The repository stays in your Library so you can install it again.</p><p className="dialog-note">Your data and configuration are kept. This is a simulated action.</p><footer><button type="button" className="button" onClick={closeUninstall}>Cancel</button><button className="button danger" onClick={() => { if (uninstallCard) act(uninstallCard, "uninstall"); closeUninstall(); }}>Uninstall</button></footer></form></dialog>
-    <dialog ref={addDialog} className="dialog discovery" aria-labelledby="discovery-title" onCancel={closeDiscovery}>
-      <header><div><h2 id="discovery-title"><Github size={20} />Add repository</h2><p>Find a public repository and add it to your Library.</p></div><button type="button" className="icon-button" onClick={closeDiscovery} aria-label="Close add repository dialog"><X size={18} /></button></header>
+    <dialog ref={addDialog} className="dialog discovery-dialog" aria-labelledby="discovery-title" onCancel={event => { event.preventDefault(); closeDiscovery(); }}>
+      <div className="discovery">
+      <header><div><h2 id="discovery-title"><Github size={20} />Add repository</h2><p>Find a public repository and add it to your Library.</p></div><div className="discovery-actions">
+        {!chatOpen && <button type="button" className="button" aria-label="Open Assistant" aria-controls="assistant" {...repoDrop(attachRepo)} onClick={() => {
+          setChatOpen(true);
+          requestAnimationFrame(focusComposer);
+        }}><MessageSquare size={14} />Assistant</button>}
+        <button type="button" className="icon-button" onClick={closeDiscovery} aria-label="Close add repository dialog"><X size={18} /></button>
+      </div></header>
       {catalog ? discoveryOpen && <GitHubSearch items={catalog.items} onAttach={attachRepo} onCatalogChanged={async added => { await catalog.refreshCatalog(); if (added) { setQuery(""); setKind("all"); setStatus("all"); } }} /> : <><form className="discovery-search" onSubmit={event => { event.preventDefault(); void searchGitHub(); }}><label className="discovery-query"><Search size={17} /><span className="sr-only">Search GitHub</span><input autoFocus id="repo-input" type="search" value={repoInput} onChange={event => editRepoQuery(event.target.value)} placeholder="Search GitHub or paste a repository URL…" maxLength={256} aria-invalid={repoInvalid} aria-describedby={repoInvalid ? "repo-error" : "repo-help"} /></label><button type="submit" className="button primary" disabled={repoLoading}>{repoLoading ? <Loader2 size={15} className="spinner" /> : <Search size={15} />}Search</button></form>
       <p id="repo-help" className="discovery-help">Search by name, owner/repo or GitHub URL. Adding a Card does not install it.</p>
       <div className="discovery-results" aria-busy={repoLoading}>
@@ -420,9 +455,8 @@ function Prototype({ catalog }: { catalog?: ReturnType<typeof useCatalog> }) {
             return <article key={repo.repo} className="discovery-result" aria-label={repo.repo} {...repoDrag(url)}><span className="owner-avatar">{repo.avatar ? <img src={repo.avatar + "&s=80"} width="32" height="32" alt="" /> : <Github size={26} />}</span><div className="discovery-result-body"><h3><a href={`https://github.com/${repo.repo}`} target="_blank" rel="noreferrer">{repo.repo}<ArrowUpRight size={12} /><span className="sr-only"> (opens in a new tab)</span></a></h3><p>{repo.description}</p><div className="discovery-meta">{repo.language && <span>{repo.language}</span>}<span><Star size={12} />{repo.stars.toLocaleString("en-US")}<span className="sr-only"> stars</span></span></div></div><div className="discovery-result-controls">{existing ? <><span className="library-badge"><Check size={13} />In Library</span><span className={`status ${existing.state}`}><span className="status-dot" />{stateLabels[existing.state]}</span></> : <button className="button" aria-label={`Add ${repo.repo} to Library`} onClick={() => addRepo(repo)}><Plus size={14} />Add to Library</button>}<AttachRepoButton repo={repo.repo} onClick={() => attachRepo(url)} /></div></article>;
           })}</>}
       </div></>}
-      {/* A modal dialog makes the Assistant behind it inert, so Search also has a drop target inside the dialog. */}
-      <RepoDropTarget onAttach={attachRepo} count={attachments.length} />
       <footer><p className="discovery-notice" role="status">{announcement || (catalog ? "Add saves a Card without AI or installation." : "Public GitHub search · additions stay in this prototype")}</p><button className="button" onClick={closeDiscovery}>Done</button></footer>
+      </div>
     </dialog>
   </div>;
 }

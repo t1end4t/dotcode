@@ -21,8 +21,19 @@ assert.equal(url.hostname, '127.0.0.1');
 command('goto', '--url', url.origin);
 command('wait', '--selector', '.library-heading .button');
 if (process.argv[3]) command('exec', '--command', `set viewport ${Number(process.argv[3])} ${Number(process.argv[4] || 844)}`);
-evaluate('document.querySelector(".library-heading .button").click(); return true;');
+evaluate(`
+  window.__composer = document.querySelector('#assistant .chat-composer');
+  const trigger = document.querySelector('.library-heading .button');
+  trigger.focus();
+  trigger.click();
+  return true;
+`);
 command('wait', '--selector', '[aria-label="Search GitHub"]');
+assert.equal(evaluate(`
+  const search = document.querySelector('[aria-label="Search GitHub"]');
+  document.querySelector('.library-heading .button').focus();
+  return search.closest('dialog:modal') !== null && document.activeElement === search;
+`), true, 'Search focuses its input and makes the Library inert');
 evaluate(`
   window.__searchOriginalFetch = window.fetch;
   window.__searchCalls = [];
@@ -55,7 +66,7 @@ evaluate(`
         if (window.__chatRequests.filter(turn => turn.installCardId).length === 1) {
           await new Promise(resolve => { window.__finishInstall = resolve; });
         }
-        if (window.__chatRequests.filter(turn => turn.installCardId).length <= 2) {
+        if (window.__chatRequests.filter(turn => turn.installCardId).length <= 3) {
           return Response.json({ reply: 'Which skill should DotCode install?', choices: [{ label: 'Review skill', description: 'Review changes before merging.' }, { label: 'Lint skill', description: 'Check lint errors.' }] });
         }
         const id = 'fixture-plan-' + window.__chatRequests.length;
@@ -144,11 +155,21 @@ const activateAttachment = selector => {
 const dragRepo = (source, target) => evaluate(`
   const from = document.querySelector(${JSON.stringify(source)});
   const to = document.querySelector(${JSON.stringify(target)});
+  from.scrollIntoView({ block: 'nearest' });
+  const hit = (node, offset = 0) => {
+    const {left, width, top, height} = node.getBoundingClientRect();
+    const x = left + width / 2, y = top + (offset || height / 2);
+    const element = document.elementFromPoint(x, y);
+    if (!node.contains(element)) throw new Error(node.className + ' is not hit-testable at ' + x + ', ' + y + '; hit ' + element?.outerHTML.slice(0, 150));
+    return element;
+  };
+  const start = hit(from, 5);
+  const end = hit(to);
   const dataTransfer = new DataTransfer();
   const event = type => new DragEvent(type, { dataTransfer, bubbles: true, cancelable: true });
-  from.dispatchEvent(event('dragstart'));
-  if (to.dispatchEvent(event('dragover'))) throw new Error('The target does not accept repository drags.');
-  to.dispatchEvent(event('drop'));
+  start.dispatchEvent(event('dragstart'));
+  if (end.dispatchEvent(event('dragover'))) throw new Error('The target does not accept repository drags.');
+  end.dispatchEvent(event('drop'));
   from.dispatchEvent(event('dragend'));
   return true;
 `);
@@ -180,9 +201,15 @@ try {
   input('references'); submit(); command('wait', '--selector', '[aria-label="example/review-hook"] .kind-label');
   assert.match(evaluate('return document.querySelector(\'[aria-label="example/review-hook"]\').textContent;'), /Latest release: No releases/);
   assert.match(evaluate('return document.querySelector(\'[aria-label="example/review-library"]\').textContent;'), /Latest release: Unavailable/);
+  const showAssistant = 'dialog:modal button[aria-label="Open Assistant"]';
+  assert.equal(evaluate(`return !!document.querySelector(${JSON.stringify(showAssistant)});`), true,
+    'Search must let users reveal the Assistant drop target without attaching a repository first');
+  click(showAssistant);
+  assert.equal(evaluate('return document.querySelector("dialog:modal")?.contains(window.__composer);'), true,
+    'Search includes the actual Assistant in the native modal');
   activateAttachment(attach('example/review-hook'));
-  dragRepo('[aria-label="example/review-library"].discovery-result', '.discovery .chat-drop');
-  assert.equal(evaluate('return document.querySelector(".discovery [role=status].chat-drop").textContent;'), '2 repositories attached to chat');
+  dragRepo('[aria-label="example/review-library"].discovery-result', '#assistant .chat-composer');
+  assert.equal(evaluate('return document.querySelector("#assistant [role=status].chat-drop").textContent;'), '2 repositories attached to chat');
   assert.deepEqual(evaluate('return [window.__savedCards.length, window.__installRequests.length, window.__chatRequests.length];'), [1, 0, 0], 'Attaching unsaved results does not Add, Install or send');
   for (const [name, badge] of [['review-hook', 'Hook'], ['review-library', 'Library']]) {
     const selector = `[aria-label="example/${name}"]`;
@@ -193,8 +220,13 @@ try {
   }
   click(addButton('review-legacy'));
   command('wait', '--selector', '[aria-label="example/review-legacy is in Library"]');
-  capture('search', ['rate limit', 'invalid URL', 'empty', 'loading', 'stale response', 'results', 'Add', 'In Library', 'Hook', 'Library']);
-  close();
+  capture('search', ['rate limit', 'invalid URL', 'empty', 'loading', 'stale response', 'results', 'Add', 'In Library', 'Hook', 'Library', 'drop onto Assistant composer']);
+  if (process.env.DOTCODE_UI_CLICK_ATTACH) close();
+  else command('keypress', '--key', 'Escape');
+  assert.equal(evaluate(`
+    const composer = document.querySelector('#assistant .chat-composer');
+    return composer === window.__composer && !composer.closest('dialog') && document.activeElement.id === 'assistant-token';
+  `), true, 'Closing Search after attaching restores the same Assistant and focuses its composer');
   for (const [name, badge] of [['review-hook', 'Hook'], ['review-library', 'Library']]) {
     const selector = `.tool-card[aria-label="${name}"]`;
     command('wait', '--selector', selector);
@@ -210,7 +242,12 @@ try {
   assert.deepEqual(attachedRepos(), ['example/review-hook', 'example/review-library', 'example/review-legacy']);
   click('[aria-label="Remove example/review-hook from chat"]');
   click('[aria-label="Remove example/review-legacy from chat"]');
-  dragRepo(cardSelector('review'), '#assistant .chat-drop');
+  if (evaluate('return matchMedia("(max-width: 800px)").matches;')) {
+    // The narrow layout overlays the Library; a Card can still reach the Assistant toggle.
+    click('[aria-label="Close assistant"]');
+    evaluate('window.scrollTo(0, 0); return true;');
+    dragRepo(cardSelector('review'), '.assistant-toggle');
+  } else dragRepo(cardSelector('review'), '#assistant .chat-drop');
   assert.deepEqual(attachedRepos(), ['example/review-library', 'example/review']);
   assert.deepEqual(evaluate('return [window.__savedCards.length, window.__installRequests.length, window.__chatRequests.length];'), [4, 0, 0]);
   const sendChat = value => evaluate(`
@@ -281,6 +318,7 @@ try {
   assert.equal(evaluate('return window.__catalogReads;'), reads, 'Search must not refresh the catalog');
   capture('refresh', ['Search reports npm CLI for a saved Library', 'In Library and Refresh detection both visible']);
   close();
+  assert.equal(evaluate('return document.activeElement === document.querySelector(".library-heading .button");'), true, 'Closing Search without attaching returns focus to the opener');
   assert.equal(evaluate(`return document.querySelector('${cardSelector('review-library')} .status').textContent;`), 'Not installable');
   open();
   input('update'); submit(); command('wait', '--selector', refresh);
@@ -309,11 +347,21 @@ try {
   assert.deepEqual(evaluate('return [window.__savedCards.length, window.__installRequests.length, window.__chatRequests.length];'), [4, 0, 5], 'Attaching during Install does not Add, Install or send');
   evaluate('window.__finishInstall(); return true;');
   command('wait', '--text', 'Which skill should DotCode install?');
-  assert.equal(evaluate(`return !!document.querySelector('${suggested} button:not(:disabled)');`), true, 'Attaching during Install must not hide returned choices');
+  assert.equal(evaluate(`return !!document.querySelector('${suggested} button:not(:disabled)');`), false, 'Switching to attachments hides stale Install choices');
+  assert.equal(evaluate('return !!document.querySelector(\'[aria-label="Remove repository context"]\');'), false);
+  sendChat('Describe the queued repository.');
+  command('wait', '--text', 'This repository contains a review library.');
+  assert.deepEqual(evaluate('return window.__chatRequests.at(-1);'), {
+    message: 'Describe the queued repository.', githubUrls: ['https://github.com/example/review-library'], history: [],
+  });
+  click(install);
+  command('wait', '--selector', `${suggested} button`);
   sendChat('Use the skill for reviewing changes.');
   command('wait', '--selector', `${suggested} button`);
   assert.deepEqual(evaluate('return window.__chatRequests.at(-1);'), {
     message: 'Use the skill for reviewing changes.', installCardId: 'fixture-review', history: [
+      { role: 'user', text: '[example/review] Install review.' },
+      { role: 'assistant', text: 'Which skill should DotCode install?' },
       { role: 'user', text: '[example/review] Install review.' },
       { role: 'assistant', text: 'Which skill should DotCode install?' },
     ],
@@ -324,27 +372,22 @@ try {
   assert.equal(evaluate('return window.__chatRequests.at(-1).message;'), 'Review skill');
   assert.equal(evaluate('return "githubUrls" in window.__chatRequests.at(-1);'), false);
   assert.deepEqual(evaluate('return window.__installRequests;'), [], 'Install and its answers only propose a Plan');
-  click('a[href="/#plan-fixture-plan-7"]');
-  command('wait', '--selector', '#plan-fixture-plan-7 button');
+  click('a[href="/#plan-fixture-plan-9"]');
+  command('wait', '--selector', '#plan-fixture-plan-9 button');
   capture('plan', ['Install opened the selected Card in chat', 'Plan details', 'Approval and rejection controls']);
-  click('#plan-fixture-plan-7 button:last-child');
+  click('#plan-fixture-plan-9 button:last-child');
   command('wait', '--text', 'Plan rejected.');
   click(install);
-  command('wait', '--selector', '#plan-fixture-plan-8 button');
-  click('#plan-fixture-plan-8 button:first-child');
+  command('wait', '--selector', '#plan-fixture-plan-10 button');
+  click('#plan-fixture-plan-10 button:first-child');
   command('wait', '--text', 'Skill installed.');
   assert.deepEqual(evaluate('return window.__installRequests;'), [
-    ['/api/installer/reject', { planId: 'fixture-plan-7' }],
-    ['/api/installer/approve', { planId: 'fixture-plan-8' }],
+    ['/api/installer/reject', { planId: 'fixture-plan-9' }],
+    ['/api/installer/approve', { planId: 'fixture-plan-10' }],
   ]);
   assert.deepEqual(attachedRepos(), ['example/review-library'], 'Starting another Install preserves queued attachments');
   click('[aria-label="Remove repository context"]');
-  assert.equal(evaluate('return window.__chatRequests.length;'), 8, 'Removing Install context does not send');
-  sendChat('Describe the queued repository.');
-  command('wait', '--text', 'This repository contains a review library.');
-  assert.deepEqual(evaluate('return window.__chatRequests.at(-1);'), {
-    message: 'Describe the queued repository.', githubUrls: ['https://github.com/example/review-library'], history: [],
-  });
+  assert.equal(evaluate('return window.__chatRequests.length;'), 10, 'Removing Install context does not send');
   console.log('GitHub UI checks passed.');
 } finally {
   evaluate('window.fetch = window.__searchOriginalFetch; return true;');
