@@ -200,10 +200,26 @@ are not installable yet.
 The installer API supports CLI Recipes on NixOS. `POST /api/installer/detect`
 with `{ "githubUrl": "https://github.com/owner/repo" }` returns ordered
 `candidates` with a `recipe` and ranking `reason`: the repository's default
-flake package first, then nixpkgs packages whose source or metadata matches
-the repository. Variant selection is not implemented yet.
+flake package first, then nixpkgs packages with a URL matching the repository
+and either a valid `meta.mainProgram` or a separate `bin` output with a valid
+`pname`. A package with only `pname` and an executable under `out/bin` is not
+eligible, even if the name matches. DotCode checks for the executable only
+after an approved build. Variant selection is not implemented yet.
 Discovery failures are returned in `warnings`; a failed nixpkgs lookup does
 not prevent installing a detected flake.
+
+On a Card with the Nix flake badge, **Install** asks the Assistant, which runs
+`detect` and proposes a Plan through the MCP `plan` tool. The top-ranked
+Recipe is the default; an explicit choice takes precedence. A repository
+flake Plan uses the same commit as the Card's Detector result. After approval,
+the Card shows the CLI's Nix source, pinned version, status, wrapper path,
+a PATH switch (enable/disable) and **Uninstall**. **Install skill** remains
+available when the Card has detected skills without Receipts. A Card with a
+Skill Receipt can show **Install CLI** even with only a Skill badge if the
+Detector found a matching nixpkgs Recipe. The optional CLI lookup on Skill
+Cards has a five-second budget; if it times out, skill installation remains
+available and CLI availability stays unknown. Search for the repository and
+use **Refresh detection** to pick up new evidence on a previously saved Card.
 
 Pass the chosen `recipe`, the same `githubUrl`, and `action: "install"` to
 `POST /api/installer/plan`, then pass the returned `id` as `planId` to

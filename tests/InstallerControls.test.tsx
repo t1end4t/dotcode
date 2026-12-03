@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { SkillControls, installationStatus, mergeInstallerReceipts, executeInstallerAction, type SkillReceipt } from '../frontend/src/installer';
+import { InstallerControls, installationState, mergeInstallerReceipts, executeInstallerAction, type CliReceipt, type SkillReceipt } from '../frontend/src/installer';
 import { INITIAL_ITEMS } from '../frontend/src/data/items';
 
 const receipt: SkillReceipt = {
@@ -13,28 +13,79 @@ const receipt: SkillReceipt = {
 
 test('Cards expose all three installation states and independent accessible agent switches', () => {
   const item = { ...INITIAL_ITEMS[0], installed: false };
-  assert.equal(installationStatus(item), 'Not installed');
-  const available = renderToStaticMarkup(<SkillControls item={item} onChanged={async () => {}} onInstall={() => {}} />);
+  assert.equal(installationState(item), 'available');
+  const available = renderToStaticMarkup(<InstallerControls item={item} onChanged={async () => {}} onInstall={() => {}} />);
   assert.match(available, />Install<\/button>/);
   assert.doesNotMatch(available, /Skill directory|<input/);
   for (const status of ['enabled', 'disabled'] as const) {
     const saved = { ...receipt, status, activations: { ...receipt.activations, codex: { ...receipt.activations.codex, enabled: status === 'enabled' } } };
     const [installed] = mergeInstallerReceipts([item], [saved]);
-    assert.equal(installationStatus(installed), status === 'enabled' ? 'Installed · Enabled' : 'Installed · Disabled');
-    const html = renderToStaticMarkup(<SkillControls item={installed} onChanged={async () => {}} onInstall={() => {}} />);
+    assert.equal(installationState(installed), status);
+    const html = renderToStaticMarkup(<InstallerControls item={installed} onChanged={async () => {}} onInstall={() => {}} />);
     assert.match(html, /role="switch" aria-label="Enable review for Codex"/);
     assert.match(html, /role="switch" aria-label="Enable review for Claude" aria-checked="false"/);
     assert.match(html, new RegExp(`aria-label="Enable review for Codex" aria-checked="${status === 'enabled'}"`));
     assert.match(html, />Uninstall<\/button>/);
+    assert.doesNotMatch(html, />Install CLI<\/button>/);
     assert.doesNotMatch(html, /Skill directory/);
   }
   assert.equal(mergeInstallerReceipts([item], [])[0].installed, false);
 });
 
+test('a Nix CLI Receipt shows its source, version, status and PATH switch, even alongside a skill', () => {
+  const cli: CliReceipt = {
+    id: 'hello-cli', name: 'hello', kind: 'cli', version: 'b'.repeat(40), storePath: '/data/store/nix/hello', status: 'enabled', needsPath: true,
+    recipe: { backend: 'nix', binary: 'hello', source: { githubUrl: INITIAL_ITEMS[0].githubUrl, subpath: '', ref: 'HEAD', type: 'nixpkgs', attribute: 'hello' } },
+    activations: { cli: { path: '/home/.dotcode/bin/hello', enabled: true } },
+  };
+  const [item] = mergeInstallerReceipts([{ ...INITIAL_ITEMS[0], installed: false }], [cli]);
+  assert.equal(installationState(item), 'enabled');
+  assert.equal(item.currentVersion, 'bbbbbbbbbbbb');
+  const html = renderToStaticMarkup(<InstallerControls item={item} onChanged={async () => {}} onInstall={() => {}} />);
+  assert.match(html, /CLI hello/);
+  assert.match(html, /nixpkgs#hello/);
+  assert.match(html, /\/home\/.dotcode\/bin\/hello/);
+  assert.match(html, /Add \/home\/.dotcode\/bin to PATH/);
+  assert.match(html, /role="switch" aria-label="Enable hello on PATH" aria-checked="true"/);
+  assert.match(html, />Uninstall<\/button>/);
+  assert.doesNotMatch(html, /Codex|Claude/);
+  const conflict = renderToStaticMarkup(<InstallerControls item={mergeInstallerReceipts([item], [{ ...cli, status: 'conflict', error: 'Path is not owned by this Component.' }])[0]} onChanged={async () => {}} onInstall={() => {}} />);
+  assert.match(conflict, /role="alert"[^>]*>Path is not owned/);
+
+  const [mixed] = mergeInstallerReceipts([{ ...item, githubUrl: `${item.githubUrl}.GIT/` }], [receipt, {
+    ...cli, status: 'disabled', activations: { cli: { ...cli.activations.cli, enabled: false } },
+  }]);
+  assert.equal(mixed.installedComponents?.length, 2);
+  assert.equal(mixed.currentVersion, 'bbbbbbbbbbbb');
+  assert.equal(installationState(mixed), 'disabled');
+  const mixedHtml = renderToStaticMarkup(<InstallerControls item={mixed} onChanged={async () => {}} onInstall={() => {}} />);
+  assert.match(mixedHtml, /nixpkgs#hello · bbbbbbbbbbbb · disabled/);
+  assert.match(mixedHtml, /aria-label="Enable review for Codex" aria-checked="true"/);
+  assert.doesNotMatch(mixedHtml, />Install(?: CLI| skill)?<\/button>/);
+
+  const detection = { checkedAt: new Date().toISOString(), commit: 'a'.repeat(40), badges: ['Skill', 'Nix flake'], skillPaths: ['skills/review'] };
+  const render = (card: typeof item) => renderToStaticMarkup(<InstallerControls item={card} onChanged={async () => {}} onInstall={() => {}} />);
+  assert.match(render({ ...item, detection }), />Install skill<\/button>/, 'A CLI installed first does not hide the skill');
+  const skillFirst = { ...item, installedComponents: [receipt], detection };
+  const skillOnlyBadge = { ...detection, source: 'github-detector' as const, badges: ['Skill'] };
+  assert.doesNotMatch(render({ ...skillFirst, detection: skillOnlyBadge }), />Install CLI<\/button>/);
+  assert.match(render({ ...skillFirst, detection: { ...skillOnlyBadge, nixpkgsCli: true } }), />Install CLI<\/button>/);
+  assert.doesNotMatch(render({ ...skillFirst, detection: { ...skillOnlyBadge, source: undefined, nixpkgsCli: true } }), />Install CLI<\/button>/);
+  for (const badge of ['Nix flake', 'npm CLI', 'AppImage']) {
+    const legacy = { ...detection, badges: ['Skill', badge] };
+    assert.doesNotMatch(render({ ...skillFirst, detection: legacy }), />Install CLI<\/button>/);
+    const verified = { ...legacy, source: 'github-detector' as const };
+    assert.match(render({ ...skillFirst, detection: verified }), />Install CLI<\/button>/);
+    assert.doesNotMatch(render({ ...skillFirst, detection: { ...verified, error: 'Detection unavailable' } }), />Install CLI<\/button>/);
+  }
+  assert.doesNotMatch(render({ ...mixed, detection: { ...skillOnlyBadge, nixpkgsCli: true } }), />Install(?: CLI| skill)?<\/button>/, 'Installed Components do not need another Install button');
+  assert.match(render({ ...mixed, detection: { ...detection, skillPaths: ['skills/review', ''] } }), />Install skill<\/button>/, 'A root skill can still be missing');
+});
+
 test('an installed app without a Receipt is Unmanaged and display-only', () => {
-  const legacy = { ...INITIAL_ITEMS[0], installed: true, installedSkills: [] };
-  assert.equal(installationStatus(legacy), 'Installed · Unmanaged');
-  const html = renderToStaticMarkup(<SkillControls item={legacy} onChanged={async () => {}} onInstall={() => {}} />);
+  const legacy = { ...INITIAL_ITEMS[0], installed: true, installedComponents: [] };
+  assert.equal(installationState(legacy), 'unmanaged');
+  const html = renderToStaticMarkup(<InstallerControls item={legacy} onChanged={async () => {}} onInstall={() => {}} />);
   assert.doesNotMatch(html, /<button/);
   assert.match(html, /Unmanaged · display only/);
 });

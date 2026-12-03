@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { chmod, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { createServer as createTcpServer } from 'node:net';
 import { once } from 'node:events';
@@ -85,7 +85,7 @@ test('Card Install hands fresh server-owned context to Codex and only proposes a
   let clock = Date.parse('2026-11-21T12:00:00Z');
   const card = { id: 'example--tool', name: 'Tool', repo: 'example/tool', githubUrl, category: 'Skills', categoryLabel: 'Skills',
     description: 'A test skill', primaryLanguage: 'Markdown', tags: [], defaultInstallCommand: '', customCommand: '', customNotes: 'A saved note',
-    detection: { checkedAt: new Date(clock).toISOString(), commit: 'a'.repeat(40), badges: ['Skill'], skillPaths: ['old-tool'] } };
+    detection: { source: 'github-detector', checkedAt: new Date(clock).toISOString(), commit: 'a'.repeat(40), badges: ['Skill'], skillPaths: ['old-tool'] } };
   const latest = 'b'.repeat(40);
   const fetches = [];
   let proposal, staleBearer, approval;
@@ -165,10 +165,403 @@ test('Card Install hands fresh server-owned context to Codex and only proposes a
   await assert.rejects(stat(path.join(directory, 'store')), { code: 'ENOENT' });
 });
 
+test('Card Install still proposes a skill Plan when optional nixpkgs discovery times out', async t => {
+  const clock = Date.parse('2026-11-21T12:00:00Z');
+  const commit = 'a'.repeat(40);
+  const card = { id: 'example--tool', name: 'Tool', repo: 'example/tool', githubUrl, category: 'Skills', categoryLabel: 'Skills',
+    description: '', primaryLanguage: '', tags: [], defaultInstallCommand: '', customNotes: '', customCommand: '',
+    detection: { source: 'github-detector', checkedAt: new Date(clock).toISOString(), commit, badges: ['Skill'], skillPaths: [''] } };
+  const clientSignal = AbortSignal.timeout(2000);
+  const chat = new AbortController(), lookup = new AbortController();
+  t.mock.method(AbortSignal, 'timeout', ms => {
+    if (ms === 120000) return chat.signal;
+    assert.equal(ms, 5000, 'The optional lookup must leave time for chat to answer');
+    return lookup.signal;
+  });
+  const calls = [];
+  const { directory, origin, assistantToken } = await serve(t, ({ config, env }) => ({ startThread: () => ({ run: async input => {
+    assert.deepEqual(JSON.parse(input).card.detection, card.detection, 'A timeout is not a negative nixpkgs match');
+    const { result } = await (await fetch(config.mcp_servers.dotcode.url, { method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${env.DOTCODE_MCP_TOKEN}` },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'plan', arguments: { action: 'install', githubUrl, subpath: '' } } }),
+    })).json();
+    assert.ok(!result.isError, result.content[0].text);
+    return { finalResponse: 'Skill Plan ready.' };
+  } }) }), '127.0.0.1', {
+    now: () => clock,
+    run: async (program, args, { signal }) => {
+      calls.push([program, args[0], signal]);
+      if (args[0] === 'search') return { stdout: JSON.stringify({ tool: {}, tool2: {} }) };
+      // An unbounded lookup exhausts the chat deadline; a bounded one only exhausts its own budget.
+      (signal ? lookup : chat).abort(new DOMException('Timed out', 'TimeoutError'));
+      (signal ?? chat.signal).throwIfAborted();
+    },
+  });
+  await writeFile(path.join(directory, 'catalog.json'), JSON.stringify([card]));
+  const response = await fetch(`${origin}/api/ai/chat`, { method: 'POST', signal: clientSignal,
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${await assistantToken()}` },
+    body: JSON.stringify({ message: 'Install Tool as a skill.', installCardId: card.id }),
+  });
+  assert.equal(response.status, 200);
+  const { reply, plans } = await response.json();
+  assert.equal(reply, 'Skill Plan ready.');
+  assert.deepEqual(plans.map(({ status, version }) => ({ status, version })), [{ status: 'pending', version: commit }]);
+  const lookupSignal = calls[0][2];
+  assert.deepEqual(calls, [['nix', 'search', lookupSignal], ['nix', 'eval', lookupSignal]], 'Search and eval share one budget; skip the second eval');
+  assert.equal(lookupSignal.reason, lookup.signal.reason);
+});
+
+test('Card Install returns 504 and cancels Card preparation while flake evaluation is still pending', async t => {
+  const chat = new AbortController();
+  const timeout = AbortSignal.timeout;
+  t.mock.method(AbortSignal, 'timeout', ms => ms === 120000 ? chat.signal : timeout(ms));
+  const commit = 'a'.repeat(40);
+  const evaluation = Promise.withResolvers();
+  const finishEvaluation = () => evaluation.resolve({ stdout: JSON.stringify({ mainProgram: 'tool', outputPath: '/nix/store/tool' }) });
+  t.after(finishEvaluation);
+  let evalSignal;
+  const { directory, origin, assistantToken } = await serve(t, () => assert.fail('Do not start Codex after the deadline'), '127.0.0.1', {
+    env: { GITHUB_TOKEN: 'fixture' },
+    run: (program, args, { signal }) => {
+      assert.equal(program, 'nix');
+      assert.deepEqual(args.slice(0, 3), ['eval', '--json', `github:example/tool/${commit}#`]);
+      evalSignal = signal;
+      setImmediate(() => chat.abort(new DOMException('Timed out', 'TimeoutError')));
+      // Keep the lookup pending even after cancellation, as a child process can take time to stop.
+      return evaluation.promise;
+    },
+    fetchRemote: async url => {
+      if (url.includes('/commits/')) return Response.json({ sha: commit });
+      if (url.includes('/git/trees/')) return Response.json({ tree: [{ path: 'flake.nix', type: 'blob', mode: '100644' }] });
+      if (url.endsWith('/releases/latest')) return new Response(null, { status: 404 });
+      return Response.json({});
+    },
+  });
+  const card = { id: 'example--tool', name: 'Tool', repo: 'example/tool', githubUrl, category: 'Skills', categoryLabel: 'Skills',
+    description: '', primaryLanguage: '', tags: [], defaultInstallCommand: '', customNotes: '', customCommand: '' };
+  const catalog = path.join(directory, 'catalog.json');
+  await writeFile(catalog, JSON.stringify([card]));
+  const body = { message: 'Install Tool.', installCardId: card.id };
+  const response = await fetch(`${origin}/api/ai/chat`, { method: 'POST', signal: timeout(2000),
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${await assistantToken()}` }, body: JSON.stringify(body),
+  });
+  assert.equal(response.status, 504);
+  assert.match((await response.json()).error, /Preparing the Card for Install took too long/);
+  assert.equal(evalSignal?.aborted, true);
+  const busy = await fetch(`${origin}/api/installer`);
+  assert.equal(busy.status, 409, 'Keep the installer lock until preparation unwinds');
+  finishEvaluation();
+  assert.equal((await fetch(`${origin}/api/installer`)).status, 200, 'Release the installer lock after cancellation');
+  assert.deepEqual(JSON.parse(await readFile(catalog, 'utf8')), [card], 'Do not save the late Detector result');
+});
+
+for (const tool of ['detect', 'plan']) {
+  test(`Card Install cancels scoped CLI ${tool} on deadline without publishing a Plan`, { timeout: 5000 }, async t => {
+    const chat = new AbortController();
+    const timeout = AbortSignal.timeout;
+    t.mock.method(AbortSignal, 'timeout', ms => ms === 120000 ? chat.signal : timeout(ms));
+    const clock = Date.parse('2026-11-21T12:00:00Z');
+    const commit = 'a'.repeat(40);
+    const card = { id: 'example--tool', name: 'Tool', repo: 'example/tool', githubUrl, category: 'Tools', categoryLabel: 'Tools',
+      description: '', primaryLanguage: '', tags: [], defaultInstallCommand: '', customCommand: '', customNotes: '',
+      detection: { source: 'github-detector', checkedAt: new Date(clock).toISOString(), commit, badges: ['Nix flake'], skillPaths: [] } };
+    const metadata = { stdout: JSON.stringify({ mainProgram: 'tool', outputName: 'out', outputPath: '/nix/store/tool' }) };
+    const evaluation = Promise.withResolvers();
+    const finish = () => evaluation.resolve(metadata);
+    t.after(finish);
+    let call, evalSignal;
+    let evals = 0;
+    const { directory, origin, post } = await serve(t, ({ config, env }) => ({ startThread: () => ({ run: (_input, { signal }) => {
+      const recipe = { backend: 'nix', source: { githubUrl, type: 'flake', attribute: '', ref: 'HEAD', subpath: '' } };
+      call = fetch(config.mcp_servers.dotcode.url, { method: 'POST', signal: timeout(2000),
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${env.DOTCODE_MCP_TOKEN}` },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: {
+          name: tool, arguments: tool === 'plan' ? { action: 'install', githubUrl, recipe } : { githubUrl },
+        } }),
+      });
+      call.catch(() => {});
+      // The SDK stops waiting on abort; the already accepted MCP request can still be unwinding.
+      return once(signal, 'abort').then(() => signal.throwIfAborted());
+    } }) }), '127.0.0.1', {
+      now: () => clock, env: { GITHUB_TOKEN: 'fixture' }, home: '/unused', searchPath: '',
+      run: async (program, args, { signal }) => {
+        assert.equal(program, 'nix');
+        if (args[0] === 'search') return { stdout: '{}' };
+        assert.equal(args[0], 'eval');
+        if (++evals === 1 && tool === 'plan') return metadata; // Detector revalidates the selected Recipe.
+        evalSignal = signal;
+        setImmediate(() => chat.abort(new DOMException('Timed out', 'TimeoutError')));
+        return evaluation.promise; // Even a runner that returns data after expiry must not publish it.
+      },
+      fetchRemote: async url => {
+        if (url.includes('/commits/')) return Response.json({ sha: commit });
+        if (url.includes('/git/trees/')) return Response.json({ tree: [{ path: 'flake.nix', type: 'blob', mode: '100644' }] });
+        return Response.json({});
+      },
+    });
+    await writeFile(path.join(directory, 'catalog.json'), JSON.stringify([card]));
+    assert.equal((await post({ message: 'Install Tool.', installCardId: card.id })).status, 504);
+    assert.equal((await fetch(`${origin}/api/installer`)).status, 409, 'Hold the lock until evaluation unwinds');
+    finish();
+    const { result } = await (await call).json();
+    const plans = await fetch(`${origin}/api/installer/plans`);
+    assert.equal(plans.status, 200, 'Release the installer lock after cancellation');
+    assert.deepEqual((await plans.json()).plans, [], 'Do not publish a Plan from an expired turn');
+    assert.equal(evalSignal?.reason, chat.signal.reason);
+    assert.equal(result.isError, true);
+  });
+}
+
+test('Card Install of a Nix CLI plans the detected Recipe over MCP and approval adds the Receipt to the Card', async t => {
+  const clock = Date.parse('2026-11-21T12:00:00Z');
+  const commit = 'c'.repeat(40);
+  const nextCommit = 'd'.repeat(40);
+  let head = commit;
+  const commitRefs = [];
+  const root = await mkdtemp(path.join(tmpdir(), 'dotcode-chat-nix-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const home = path.join(root, 'home');
+  const output = path.join(root, 'nix-store/tool-1.0');
+  const card = { id: 'example--tool', name: 'Tool', repo: 'example/tool', githubUrl, category: 'Developer tools', categoryLabel: 'Developer tools',
+    description: 'A CLI', primaryLanguage: 'Rust', tags: [], defaultInstallCommand: '', customCommand: '', customNotes: '',
+    detection: { source: 'github-detector', checkedAt: new Date(clock).toISOString(), commit, badges: ['Nix flake'], skillPaths: [] } };
+  let proposal;
+  const { directory, origin, post, assistantToken } = await serve(t, ({ config, env }) => ({ startThread: () => ({ run: async () => {
+    assert.match(config.developer_instructions, /run detect.*Nix flake/);
+    const { url } = config.mcp_servers.dotcode;
+    const call = async (name, args) => {
+      const { result } = await (await fetch(url, { method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${env.DOTCODE_MCP_TOKEN}` },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }) })).json();
+      assert.ok(!result.isError, result.content[0].text);
+      return JSON.parse(result.content[0].text);
+    };
+    const { candidates: [{ recipe }], version } = await call('detect', { githubUrl });
+    assert.equal(version, commit);
+    head = nextCommit; // HEAD moves after the Assistant receives its Detector evidence.
+    proposal = await call('plan', { action: 'install', githubUrl, recipe });
+    assert.equal(proposal.version, version);
+    return { finalResponse: 'Plan ready for approval.' };
+  } }) }), '127.0.0.1', {
+    home, now: () => clock, searchPath: path.join(home, '.local/bin'),
+    run: async (program, args) => {
+      if (program === 'gh') return { stdout: '' };
+      assert.equal(program, 'nix');
+      if (args[0] === 'search') return { stdout: '{}' };
+      if (args[0] === 'eval') return { stdout: JSON.stringify({ mainProgram: 'tool', pname: 'tool', outputName: 'out', outputPath: output }) };
+      assert.equal(args[0], 'build');
+      await mkdir(path.join(output, 'bin'), { recursive: true });
+      await writeFile(path.join(output, 'bin/tool'), '#!/bin/sh\n', { mode: 0o755 });
+      await symlink(output, args[args.indexOf('--out-link') + 1]);
+      return { stdout: '' };
+    },
+    fetchRemote: async url => {
+      if (url.includes('/commits/')) {
+        const ref = new URL(url).pathname.split('/').at(-1);
+        commitRefs.push(ref);
+        return Response.json({ sha: ref === 'HEAD' ? head : ref });
+      }
+      if (url.includes('/git/trees/')) return Response.json({ tree: [{ path: 'flake.nix', type: 'blob', mode: '100644' }] });
+      if (url.endsWith('/releases/latest')) return new Response(null, { status: 404 });
+      return Response.json({ full_name: card.repo });
+    },
+  });
+  await writeFile(path.join(directory, 'catalog.json'), JSON.stringify([card]));
+  const response = await post({ message: 'Install Tool.', installCardId: card.id });
+  assert.equal(response.status, 200);
+  assert.equal((await response.json()).plans[0].id, proposal.planId);
+  assert.equal(proposal.description, `Install CLI tool from the ${githubUrl} flake as ${path.join(home, '.local/bin/tool')}.`);
+  assert.ok(commitRefs.length > 0 && commitRefs.every(ref => ref === commit), 'Scoped detection and planning must not resolve HEAD again');
+  assert.deepEqual(await (await fetch(origin + '/api/installer')).json(), { receipts: [] });
+  const approval = await fetch(origin + '/api/installer/approve', { method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${await assistantToken()}` }, body: JSON.stringify({ planId: proposal.planId }) });
+  assert.equal(approval.status, 200);
+  const { receipts: [receipt] } = await (await fetch(origin + '/api/installer')).json();
+  assert.deepEqual([receipt.kind, receipt.name, receipt.version, receipt.status], ['cli', 'tool', commit, 'enabled']);
+  assert.match(await readFile(receipt.activations.cli.path, 'utf8'), /managed-by: dotcode/);
+});
+
+test('Card Install refreshes imported and older unverified detection before planning', async t => {
+  const clock = Date.parse('2026-11-21T12:00:00Z');
+  const previous = 'a'.repeat(40), current = 'b'.repeat(40);
+  const fixture = { id: 'example--tool', name: 'Tool', repo: 'example/tool', githubUrl, category: 'Tools', categoryLabel: 'Tools',
+    description: '', primaryLanguage: '', tags: [], defaultInstallCommand: '', customCommand: '', customNotes: 'Keep this note',
+    detection: { checkedAt: new Date(clock).toISOString(), commit: previous, badges: ['AppImage', 'Nix flake'], skillPaths: [] } };
+  const refs = [];
+  let releaseChecks = 0;
+  const { directory, origin, post } = await serve(t, ({ config, env }) => ({ startThread: () => ({ run: async input => {
+    const card = JSON.parse(input).card;
+    assert.equal(card.customNotes, fixture.customNotes);
+    assert.equal(card.detection.commit, current);
+    assert.deepEqual(card.detection.badges, ['Nix flake']);
+    const { url } = config.mcp_servers.dotcode;
+    const call = async (name, args) => {
+      const { result } = await (await fetch(url, { method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${env.DOTCODE_MCP_TOKEN}` },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }) })).json();
+      assert.ok(!result.isError, result.content[0].text);
+      return JSON.parse(result.content[0].text);
+    };
+    const { candidates: [{ recipe }] } = await call('detect', { githubUrl });
+    await call('plan', { action: 'install', githubUrl, recipe });
+    return { finalResponse: 'Plan ready.' };
+  } }) }), '127.0.0.1', {
+    home: '/unused', searchPath: '', now: () => clock,
+    run: async (program, args) => ({ stdout: program === 'gh' ? '' : args[0] === 'search' ? '{}' :
+      JSON.stringify({ mainProgram: 'tool', outputName: 'out', outputPath: '/nix/store/tool' }) }),
+    fetchRemote: async url => {
+      const { pathname } = new URL(url);
+      if (pathname.includes('/commits/')) {
+        const ref = pathname.split('/').at(-1);
+        refs.push(ref);
+        return Response.json({ sha: ref === 'HEAD' ? current : ref });
+      }
+      if (pathname.includes('/git/trees/')) return Response.json({ tree: [{ path: 'flake.nix', type: 'blob', mode: '100644' }] });
+      if (pathname.endsWith('/releases/latest')) { releaseChecks++; return new Response(null, { status: 404 }); }
+      return Response.json({ full_name: fixture.repo });
+    },
+  });
+  const imported = await fetch(origin + '/api/catalog', { method: 'PUT',
+    headers: { 'content-type': 'application/json' }, body: JSON.stringify({ items: [{ ...fixture, detection: { ...fixture.detection, source: 'github-detector' } }] }) });
+  assert.equal(imported.status, 200);
+  assert.equal((await (await fetch(origin + '/api/catalog')).json()).items[0].detection, undefined);
+  const start = () => post({ message: 'Install Tool.', installCardId: fixture.id });
+  for (const legacy of [false, true]) {
+    if (legacy) await writeFile(path.join(directory, 'catalog.json'), JSON.stringify([fixture]));
+    refs.length = 0;
+    releaseChecks = 0;
+    const response = await start();
+    const result = await response.json();
+    assert.equal(response.status, 200, JSON.stringify(result));
+    assert.equal(result.plans[0].version, current);
+    assert.deepEqual(refs, ['HEAD', current, current]);
+    assert.equal(releaseChecks, 1);
+    const { items: [saved] } = await (await fetch(origin + '/api/catalog')).json();
+    assert.equal(saved.detection.commit, current);
+    assert.deepEqual(saved.detection.badges, ['Nix flake']);
+  }
+});
+
+test('an in-flight Card Install cannot plan after the Library refreshes its Detector evidence', async t => {
+  const oldCommit = 'a'.repeat(40), newCommit = 'b'.repeat(40);
+  let head = oldCommit, replay;
+  const send = (url, body, token) => fetch(url, { method: 'POST', headers: {
+    'content-type': 'application/json', ...(token && { authorization: `Bearer ${token}` }),
+  }, body: JSON.stringify(body) });
+  const { origin, post } = await serve(t, ({ config, env }) => ({ startThread: () => ({ run: async input => {
+    assert.equal(JSON.parse(input).card.detection.commit, oldCommit);
+    const { url } = config.mcp_servers.dotcode;
+    const call = async (name, args) => (await (await send(url, {
+      jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args },
+    }, env.DOTCODE_MCP_TOKEN)).json()).result;
+    const detected = await call('detect', { githubUrl });
+    assert.ok(!detected.isError, detected.content[0].text);
+    const { candidates: [{ recipe }], version } = JSON.parse(detected.content[0].text);
+    assert.equal(version, oldCommit);
+    head = newCommit;
+    const { results: [{ detection }] } = await (await fetch(`${origin}/api/installer/search?q=example/tool`)).json();
+    const refreshed = await send(origin + '/api/catalog/cards', { githubUrl, refreshDetection: detection });
+    assert.equal(refreshed.status, 200);
+    assert.equal((await refreshed.json()).item.detection.commit, newCommit);
+    replay = await call('plan', { action: 'install', githubUrl, recipe });
+    return { finalResponse: 'Install turn finished.' };
+  } }) }), '127.0.0.1', {
+    home: '/unused', searchPath: '',
+    run: async (program, args) => ({ stdout: program === 'gh' ? '' : args[0] === 'search' ? '{}' :
+      JSON.stringify({ mainProgram: 'tool', outputName: 'out', outputPath: '/nix/store/tool' }) }),
+    fetchRemote: async url => {
+      const { pathname } = new URL(url);
+      if (pathname.includes('/commits/')) {
+        const ref = pathname.split('/').at(-1);
+        return Response.json({ sha: ref === 'HEAD' ? head : ref });
+      }
+      if (pathname.includes('/git/trees/')) return Response.json({ tree: [{ path: 'flake.nix', type: 'blob', mode: '100644' }] });
+      if (pathname.endsWith('/releases/latest')) return new Response(null, { status: 404 });
+      return Response.json({ full_name: 'example/tool' });
+    },
+  });
+  const added = await send(origin + '/api/catalog/cards', { githubUrl });
+  assert.equal(added.status, 201);
+  const { item: card } = await added.json();
+  const response = await post({ message: 'Install Tool.', installCardId: card.id });
+  const result = await response.json();
+  assert.equal(response.status, 200, JSON.stringify(result));
+  assert.equal(replay.isError, true);
+  assert.equal(JSON.parse(replay.content[0].text).code, 'CONFLICT');
+  assert.deepEqual(result.plans, []);
+  assert.deepEqual(await (await fetch(origin + '/api/installer/plans')).json(), { plans: [] });
+});
+
+test('Card Install retains AppImage evidence when detecting and planning a matching nixpkgs CLI', async t => {
+  const commit = 'c'.repeat(40), nixpkgsCommit = 'e'.repeat(40);
+  const requests = [];
+  let detected;
+  const { origin, post } = await serve(t, ({ config, env }) => ({ startThread: () => ({ run: async () => {
+    const { url } = config.mcp_servers.dotcode;
+    const call = async (name, args) => {
+      const { result } = await (await fetch(url, { method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${env.DOTCODE_MCP_TOKEN}` },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }) })).json();
+      assert.ok(!result.isError, result.content[0].text);
+      return JSON.parse(result.content[0].text);
+    };
+    detected = await call('detect', { githubUrl });
+    if (detected.candidates[0]) await call('plan', { action: 'install', githubUrl, recipe: detected.candidates[0].recipe });
+    return { finalResponse: 'Plan ready for approval.' };
+  } }) }), '127.0.0.1', {
+    home: '/unused', searchPath: '',
+    run: async (program, args) => {
+      if (program === 'gh') return { stdout: '' };
+      assert.equal(program, 'nix');
+      if (args[0] === 'search') return { stdout: JSON.stringify({ 'legacyPackages.x86_64-linux.tool': {} }) };
+      if (args[0] === 'flake') return { stdout: JSON.stringify({ locked: { rev: nixpkgsCommit } }) };
+      assert.equal(args[0], 'eval', 'Planning must not build or install');
+      return { stdout: JSON.stringify({ homepage: githubUrl, mainProgram: 'tool', outputName: 'out', outputPath: '/nix/store/tool' }) };
+    },
+    fetchRemote: async url => {
+      const { pathname } = new URL(url);
+      requests.push(pathname);
+      if (pathname.includes('/commits/')) return Response.json({ sha: commit });
+      if (pathname.includes('/git/trees/')) return Response.json({ tree: [{ path: 'package.json', type: 'blob', mode: '100644' }] });
+      if (pathname.endsWith('/package.json')) return Response.json({ content: Buffer.from(JSON.stringify({ name: 'tool', exports: './index.js' })).toString('base64') });
+      if (pathname.endsWith('/releases/latest')) return Response.json({ assets: [{ name: 'tool.AppImage' }] });
+      return Response.json({ full_name: 'example/tool', name: 'Tool' });
+    },
+  });
+  const added = await fetch(origin + '/api/catalog/cards', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ githubUrl }) });
+  assert.equal(added.status, 201);
+  const { item: card } = await added.json();
+  assert.deepEqual(card.detection.badges, ['AppImage']);
+  requests.length = 0;
+  const response = await post({ message: 'Install the Tool CLI from nixpkgs.', installCardId: card.id });
+  const result = await response.json();
+  assert.equal(detected?.version, commit);
+  assert.deepEqual(detected.candidates.map(candidate => candidate.recipe.source.type), ['nixpkgs']);
+  assert.equal(response.status, 200, JSON.stringify(result));
+  const [plan] = result.plans;
+  assert.equal(plan.status, 'pending');
+  assert.equal(plan.version, nixpkgsCommit);
+  assert.match(plan.description, /nixpkgs#tool/);
+  assert.deepEqual(requests.filter(url => url.includes('/commits/')), Array(2).fill(`/repos/example/tool/commits/${commit}`));
+  assert.ok(!requests.some(url => url.includes('/releases/')), 'Use the Card’s saved release evidence');
+});
+
+test('Install guidance makes the user’s selected CLI Recipe override Detector rank', async () => {
+  await answerChat({ message: 'Use nixpkgs', githubUrl, card: { githubUrl }, history: [
+    { role: 'assistant', text: 'Use the repository flake or nixpkgs?' },
+  ], mcpUrl: 'http://127.0.0.1/mcp', token: 'fixture-token', tools: ['detect', 'plan'], createCodex: ({ config }) => ({
+    startThread: () => ({ run: async () => {
+      assert.match(config.developer_instructions, /Use the candidate the user chose, even if it is lower-ranked\./);
+      assert.match(config.developer_instructions, /Use the top-ranked candidate only as a default/);
+      return { finalResponse: 'Plan ready for approval.' };
+    } }),
+  }) });
+});
+
 test('an unclear Install asks with choices, and the answer finalizes a Plan in the same Card context', async t => {
   const card = { id: 'example--tool', name: 'Tool', repo: 'example/tool', githubUrl, category: 'Skills', categoryLabel: 'Skills',
     description: '', primaryLanguage: 'Markdown', tags: [], defaultInstallCommand: '', customCommand: '', customNotes: '',
-    detection: { checkedAt: new Date().toISOString(), commit: 'a'.repeat(40), badges: ['Skill'], skillPaths: ['skills/review', 'skills/lint'] } };
+    detection: { source: 'github-detector', checkedAt: new Date().toISOString(), commit: 'a'.repeat(40), badges: ['Skill'], skillPaths: ['skills/review', 'skills/lint'] } };
   const choices = [{ label: 'Review', description: 'Reviews diffs before merge.' }, { label: 'Lint', description: 'Fixes style on save.' }];
   const turns = [];
   const { directory, post } = await serve(t, ({ config, env }) => ({ startThread: () => ({ run: async (input, { outputSchema }) => {

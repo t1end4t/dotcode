@@ -1,4 +1,4 @@
-import { createGithub, githubKey, referenceBadge } from './github.mjs';
+import { createGithub, detectorSource, githubKey, referenceBadge } from './github.mjs';
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
@@ -28,7 +28,25 @@ function source(value) {
   return { githubUrl, subpath, ref };
 }
 
-export function createInstaller({ directory, home = homedir(), run = promisify(execFile), fetchRemote = globalThis.fetch, now = Date.now, searchPath = process.env.PATH ?? '', env = process.env, nixRoots = ['/nix/store'], loadInstallations = async () => [] } = {}) {
+const exec = promisify(execFile);
+const runCommand = async (file, args, options) => {
+  const pending = exec(file, args, options);
+  const child = pending.child;
+  let timer;
+  const terminate = () => { timer = setTimeout(() => child.kill('SIGKILL'), 250); };
+  options.signal?.addEventListener('abort', terminate, { once: true });
+  try { return await pending; }
+  finally {
+    if (options.signal?.aborted && child.exitCode === null && child.signalCode === null) {
+      if (!timer) terminate();
+      await new Promise(resolve => child.once('close', resolve));
+    }
+    clearTimeout(timer);
+    options.signal?.removeEventListener('abort', terminate);
+  }
+};
+
+export function createInstaller({ directory, home = homedir(), run = runCommand, fetchRemote = globalThis.fetch, now = Date.now, searchPath = process.env.PATH ?? '', env = process.env, nixRoots = ['/nix/store'], loadInstallations = async () => [] } = {}) {
   home = path.resolve(home);
   directory = path.resolve(directory ?? process.env.DOTCODE_HOME ?? path.join(home, '.dotcode'));
   const contains = (root, target) => target === root || target.startsWith(root + path.sep);
@@ -279,7 +297,11 @@ export function createInstaller({ directory, home = homedir(), run = promisify(e
     return { items, warnings };
   }
 
-  const freshDetection = detection => detection && !detection.error && now() - Date.parse(detection.checkedAt) >= 0 && now() - Date.parse(detection.checkedAt) <= 24 * 60 * 60 * 1000;
+  const freshDetection = detection => detection?.source === detectorSource && !detection.error && /^[\da-f]{40}$/.test(detection.commit)
+    && now() - Date.parse(detection.checkedAt) >= 0 && now() - Date.parse(detection.checkedAt) <= 24 * 60 * 60 * 1000;
+  const requirePinnedDetection = detection => {
+    if (!freshDetection(detection)) throw new InstallerError('CONFLICT', 'Detector result expired. Start a new Install chat turn.');
+  };
 
   const planLifetime = { ui: 15 * 60_000, mcp: 60 * 60_000 };
   function planRecord(id) {
@@ -302,10 +324,12 @@ export function createInstaller({ directory, home = homedir(), run = promisify(e
     return planStatus(id);
   }
 
-  async function plan(body, detection, origin = 'ui') {
+  async function plan(body, detection, origin = 'ui', pinDetection = false, signal) {
+    signal?.throwIfAborted();
     if (!body || !['install', 'enable', 'disable', 'uninstall'].includes(body.action)) throw new InstallerError('INVALID_INPUT', 'Invalid installer action.');
-    if (origin === 'mcp' && (body.action !== 'install' || body.recipe || typeof body.subpath !== 'string')) {
-      throw new InstallerError('INVALID_INPUT', 'Choose a skill directory for an install Plan.');
+    // MCP proposes either a skill directory or a detected Nix CLI Recipe, never both.
+    if (origin === 'mcp' && (body.action !== 'install' || (body.recipe ? body.recipe.backend !== 'nix' || body.subpath !== undefined : typeof body.subpath !== 'string'))) {
+      throw new InstallerError('INVALID_INPUT', 'Choose a skill directory or a detected Nix CLI Recipe for an install Plan.');
     }
     const saved = await state();
     let receipt, kind, activationKey;
@@ -314,7 +338,12 @@ export function createInstaller({ directory, home = homedir(), run = promisify(e
       const backend = body.recipe ? body.recipe.backend : 'files';
       kind = kinds.get(legacyInstallKinds.get(backend));
       if (!kind) throw new InstallerError('INVALID_INPUT', 'Unsupported Backend.');
-      receipt = await kind.planInstall({ value, recipe: body.recipe, detection, receipts: saved.receipts });
+      if (pinDetection) {
+        requirePinnedDetection(detection);
+        if (value.ref !== 'HEAD') throw new InstallerError('INVALID_INPUT', 'Use the selected Card’s detected commit.');
+      }
+      receipt = await kind.planInstall({ value, recipe: body.recipe, detection, receipts: saved.receipts, pinDetection, signal });
+      signal?.throwIfAborted();
       await checkUnmanagedInstall(value, receipt.kind, saved.receipts, receipt.id);
     } else {
       receipt = saved.receipts.find(receipt => receipt.id === body.componentId);
@@ -327,11 +356,12 @@ export function createInstaller({ directory, home = homedir(), run = promisify(e
     const current = await activations(receipt, kind, body.action === 'install' ? saved.receipts : undefined);
     if (body.action === 'install' && receipt.kind === 'cli') await checkCliShadow(receipt, saved.receipts);
     await checkStore(receipt, kind, body.action === 'install');
+    signal?.throwIfAborted();
     const id = randomUUID();
-    const { githubUrl, subpath } = receipt.recipe.source;
-    const description = origin === 'mcp'
-      ? `Install ${receipt.name} from ${githubUrl} (${subpath || 'repository root'}) for Codex and Claude.`
-      : `${body.action} ${receipt.name}`;
+    const { githubUrl, subpath, type, attribute } = receipt.recipe.source;
+    const description = origin !== 'mcp' ? `${body.action} ${receipt.name}`
+      : receipt.kind === 'cli' ? `Install CLI ${receipt.name} from ${type === 'flake' ? `the ${githubUrl} flake` : `nixpkgs#${attribute}`} as ${receipt.activations.cli.path}.`
+      : `Install ${receipt.name} from ${githubUrl} (${subpath || 'repository root'}) for Codex and Claude.`;
     const proposal = { id, link: `/#plan-${id}`, source: origin, status: 'pending', action: body.action, description,
       componentId: receipt.id, version: receipt.version, expiresAt: now() + planLifetime[origin] };
     // ponytail: keep recent statuses in memory; add persistence only if Plans must survive restarts.
@@ -454,8 +484,8 @@ export function createInstaller({ directory, home = homedir(), run = promisify(e
   const skillStorePath = (id, version, outputName) => storeVersionPath('store/skills', id, version, outputName);
   const skillActivationPath = (agent, name) => path.join(home, agent === 'codex' ? '.agents' : '.claude', 'skills', name);
 
-  async function detectSkill(value, detection) {
-    if (value.ref === 'HEAD' && freshDetection(detection)) {
+  async function detectSkill(value, detection, pinDetection) {
+    if (value.ref === 'HEAD' && (pinDetection || freshDetection(detection))) {
       if (!detection.skillPaths.includes(value.subpath)) throw new InstallerError('NOT_SKILL', 'No SKILL.md or skill.md in that directory.');
       return detection.commit;
     }
@@ -510,11 +540,11 @@ export function createInstaller({ directory, home = homedir(), run = promisify(e
       return receipt.recipe.backend === skill.backend && validReceiptIdentity(receipt, skillId(value), ids)
         && receipt.storePath === skillStorePath(receipt.id, receipt.version, receipt.outputName) && validActivation;
     },
-    async planInstall({ value, detection, receipts }) {
+    async planInstall({ value, detection, receipts, pinDetection }) {
       const id = availableId(receipts, skillId(value));
       const name = value.subpath.split('/').at(-1) || value.githubUrl.split('/').at(-1);
       if (!/^[\w.-]{1,100}$/.test(name)) throw new InstallerError('INVALID_INPUT', 'Skill directory name is too long.');
-      const version = await detectSkill(value, detection);
+      const version = await detectSkill(value, detection, pinDetection);
       const activations = Object.fromEntries(agentNames.map(agent => [agent, { path: skillActivationPath(agent, name) }]));
       return { id, name, kind: 'skill', recipe: { backend: skill.backend, source: value }, version, storePath: skillStorePath(id, version), installedAt: new Date(now()).toISOString(), activations };
     },
@@ -551,22 +581,33 @@ export function createInstaller({ directory, home = homedir(), run = promisify(e
   const shellQuote = value => "'" + value.replaceAll("'", "'\\''") + "'";
   const wrapper = receipt => `#!/bin/sh\n# managed-by: dotcode\n# component: ${receipt.id}\nexec ${shellQuote(path.join(receipt.storePath, 'bin', receipt.name))} "$@"\n`;
 
-  const nixJSON = async args => JSON.parse((await run('nix', args, { timeout: 120000, maxBuffer: 4 * 1024 * 1024 })).stdout);
-  const nixPackage = (reference, flake) => nixJSON(['eval', '--json', reference, '--apply',
-    'p: assert (p.type or null) == "derivation"; { mainProgram = p.meta.mainProgram or null; pname = p.pname or null; outputName = (p.bin or p).outputName or "out"; outputPath = (p.bin or p).outPath; }',
+  const nixJSON = async (args, signal) => {
+    signal?.throwIfAborted();
+    const { stdout } = await run('nix', args, { signal, timeout: 120000, maxBuffer: 4 * 1024 * 1024 });
+    signal?.throwIfAborted();
+    return JSON.parse(stdout);
+  };
+  const hasNixCliSignal = metadata => validName(metadata.mainProgram) || metadata.outputName === 'bin';
+  const nixpkgsCliName = ({ mainProgram, outputName, pname }) => {
+    if (validName(mainProgram)) return mainProgram;
+    if (outputName === 'bin' && validName(pname)) return pname;
+  };
+  const nixCliFields = 'mainProgram = p.meta.mainProgram or null; pname = p.pname or null; outputName = (p.bin or p).outputName or "out";';
+  const nixPackage = (reference, flake, signal) => nixJSON(['eval', '--json', reference, '--apply',
+    `p: assert (p.type or null) == "derivation"; { ${nixCliFields} outputPath = (p.bin or p).outPath; }`,
     ...(flake ? ['--no-accept-flake-config', '--no-write-lock-file', '--option', 'pure-eval', 'true', '--option', 'allow-import-from-derivation', 'false'] : []),
-  ]);
-  const github = createGithub({ fetchRemote, run, now, env, probeFlakeCli: async (repo, commit) => {
+  ], signal);
+  const github = createGithub({ fetchRemote, run, now, env, probeFlakeCli: async (repo, commit, signal) => {
     const reference = `github:${repo}/${commit}`;
     let metadata;
-    try { metadata = await nixPackage(`${reference}#`, true); }
+    try { metadata = await nixPackage(`${reference}#`, true, signal); }
     catch (error) {
       if (error.stderr?.includes(`error: flake '${reference}' does not provide attribute 'packages.`)) return false;
       throw error;
     }
     if (typeof metadata?.outputPath !== 'string' || !path.isAbsolute(metadata.outputPath)) throw new Error('Nix returned an invalid output path.');
     // ponytail: keep ambiguous default packages as candidates; verify the binary after an approved build.
-    return validName(metadata.mainProgram) || metadata.outputName === 'bin' ? true : 'candidate';
+    return hasNixCliSignal(metadata) ? true : 'candidate';
   } });
   const validAttribute = value => typeof value === 'string' && /^[a-zA-Z_][\w-]*(\.[a-zA-Z_][\w-]*)*$/.test(value);
 
@@ -578,9 +619,18 @@ export function createInstaller({ directory, home = homedir(), run = promisify(e
 
   const installable = receipt => `${receipt.recipe.source.type === 'flake' ? 'github:' + receipt.recipe.source.githubUrl.slice('https://github.com/'.length) : 'github:NixOS/nixpkgs'}/${receipt.version}#${receipt.recipe.source.attribute}`;
 
-  async function detect(body) {
+  async function detect(body, cardDetection, signal) {
+    signal?.throwIfAborted();
     const value = source(body);
-    const { detection: { badges, commit: version, error }, warnings } = await github.detect(value.githubUrl, undefined, value.ref);
+    if (cardDetection) requirePinnedDetection(cardDetection);
+    const commit = cardDetection?.commit;
+    const { detection: { badges, commit: version, error }, warnings } = await github.detect(value.githubUrl, {
+      ref: commit ?? value.ref,
+      // Preserve the Card's release evidence without querying a newer release for the pinned tree.
+      appImage: cardDetection?.badges.includes('AppImage'),
+      signal,
+    });
+    if (commit && version !== commit) throw new InstallerError('CONFLICT', 'Detector revision did not match the Card. Refresh detection and try again.');
     const candidates = [];
     if (!error && referenceBadge(badges)) return { candidates, version, warnings };
     const candidate = (type, attribute, reason) => ({ kind: 'cli', recipe: { backend: 'nix', source: { ...value, type, attribute } }, reason });
@@ -588,21 +638,57 @@ export function createInstaller({ directory, home = homedir(), run = promisify(e
     if (!value.subpath && badges.includes('Nix flake')) {
       candidates.push(candidate('flake', '', 'Repository flake takes priority on NixOS.'));
     }
-    let packages = {};
-    try { packages = await nixJSON(['search', '--json', 'nixpkgs', '(' + value.githubUrl.split('/').at(-1).replaceAll('.', '[._-]') + ')']); }
-    catch (error) { warnings.push(`Could not search nixpkgs: ${error.message}`); }
+    for await (const attribute of nixpkgsMatches(value.githubUrl, warnings, signal)) {
+      candidates.push(candidate('nixpkgs', attribute, 'Matching nixpkgs package is preferred after the repository flake on NixOS.'));
+    }
+    signal?.throwIfAborted();
+    return { candidates, version, warnings };
+  }
+
+  async function* nixpkgsMatches(githubUrl, warnings, signal) {
+    let packages;
+    try {
+      packages = await nixJSON(['search', '--json', 'nixpkgs', '(' + githubUrl.split('/').at(-1).replaceAll('.', '[._-]') + ')'], signal);
+      if (!packages || typeof packages !== 'object' || Array.isArray(packages)) throw new Error('Nix returned an invalid search result.');
+    } catch (error) {
+      if (!error.stderr?.includes('no results for the given search term')) warnings.push(`Could not search nixpkgs: ${error.message}`);
+      return;
+    }
     for (const key of Object.keys(packages)) {
       const attribute = key.replace(/^legacyPackages\.[^.]+\./, '');
       if (!validAttribute(attribute)) continue;
       let meta;
-      try { meta = await nixJSON(['eval', '--json', `nixpkgs#${attribute}`, '--apply', 'p: { homepage = p.meta.homepage or null; changelog = p.meta.changelog or null; sourceUrl = p.src.url or null; }']); }
-      catch (error) { warnings.push(`Could not inspect nixpkgs ${attribute}: ${error.message}`); continue; }
-      const urls = [meta.homepage, meta.changelog, meta.sourceUrl].flat();
-      if (urls.some(url => typeof url === 'string' && (githubKey(url) === value.githubUrl || url.toLowerCase().startsWith(value.githubUrl + '/')))) {
-        candidates.push(candidate('nixpkgs', attribute, 'Matching nixpkgs package is preferred after the repository flake on NixOS.'));
+      try {
+        meta = await nixJSON(['eval', '--json', `nixpkgs#${attribute}`, '--apply',
+          `p: assert (p.type or null) == "derivation"; { ${nixCliFields} homepage = p.meta.homepage or null; changelog = p.meta.changelog or null; sourceUrl = p.src.url or null; }`], signal);
+        if (!meta || typeof meta !== 'object' || Array.isArray(meta)) throw new Error('Nix returned invalid package metadata.');
+      } catch (error) {
+        warnings.push(`Could not inspect nixpkgs ${attribute}: ${error.message}`);
+        if (signal?.aborted) return;
+        continue;
       }
+      // ponytail: require a CLI metadata signal; confirm the executable only after an approved build.
+      if (!nixpkgsCliName(meta)) continue;
+      const urls = [meta.homepage, meta.changelog, meta.sourceUrl].flat();
+      if (urls.some(url => typeof url === 'string' && (githubKey(url) === githubUrl || url.toLowerCase().startsWith(githubUrl + '/')))) yield attribute;
     }
-    return { candidates, version, warnings };
+  }
+
+  async function withNixpkgsCli(card, parentSignal) {
+    parentSignal?.throwIfAborted();
+    const detection = card.detection;
+    if (!freshDetection(detection) || detection.nixpkgsCli !== undefined || !detection.skillPaths.length ||
+        detection.badges.some(badge => ['Nix flake', 'npm CLI', 'AppImage'].includes(badge))) return card;
+    const warnings = [];
+    // ponytail: give optional CLI discovery one short budget; retry through Card refresh if it expires.
+    const budget = AbortSignal.timeout(5000);
+    const signal = parentSignal ? AbortSignal.any([budget, parentSignal]) : budget;
+    for await (const _ of nixpkgsMatches(githubKey(card.githubUrl), warnings, signal)) {
+      parentSignal?.throwIfAborted();
+      return { ...card, detection: { ...detection, nixpkgsCli: true } };
+    }
+    parentSignal?.throwIfAborted();
+    return warnings.length ? card : { ...card, detection: { ...detection, nixpkgsCli: false } };
   }
 
   async function buildNix(receipt) {
@@ -630,20 +716,22 @@ export function createInstaller({ directory, home = homedir(), run = promisify(e
         && validReceiptIdentity(receipt, cliId(recipeSource), ids)
         && receipt.storePath === cliStorePath(receipt.id, receipt.version, receipt.outputName) && validActivation;
     },
-    async planInstall({ value, recipe, receipts }) {
+    async planInstall({ value, recipe, receipts, detection, pinDetection, signal }) {
       const selected = nixSource(recipe.source);
       if (JSON.stringify(source(selected)) !== JSON.stringify(value)) throw new InstallerError('INVALID_INPUT', 'Recipe must belong to the selected Card.');
-      const { candidates, version: repoVersion, warnings } = await detect(value);
+      const { candidates, version: repoVersion, warnings } = await detect(value, pinDetection ? detection : undefined, signal);
       if (!candidates.some(candidate => JSON.stringify(candidate.recipe.source) === JSON.stringify(selected))) {
         if (warnings.length) throw new InstallerError('SOURCE_ERROR', warnings.join('\n'));
         throw new InstallerError('INVALID_INPUT', 'Choose a detected Nix Recipe.');
       }
       const id = availableId(receipts, cliId(selected));
-      const version = selected.type === 'flake' ? repoVersion : (await nixJSON(['flake', 'metadata', '--json', 'nixpkgs'])).locked?.rev;
+      const version = selected.type === 'flake' ? repoVersion : (await nixJSON(['flake', 'metadata', '--json', 'nixpkgs'], signal)).locked?.rev;
       if (!/^[\da-f]{40}$/.test(version)) throw new InstallerError('SOURCE_ERROR', 'Nix returned an invalid revision.');
       const receipt = { id, kind: 'cli', recipe: { backend: cli.backend, source: selected }, version, storePath: cliStorePath(id, version), installedAt: new Date(now()).toISOString() };
-      const metadata = await nixPackage(installable(receipt), selected.type === 'flake');
-      const name = metadata.mainProgram ?? metadata.pname ?? value.githubUrl.split('/').at(-1);
+      const metadata = await nixPackage(installable(receipt), selected.type === 'flake', signal);
+      const name = selected.type === 'nixpkgs'
+        ? nixpkgsCliName(metadata)
+        : metadata.mainProgram ?? metadata.pname ?? value.githubUrl.split('/').at(-1);
       if (!validName(name)) throw new InstallerError('INVALID_SOURCE', 'Nix package has an invalid CLI name.');
       receipt.name = name;
       receipt.outputName = metadata.outputName ?? 'out';
@@ -664,15 +752,20 @@ export function createInstaller({ directory, home = homedir(), run = promisify(e
   };
 
   const kinds = new Map([['skill', skill], ['cli', cli]]);
-  return { snapshot, plan, planStatus, listPlans, reject, execute, unmanaged, inventory, search: github.search, inspect: github.inspect, info: github.info, detect,
-    refreshDetection: async (card, { requireFresh = false } = {}) => {
-      if (freshDetection(card.detection)) return card;
-      const { detection, latestReleaseAt } = await github.detect(card.githubUrl);
+  return { snapshot, plan, planStatus, listPlans, reject, execute, unmanaged, inventory, info: github.info, detect,
+    search: async query => {
+      const { results, warning } = await github.search(query);
+      return { results: await Promise.all(results.map(card => withNixpkgsCli(card))), warning };
+    },
+    inspect: async githubUrl => withNixpkgsCli(await github.inspect(githubUrl)),
+    refreshDetection: async (card, { requireFresh = false, signal } = {}) => {
+      if (freshDetection(card.detection)) return withNixpkgsCli(card, signal);
+      const { detection, latestReleaseAt } = await github.detect(card.githubUrl, { signal });
       if (detection.error) {
         if (requireFresh) throw new InstallerError('SOURCE_ERROR', detection.error);
         return card;
       }
-      return { ...card, detection, ...(latestReleaseAt !== undefined && { latestReleaseAt }) };
+      return withNixpkgsCli({ ...card, detection, ...(latestReleaseAt !== undefined && { latestReleaseAt }) }, signal);
     },
   };
 }

@@ -65,7 +65,7 @@ export function attachMcp(app, { isLocal, token, tools, assistant }) {
         protocolVersion: protocolVersions.includes(params?.protocolVersion) ? params.protocolVersion : protocolVersions[0],
         capabilities: { tools: {} },
         serverInfo: { name: 'dotcode', version: '0.0.0' },
-        instructions: 'Read DotCode and GitHub data. When available, plan proposes a skill install for the user to approve in the UI; no tool installs or approves.',
+        instructions: 'Read DotCode and GitHub data. When available, plan proposes a skill or Nix CLI install for the user to approve in the UI; no tool installs or approves.',
       }));
     }
     if (method === 'ping') return res.json(reply(id, {}));

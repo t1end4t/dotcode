@@ -1,17 +1,16 @@
 // The app uses the Library UI with persisted Cards; standalone prototype mode keeps its fixtures.
-// ponytail: one Component per Card; add Component rows when exploring multi-Component repos.
 import { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { ArrowRight, ArrowUpRight, BookOpen, Check, ChevronDown, Download, Github, Library, MessageSquare, Monitor, PanelRightClose, PanelRightOpen, Plus, Search, Star, Loader2, Terminal, X, Zap } from "lucide-react";
 import "./index.css";
 import { readApiJson, useCatalog } from "./useCatalog";
-import { SkillControls } from "./installer";
+import { InstallerControls, installationState, primaryReceipt } from "./installer";
 import { GitHubSearch } from "./components/GitHubSearch";
 import type { ManageableItem } from "./data/items";
 
 type Card = {
   name: string; repo: string; kind?: ManageableItem["kind"]; referenceBadge?: "Hook" | "Library";
-  description: string; backend: string; version: string; state: "available" | "enabled" | "disabled" | "unmanaged";
+  description: string; backend: string; version: string; state: "available" | "enabled" | "disabled" | "unmanaged" | "conflict";
   avatar?: string; language?: string;
   source?: ManageableItem;
 };
@@ -85,7 +84,7 @@ const initialCards: Card[] = [
     "language": "Rust"
   }
 ];
-const stateLabels = { available: "Not installed", enabled: "Installed · Enabled", disabled: "Installed · Disabled", unmanaged: "Installed · Unmanaged" };
+const stateLabels = { available: "Not installed", enabled: "Installed · Enabled", disabled: "Installed · Disabled", unmanaged: "Installed · Unmanaged", conflict: "Installed · Conflict" };
 const kindLabels = { cli: "CLI", "desktop-app": "Desktop app", skill: "Skill", mcp: "MCP" };
 const icons = { cli: Terminal, "desktop-app": Monitor, skill: BookOpen, mcp: MessageSquare };
 const actionLabels = { install: "Install", enable: "Enable", disable: "Disable", uninstall: "Uninstall" };
@@ -102,12 +101,12 @@ function Prototype({ catalog }: { catalog?: ReturnType<typeof useCatalog> }) {
   const [demoCards, setCards] = useState(initialCards);
   const cards: Card[] = catalog ? catalog.items.map<Card>(item => {
     const badges = item.detection?.badges ?? [];
-    const receipts = item.installedSkills ?? [];
+    const primary = primaryReceipt(item.installedComponents);
     const referenceBadge = !item.installed && badges.length === 1 ? badges.find(badge => badge === "Hook" || badge === "Library") : undefined;
-    const kind = receipts.length ? "skill" : item.kind ?? (badges.includes("Skill") ? "skill" : badges.includes("MCP") ? "mcp" : badges.includes("AppImage") ? "desktop-app" : badges.some(badge => ["npm CLI", "Nix flake"].includes(badge)) ? "cli" : undefined);
+    const kind = primary?.kind ?? item.kind ?? (badges.includes("Skill") ? "skill" : badges.includes("MCP") ? "mcp" : badges.includes("AppImage") ? "desktop-app" : badges.some(badge => ["npm CLI", "Nix flake"].includes(badge)) ? "cli" : undefined);
     return { name: item.name, repo: item.repo, description: item.description, kind: referenceBadge ? undefined : kind, referenceBadge, language: item.primaryLanguage, avatar: item.iconUrl ?? `https://github.com/${encodeURIComponent(item.repo.split('/')[0])}.png?size=80`,
-      backend: receipts[0]?.recipe.backend ?? (item.receipt ? /nix/i.test(item.receipt.method) ? "nix" : /npm/i.test(item.receipt.method) ? "npm" : item.receipt.method : "—"), version: item.currentVersion ?? "—",
-      state: !item.installed ? "available" : !receipts.length ? "unmanaged" : receipts.every(receipt => receipt.status === "disabled") ? "disabled" : "enabled", source: item };
+      backend: primary?.recipe.backend ?? (item.receipt ? /nix/i.test(item.receipt.method) ? "nix" : /npm/i.test(item.receipt.method) ? "npm" : item.receipt.method : "—"), version: item.currentVersion ?? "—",
+      state: installationState(item), source: item };
   }).sort((a, b) => (a.kind ?? "").localeCompare(b.kind ?? "") || a.name.localeCompare(b.name)) : demoCards;
   const [query, setQuery] = useState("");
   const [kind, setKind] = useState("all");
@@ -119,7 +118,7 @@ function Prototype({ catalog }: { catalog?: ReturnType<typeof useCatalog> }) {
   const [chatPending, setChatPending] = useState(false);
   const [chatError, setChatError] = useState("");
   // Install waits here while the page is not paired.
-  const [installCard, setInstallCard] = useState<Card | null>(null);
+  const [pendingInstall, setPendingInstall] = useState<{ card: Card; kind?: 'skill' | 'cli' } | null>(null);
   // Follow-up answers after Install stay in that Card's context so the Assistant can finalize the Plan.
   const [installCardId, setInstallCardId] = useState<string | null>(null);
   const [plans, setPlans] = useState<Plan[]>([]);
@@ -223,11 +222,11 @@ function Prototype({ catalog }: { catalog?: ReturnType<typeof useCatalog> }) {
     } finally { setChatPending(false); }
   };
   // Install only opens chat with the Card; the server attaches the saved Card and a fresh Detector result.
-  const startInstall = (card: Card, token = pairingToken) => {
+  const startInstall = (card: Card, kind?: 'skill' | 'cli', token = pairingToken) => {
     setContextRepo(card.repo); setChatOpen(true);
-    if (!token || !card.source) { setInstallCard(card); requestAnimationFrame(() => pairingInput.current?.focus()); return; }
-    setInstallCard(null); setInstallCardId(card.source.id);
-    const message = `Install ${card.name}.`;
+    if (!token || !card.source) { setPendingInstall({ card, kind }); requestAnimationFrame(() => pairingInput.current?.focus()); return; }
+    setPendingInstall(null); setInstallCardId(card.source.id);
+    const message = kind === 'skill' ? `Install a remaining skill from ${card.name}.` : kind === 'cli' ? `Install a CLI from ${card.name}.` : `Install ${card.name}.`;
     void sendChat({ role: "user", text: `[${card.repo}] ${message}` }, { message, installCardId: card.source.id }, token);
   };
   const decidePlan = async (plan: Plan, decision: "approve" | "reject") => {
@@ -238,7 +237,7 @@ function Prototype({ catalog }: { catalog?: ReturnType<typeof useCatalog> }) {
       });
       if (response.status === 401) setPairingToken("");
       await readApiJson(response);
-      setPlanNotice(decision === "approve" ? "Skill installed." : "Plan rejected.");
+      setPlanNotice(decision === "approve" ? "Installed. See the Card for its status." : "Plan rejected.");
       if (decision === "approve") await catalog?.refreshCatalog();
     } catch (error) {
       setPlanError(error instanceof Error && !(error instanceof TypeError) ? error.message : "Could not reach DotCode. Check the connection and try again.");
@@ -327,7 +326,7 @@ function Prototype({ catalog }: { catalog?: ReturnType<typeof useCatalog> }) {
           <p className="card-description">{card.description}</p>
           {card.source && <div className="card-meta discovery-meta"><span><Star size={12} />{(card.source.stars ?? 0).toLocaleString("en-US")} stars</span><span>{card.language}</span>{card.source.latestReleaseAt && <span>Latest release: <time dateTime={card.source.latestReleaseAt}>{card.source.latestReleaseAt.slice(0, 10)}</time></span>}</div>}
           <div className="card-installation"><span className={`status ${card.state}`}><span className="status-dot" />{card.referenceBadge ? "Not installable" : stateLabels[card.state]}</span><span className="version">{card.state !== "available" ? <><code>{card.version}</code><span>{card.backend}</span></> : card.language || "Details unavailable"}</span></div>
-          <footer className="card-actions"><button className="text-button ask-ai" disabled={chatPending} onClick={() => askAbout(card)} aria-label={`Ask assistant about ${card.name}`}><MessageSquare size={14} />Ask assistant</button>{!card.referenceBadge && <div>{card.source && catalog ? <SkillControls item={card.source} onChanged={catalog.refreshCatalog} onInstall={() => startInstall(card)} installDisabled={chatPending} /> : card.state === "available" ? <button className="button install-button" disabled={card.backend === "—"} title={card.backend === "—" ? "Installation details are unavailable in this prototype" : undefined} aria-label={`Install ${card.name}`} onClick={() => act(card, "install")}><Download size={14} />Install</button> : <><button className="text-button uninstall-button" aria-label={`Uninstall ${card.name}`} onClick={event => requestUninstall(card, event.currentTarget)}>Uninstall</button><button className="enable-switch" role="switch" aria-checked={card.state === "enabled"} aria-label={`Enable ${card.name}`} onClick={() => act(card, card.state === "enabled" ? "disable" : "enable")}><span className="sr-only">{card.state === "enabled" ? "Enabled" : "Disabled"}</span><span className="switch-track"><span /></span></button></>}</div>}</footer>
+          <footer className="card-actions"><button className="text-button ask-ai" disabled={chatPending} onClick={() => askAbout(card)} aria-label={`Ask assistant about ${card.name}`}><MessageSquare size={14} />Ask assistant</button>{!card.referenceBadge && <div>{card.source && catalog ? <InstallerControls item={card.source} onChanged={catalog.refreshCatalog} onInstall={kind => startInstall(card, kind)} installDisabled={chatPending} /> : card.state === "available" ? <button className="button install-button" disabled={card.backend === "—"} title={card.backend === "—" ? "Installation details are unavailable in this prototype" : undefined} aria-label={`Install ${card.name}`} onClick={() => act(card, "install")}><Download size={14} />Install</button> : <><button className="text-button uninstall-button" aria-label={`Uninstall ${card.name}`} onClick={event => requestUninstall(card, event.currentTarget)}>Uninstall</button><button className="enable-switch" role="switch" aria-checked={card.state === "enabled"} aria-label={`Enable ${card.name}`} onClick={() => act(card, card.state === "enabled" ? "disable" : "enable")}><span className="sr-only">{card.state === "enabled" ? "Enabled" : "Disabled"}</span><span className="switch-track"><span /></span></button></>}</div>}</footer>
         </article>; })}</div> : <div className="empty"><Search size={24} /><h2>{cards.length ? "No matching repositories" : "Your Library is empty"}</h2><p>{cards.length ? "Try another search or clear your filters." : "Use Add repository to search GitHub and save your first Card."}</p>{cards.length > 0 && <button className="button" onClick={() => { setQuery(""); setKind("all"); setStatus("all"); }}>Clear filters</button>}</div>}
         {catalog && <section className="unmanaged-inventory pending-plans" aria-labelledby="plans-heading">
           <h2 id="plans-heading" ref={plansHeading} tabIndex={-1}>Pending Plans</h2>
@@ -366,7 +365,7 @@ function Prototype({ catalog }: { catalog?: ReturnType<typeof useCatalog> }) {
           const value = pairingDraft.trim();
           if (!/^[\w-]{43}$/.test(value)) { setChatError("Paste the 43-character token from DOTCODE_HOME/assistant-token."); return; }
           setPairingToken(value); setPairingDraft(""); setChatError(""); requestAnimationFrame(() => chatInput.current?.focus());
-          if (installCard) startInstall(installCard, value);
+          if (pendingInstall) startInstall(pendingInstall.card, pendingInstall.kind, value);
         }}><label htmlFor="assistant-token">Pair this page</label><p id="assistant-token-help">Paste the token from <code>DOTCODE_HOME/assistant-token</code> (default <code>~/.dotcode</code>). It stays in this page until you reload.</p><div><input ref={pairingInput} id="assistant-token" type="password" autoComplete="off" spellCheck={false} value={pairingDraft} onChange={event => setPairingDraft(event.target.value)} aria-describedby="assistant-token-help" /><button className="button" type="submit" disabled={!pairingDraft.trim()}>Pair</button></div></form> :
         <form className="chat-composer" onSubmit={submitChat}><label className="sr-only" htmlFor="chat-input">Message assistant</label><textarea ref={chatInput} id="chat-input" value={draft} onChange={event => setDraft(event.target.value)} placeholder="Ask about your tools…" rows={3} maxLength={4000} readOnly={chatPending} onKeyDown={event => { if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); event.currentTarget.form?.requestSubmit(); } }} /><div><span>Enter to send · Shift + Enter for a new line</span><button className="send-button" type="submit" disabled={!draft.trim() || chatPending} aria-label="Send message"><ArrowRight size={16} /></button></div></form>}
       </aside>

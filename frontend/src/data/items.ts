@@ -1,5 +1,5 @@
 import type { Installation } from '../inventory';
-import type { SkillReceipt } from '../installer';
+import type { Receipt } from '../installer';
 
 export interface ManageableItem {
   id: string;
@@ -23,12 +23,12 @@ export interface ManageableItem {
   updateStatus?: string;
   updatedAt?: string;
   receipt?: Installation;
-  installedSkills?: SkillReceipt[];
+  installedComponents?: Receipt[];
   stars?: number;
   iconUrl?: string;
   kind?: 'cli' | 'desktop-app' | 'skill' | 'mcp';
   latestReleaseAt?: string | null;
-  detection?: { checkedAt: string; commit: string | null; badges: string[]; skillPaths: string[]; error?: string };
+  detection?: { source?: 'github-detector'; checkedAt: string; commit: string | null; badges: string[]; skillPaths: string[]; nixpkgsCli?: boolean; error?: string };
 }
 
 const RAW_ITEMS: ManageableItem[] = [
