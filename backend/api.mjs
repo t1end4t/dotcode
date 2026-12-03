@@ -261,10 +261,10 @@ export function attachApi(app, {
         const card = scope?.card;
         if (card && `https://github.com/${githubRepo(githubUrl)}` === catalogKey(card.githubUrl)) {
           if (ref !== undefined && ref !== 'HEAD') throw new InstallerError('INVALID_INPUT', 'Use the selected Card’s detected commit.');
-          const current = currentScopedCard(await loadCatalog() ?? [], card);
-          return installer.detect({ githubUrl, ref }, current.detection);
+          const current = currentScopedCard(await loadCatalog(scope.signal) ?? [], card);
+          return installer.detect({ githubUrl, ref }, current.detection, scope.signal);
         }
-        return installer.detect({ githubUrl, ref });
+        return installer.detect({ githubUrl, ref }, undefined, scope?.signal);
       }) },
     { name: 'list_components', description: 'List installed Components from their Receipts with current Activation status.',
       inputSchema: { type: 'object', properties: {} },
@@ -286,13 +286,13 @@ export function attachApi(app, {
         }
         const key = `https://github.com/${githubRepo(githubUrl)}`;
         if (scope && catalogKey(scope.card.githubUrl) !== key) throw new InstallerError('INVALID_INPUT', 'Choose the selected Card from the Library.');
-        const cards = await loadCatalog() ?? [];
+        const cards = await loadCatalog(scope?.signal) ?? [];
         const card = scope ? currentScopedCard(cards, scope.card) : cards.find(card => catalogKey(card.githubUrl) === key);
         if (!card) throw new InstallerError('INVALID_INPUT', 'Choose the selected Card from the Library.');
         const detected = scope ? card : await refreshCard(cards, card);
         if (subpath !== undefined && !detected.detection.skillPaths.includes(subpath)) throw new InstallerError('INVALID_INPUT', 'Select a skill directory from the current Detector result.');
         const proposal = await installer.plan({ action, githubUrl: card.githubUrl, ...(recipe ? { recipe } : { subpath }) },
-          detected.detection, 'mcp', Boolean(scope));
+          detected.detection, 'mcp', Boolean(scope), scope?.signal);
         scope?.planIds.add(proposal.id);
         return mcpPlan(proposal, req);
       }) },
@@ -354,7 +354,7 @@ export function attachApi(app, {
       }
       signal.throwIfAborted();
       const tools = card ? [...readTools, 'plan', 'plan_status'] : readTools;
-      const scope = assistant = { token: newBearer(), tools, card, planIds: new Set() };
+      const scope = assistant = { token: newBearer(), tools, card, planIds: new Set(), signal };
       const { reply, choices } = await answerChat({ message: message.trim(), githubUrl: card?.githubUrl ?? repo, card,
         history: history.map(({ role, text }) => ({ role, text })), mcpUrl: `${origin}/mcp`,
         token: scope.token, tools, signal, createCodex });

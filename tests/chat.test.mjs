@@ -255,6 +255,63 @@ test('Card Install returns 504 and cancels Card preparation while flake evaluati
   assert.deepEqual(JSON.parse(await readFile(catalog, 'utf8')), [card], 'Do not save the late Detector result');
 });
 
+for (const tool of ['detect', 'plan']) {
+  test(`Card Install cancels scoped CLI ${tool} on deadline without publishing a Plan`, { timeout: 5000 }, async t => {
+    const chat = new AbortController();
+    const timeout = AbortSignal.timeout;
+    t.mock.method(AbortSignal, 'timeout', ms => ms === 120000 ? chat.signal : timeout(ms));
+    const clock = Date.parse('2026-11-21T12:00:00Z');
+    const commit = 'a'.repeat(40);
+    const card = { id: 'example--tool', name: 'Tool', repo: 'example/tool', githubUrl, category: 'Tools', categoryLabel: 'Tools',
+      description: '', primaryLanguage: '', tags: [], defaultInstallCommand: '', customCommand: '', customNotes: '',
+      detection: { source: 'github-detector', checkedAt: new Date(clock).toISOString(), commit, badges: ['Nix flake'], skillPaths: [] } };
+    const metadata = { stdout: JSON.stringify({ mainProgram: 'tool', outputName: 'out', outputPath: '/nix/store/tool' }) };
+    const evaluation = Promise.withResolvers();
+    const finish = () => evaluation.resolve(metadata);
+    t.after(finish);
+    let call, evalSignal;
+    let evals = 0;
+    const { directory, origin, post } = await serve(t, ({ config, env }) => ({ startThread: () => ({ run: (_input, { signal }) => {
+      const recipe = { backend: 'nix', source: { githubUrl, type: 'flake', attribute: '', ref: 'HEAD', subpath: '' } };
+      call = fetch(config.mcp_servers.dotcode.url, { method: 'POST', signal: timeout(2000),
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${env.DOTCODE_MCP_TOKEN}` },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: {
+          name: tool, arguments: tool === 'plan' ? { action: 'install', githubUrl, recipe } : { githubUrl },
+        } }),
+      });
+      call.catch(() => {});
+      // The SDK stops waiting on abort; the already accepted MCP request can still be unwinding.
+      return once(signal, 'abort').then(() => signal.throwIfAborted());
+    } }) }), '127.0.0.1', {
+      now: () => clock, env: { GITHUB_TOKEN: 'fixture' }, home: '/unused', searchPath: '',
+      run: async (program, args, { signal }) => {
+        assert.equal(program, 'nix');
+        if (args[0] === 'search') return { stdout: '{}' };
+        assert.equal(args[0], 'eval');
+        if (++evals === 1 && tool === 'plan') return metadata; // Detector revalidates the selected Recipe.
+        evalSignal = signal;
+        setImmediate(() => chat.abort(new DOMException('Timed out', 'TimeoutError')));
+        return evaluation.promise; // Even a runner that returns data after expiry must not publish it.
+      },
+      fetchRemote: async url => {
+        if (url.includes('/commits/')) return Response.json({ sha: commit });
+        if (url.includes('/git/trees/')) return Response.json({ tree: [{ path: 'flake.nix', type: 'blob', mode: '100644' }] });
+        return Response.json({});
+      },
+    });
+    await writeFile(path.join(directory, 'catalog.json'), JSON.stringify([card]));
+    assert.equal((await post({ message: 'Install Tool.', installCardId: card.id })).status, 504);
+    assert.equal((await fetch(`${origin}/api/installer`)).status, 409, 'Hold the lock until evaluation unwinds');
+    finish();
+    const { result } = await (await call).json();
+    const plans = await fetch(`${origin}/api/installer/plans`);
+    assert.equal(plans.status, 200, 'Release the installer lock after cancellation');
+    assert.deepEqual((await plans.json()).plans, [], 'Do not publish a Plan from an expired turn');
+    assert.equal(evalSignal?.reason, chat.signal.reason);
+    assert.equal(result.isError, true);
+  });
+}
+
 test('Card Install of a Nix CLI plans the detected Recipe over MCP and approval adds the Receipt to the Card', async t => {
   const clock = Date.parse('2026-11-21T12:00:00Z');
   const commit = 'c'.repeat(40);

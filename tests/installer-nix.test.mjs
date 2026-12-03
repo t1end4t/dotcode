@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
+import { watch } from 'node:fs';
 import { mkdtemp, mkdir, readFile, readdir, readlink, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -61,6 +62,36 @@ async function fixture(t, options = {}) {
   };
   return { root, home, directory, output, calls, installer, install };
 }
+
+test('Cancelling a Nix probe waits for a SIGTERM-resistant child to exit', { timeout: 5000 }, async t => {
+  const { installer, root } = await fixture(t, { run: undefined, skill: true });
+  const pidFile = path.join(root, 'pid');
+  await writeFile(path.join(root, 'nix'), `#!${process.execPath}
+const { renameSync, writeFileSync } = require('node:fs');
+process.on('SIGTERM', () => {});
+setTimeout(() => process.exit(), 4000);
+writeFileSync(${JSON.stringify(pidFile + '.tmp')}, String(process.pid));
+renameSync(${JSON.stringify(pidFile + '.tmp')}, ${JSON.stringify(pidFile)});
+`, { mode: 0o755 });
+  const originalPath = process.env.PATH;
+  process.env.PATH = `${root}${path.delimiter}${originalPath}`;
+  t.after(() => { process.env.PATH = originalPath; });
+  const controller = new AbortController();
+  const timeout = AbortSignal.timeout;
+  t.mock.method(AbortSignal, 'timeout', ms => ms === 5000 ? controller.signal : timeout(ms));
+  const ready = Promise.withResolvers();
+  const watcher = watch(root, (_event, name) => { if (name === 'pid') ready.resolve(); });
+  t.after(() => watcher.close());
+  const pending = installer.refreshDetection({ githubUrl, detection: {
+    source: 'github-detector', commit, checkedAt: new Date().toISOString(), badges: ['Skill'], skillPaths: [''],
+  } });
+  await ready.promise;
+  const pid = Number(await readFile(pidFile, 'utf8'));
+  t.after(() => { try { process.kill(pid, 'SIGKILL'); } catch (error) { if (error.code !== 'ESRCH') throw error; } });
+  controller.abort(new DOMException('Timed out', 'TimeoutError'));
+  await pending;
+  assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
+});
 
 test('Detector ranks repository flakes before matching nixpkgs packages and explains both on NixOS', async t => {
   const { installer, directory } = await fixture(t);
