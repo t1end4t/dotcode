@@ -9,7 +9,7 @@ import { createInstaller } from '../backend/installer.mjs';
 
 const githubUrl = 'https://github.com/example/hello';
 
-async function fixture(t, type = 'npm', publish = (url, data) => Response.json(data)) {
+async function fixture(t, type = 'npm', { publish = (_url, data) => Response.json(data), prebuilt = true } = {}) {
   const manifest = {
     npm: ['package.json', 'cli.js', JSON.stringify({ name: 'hello', version: '1.2.3', bin: 'cli.js' })],
     pipx: ['pyproject.toml', 'hello.py', '[project]\nname = "hello"\nversion = "1.2.3"\n\n[project.scripts]\nhello = "hello:main"\n'],
@@ -17,8 +17,9 @@ async function fixture(t, type = 'npm', publish = (url, data) => Response.json(d
     go: ['go.mod', 'main.go', 'module github.com/example/hello\n\ngo 1.26\n'],
     github: [],
   }[type];
-  const version = type === 'github' ? 'v1.2.3' : '1.2.3';
-  const packageName = type === 'github' ? 'example/hello' : 'hello';
+  const backendType = type === 'go' ? 'github' : type;
+  const version = backendType === 'github' ? 'v1.2.3' : '1.2.3';
+  const packageName = backendType === 'github' ? 'example/hello' : 'hello';
   const command = type === 'github' ? 'hi' : 'hello';
   const root = await mkdtemp(path.join(tmpdir(), "dotcode-mise-'"));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -36,9 +37,9 @@ async function fixture(t, type = 'npm', publish = (url, data) => Response.json(d
       return { stdout: toolchain + '\n' };
     }
     assert.equal(file, path.join(toolchain, 'bin/mise'));
-    assert.deepEqual(args.slice(0, 3), ['--no-config', 'install-into', `${type}:${packageName}@${version}`]);
+    assert.deepEqual(args.slice(0, 3), ['--no-config', 'install-into', `${backendType}:${packageName}@${version}`]);
     const target = args.at(-1);
-    const bin = type === 'github' ? path.join(target, 'hi-release', 'nested', 'bin') : path.join(target, 'bin');
+    const bin = backendType === 'github' ? path.join(target, 'release', 'nested', 'bin') : path.join(target, 'bin');
     await mkdir(bin, { recursive: true });
     const script = type === 'npm' ? '#!/usr/bin/env node\nconsole.log(process.argv[2]);\n' : '#!/bin/sh\nprintf "%s\\n" "$1"\n';
     await writeFile(path.join(bin, command), script, { mode: 0o755 });
@@ -59,10 +60,9 @@ async function fixture(t, type = 'npm', publish = (url, data) => Response.json(d
     if (url.includes('/git/trees/')) return Response.json({ tree: manifest.slice(0, 2).map(path => ({ path, type: 'blob', mode: '100644' })) });
     if (url.includes('/contents/')) return Response.json({ content: Buffer.from(manifest[2]).toString('base64') });
     if (url.endsWith('/releases/latest')) {
-      if (type === 'go') return Response.json({ tag_name: 'v1.2.3', assets: [] });
-      if (['cargo', 'github'].includes(type)) return Response.json({ tag_name: 'v1.2.3', assets: [
+      if (['cargo', 'github', 'go'].includes(type)) return Response.json({ tag_name: 'v1.2.3', assets: prebuilt ? [
         { name: `${command}_1.2.3_linux_${process.arch === 'arm64' ? 'arm64' : 'amd64'}.tar.gz` },
-      ] });
+      ] : [] });
       return new Response(null, { status: 404 });
     }
     return Response.json({ topics: [] });
@@ -71,11 +71,15 @@ async function fixture(t, type = 'npm', publish = (url, data) => Response.json(d
   return { directory, calls, options, version, installer: createInstaller(options) };
 }
 
-for (const type of ['npm', 'pipx', 'cargo', 'github']) test(`${type} Recipe installs only after approval and its wrapper runs with Component Requirements`, async t => {
+for (const type of ['npm', 'pipx', 'cargo', 'github', 'go']) test(`${type === 'go' ? 'Go CLI from a prebuilt release' : `${type} Recipe`} installs only after approval and runs through its wrapper`, async t => {
   const { directory, calls, options, version, installer } = await fixture(t, type);
-  const { candidates: [candidate] } = await installer.detect({ githubUrl });
+  const { candidates: [candidate, ...alternatives] } = await installer.detect({ githubUrl });
   assert.equal(candidate?.recipe.backend, 'mise');
-  assert.equal(candidate.recipe.source.type, type);
+  assert.equal(candidate.recipe.source.type, type === 'go' ? 'github' : type);
+  if (type === 'go') {
+    assert.deepEqual(alternatives, []);
+    assert.deepEqual(candidate.recipe.requirements, []);
+  }
   assert.equal(candidate.recipe.binary, type === 'github' ? 'hi' : 'hello');
   const plan = await installer.plan({ action: 'install', githubUrl, recipe: candidate.recipe });
   assert.equal(plan.version, version);
@@ -108,16 +112,18 @@ for (const type of ['npm', 'pipx', 'cargo', 'github']) test(`${type} Recipe inst
 test('registry recipes require the same published repository, version and executable', async t => {
   for (const type of ['npm', 'pipx', 'cargo']) await t.test(type, async t => {
     let scenario = 'verified';
-    const { installer, calls } = await fixture(t, type, (_url, data) => {
-      if (scenario === 'unpublished') return new Response(null, { status: 404 });
-      if (scenario === 'unavailable') return new Response(null, { status: 503 });
-      if (scenario === 'other repository') data = JSON.parse(JSON.stringify(data).replaceAll(githubUrl, 'https://github.com/someone/else'));
-      if (scenario === 'not installable') {
-        if (type === 'npm') data = { ...data, bin: { other: 'cli.js' } };
-        if (type === 'pipx') data = { ...data, urls: [{ yanked: true, packagetype: 'bdist_wheel' }] };
-        if (type === 'cargo') data = { version: { ...data.version, yanked: true } };
-      }
-      return Response.json(data);
+    const { installer, calls } = await fixture(t, type, {
+      publish(_url, data) {
+        if (scenario === 'unpublished') return new Response(null, { status: 404 });
+        if (scenario === 'unavailable') return new Response(null, { status: 503 });
+        if (scenario === 'other repository') data = JSON.parse(JSON.stringify(data).replaceAll(githubUrl, 'https://github.com/someone/else'));
+        if (scenario === 'not installable') {
+          if (type === 'npm') data = { ...data, bin: { other: 'cli.js' } };
+          if (type === 'pipx') data = { ...data, urls: [{ yanked: true, packagetype: 'bdist_wheel' }] };
+          if (type === 'cargo') data = { version: { ...data.version, yanked: true } };
+        }
+        return Response.json(data);
+      },
     });
     const detected = await installer.detect({ githubUrl });
     const recipe = detected.candidates.find(candidate => candidate.recipe.source.type === type).recipe;
@@ -132,7 +138,11 @@ test('registry recipes require the same published repository, version and execut
 });
 
 test('a Go module without a prebuilt release does not offer a source build', async t => {
-  const { installer, calls } = await fixture(t, 'go');
+  const { installer, calls } = await fixture(t, 'go', { prebuilt: false });
   assert.deepEqual((await installer.detect({ githubUrl })).candidates, []);
+  await assert.rejects(installer.plan({ action: 'install', githubUrl, recipe: {
+    backend: 'mise', source: { githubUrl, ref: 'HEAD', subpath: '', type: 'go', package: 'github.com/example/hello' },
+    version: 'v1.2.3', binary: 'hello', requirements: ['go'],
+  } }), { code: 'INVALID_INPUT' });
   assert.deepEqual(calls, []);
 });

@@ -3,7 +3,7 @@
 Luồng cũ để AI viết `install.sh`, `update.sh`, `uninstall.sh`, `verify.sh` riêng cho mỗi app. Cách đó tốn nhiều bước và kết quả không ổn định. DotCode dùng chung một installer để thực thi Recipe, tạo Activation và ghi Receipt.
 
 - Recipe mô tả nguồn để lấy và theo dõi bản mới, Requirement khi cài hoặc chạy, bước build/chuẩn bị của repo nếu cần, và thông tin để tạo Activation. Receipt ghi đúng bản đã cài; Pin khoá Recipe vào một phiên bản.
-- Một tích hợp mise xử lý CLI từ GitHub Release, npm, PyPI, Cargo và Go. Khi cả mise và Nix có Recipe phù hợp cho cùng CLI, Detector xếp mise trước và AI ưu tiên Recipe đó. Dùng Nix nếu chỉ có flake/nixpkgs hoặc không có Recipe mise tương thích. Checkout file đã ghim commit và tải AppImage hoặc tarball trực tiếp vẫn là các cách lấy bản cài trong cùng luồng.
+- Một tích hợp mise xử lý CLI từ GitHub Release, npm, PyPI và Cargo. CLI viết bằng Go cũng dùng luồng GitHub Release nếu có bản dựng sẵn tương thích. Không đề xuất backend `go:` của mise vì `go install` biên dịch mã nguồn trên máy người dùng. Khi cả mise và Nix có Recipe phù hợp cho cùng CLI, Detector xếp mise trước và AI ưu tiên Recipe đó. Dùng Nix nếu chỉ có flake/nixpkgs hoặc không có Recipe mise tương thích. Checkout file đã ghim commit và tải AppImage hoặc tarball trực tiếp vẫn là các cách lấy bản cài trong cùng luồng.
 - Tách điều kiện để chạy khỏi cách lấy bản cài. Nếu CLI npm cần Node thì thêm Requirement, không viết lại cách cài. AppImage phải khớp digest nếu nguồn cung cấp; wrapper do DotCode sinh gọi `appimage-run` mà không thay đổi bản tải về.
 - Recipe có thể mô tả bước build/chuẩn bị, ưu tiên lệnh có sẵn của repo. Chưa quyết định cho AI sinh hoặc chạy shell tùy ý; đổi thư mục làm việc sang Store không phải sandbox.
 
