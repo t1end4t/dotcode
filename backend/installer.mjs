@@ -1,5 +1,6 @@
 import { appImageDigest, appImageRecipe, appImageUrl, createGithub, detectorSource, githubKey, referenceBadge } from './github.mjs';
 import { miseEnv, miseRecipe, nixpkgs, validBinary } from './mise.mjs';
+import { createAgentMcp } from './agent-mcp.mjs';
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
@@ -16,8 +17,8 @@ export class InstallerError extends Error {
 
 const conflict = target => { throw new InstallerError('CONFLICT', `Path is not owned by this Component: ${target}`); };
 const optionalStat = target => lstat(target).catch(error => { if (error.code === 'ENOENT') return null; throw error; });
-// ponytail: keep the defaults for existing requests; add an explicit Kind when a Backend is shared.
-const installKinds = new Map([['files', 'skill'], ['nix', 'cli'], ['mise', 'cli'], ['appimage', 'desktop-app']]);
+const installKinds = new Map([['files', 'skill'], ['nix', 'cli'], ['mise', 'cli'], ['appimage', 'desktop-app'], ['mcp', 'mcp']]);
+const mcpRecipe = ({ source, version, binary, requirements }) => ({ backend: 'mcp', source, version, binary, requirements });
 const versionActions = ['update', 'rollback', 'pin', 'unpin'];
 const supportsVersions = receipt => ['files', 'nix'].includes(receipt.recipe.backend);
 const versionRecord = ({ previous, pinnedVersion, retired, ...receipt }) => receipt;
@@ -132,6 +133,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
   }
 
   async function activations(receipt, kind, installingReceipts) {
+    if (kind.inspectActivation) return kind.inspectActivation(receipt, installingReceipts);
     const result = {};
     for (const agent of kind.activationKeys) {
       const target = receipt.activations[agent].path;
@@ -179,6 +181,14 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
   const fromNix = target => target && nixRoots.some(root => contains(root, target));
   const pathDirectories = [...new Set(searchPath.split(path.delimiter).filter(entry => path.isAbsolute(entry)).map(entry => path.resolve(entry)))];
   const isExecutable = info => info?.isFile() && (info.mode & 0o111);
+  async function executable(name) {
+    for (const folder of pathDirectories) {
+      const target = path.join(folder, name);
+      if (isExecutable(await stat(target).catch(() => null))) return target;
+    }
+  }
+  const agentMcp = createAgentMcp({ home, env, checkParents, optionalStat, fromNix, executable, run,
+    fail: (code, message) => { throw new InstallerError(code, message); } });
   async function isUnmanagedInstallation(item, receipts) {
     if (!item?.installed || typeof item.githubUrl !== 'string') return false;
     const location = installationPath(item);
@@ -346,7 +356,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
   async function plan(body, detection, origin = 'ui', pinDetection = false, signal) {
     signal?.throwIfAborted();
     if (!body || !['install', 'enable', 'disable', 'uninstall', ...versionActions].includes(body.action)) throw new InstallerError('INVALID_INPUT', 'Invalid installer action.');
-    const { action, githubUrl, subpath, subpaths, recipe, ref } = body;
+    const { action, githubUrl, subpath, subpaths, recipe, ref, agent } = body;
     const installing = action === 'install';
     let selections = [body];
     if (origin === 'mcp') {
@@ -354,8 +364,8 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
       // ponytail: bound one approval to 20 skills and one other Recipe; expand when more are needed.
       if (!installing || (subpaths !== undefined && (subpath !== undefined || !Array.isArray(subpaths) || !subpaths.length)) ||
           paths.length > 20 || paths.some(path => typeof path !== 'string') || new Set(paths).size !== paths.length ||
-          (recipe === undefined ? !paths.length : !['mise', 'nix', 'appimage'].includes(recipe?.backend) || subpath !== undefined)) {
-        throw new InstallerError('INVALID_INPUT', 'Choose distinct skill directories and/or a detected CLI or AppImage Recipe for an install Plan.');
+          (recipe === undefined ? !paths.length : !['mise', 'nix', 'appimage', 'mcp'].includes(recipe?.backend) || subpath !== undefined)) {
+        throw new InstallerError('INVALID_INPUT', 'Choose distinct skill directories and/or a detected CLI, AppImage or MCP Recipe for an install Plan.');
       }
       if (pinDetection) {
         requirePinnedDetection(detection);
@@ -364,7 +374,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
         }
       }
       selections = paths.map(subpath => ({ githubUrl, ref, subpath }));
-      if (recipe !== undefined) selections.push({ githubUrl, ref, recipe });
+      if (recipe !== undefined) selections.push({ githubUrl, ref, recipe, agent });
     } else if (subpaths !== undefined) {
       throw new InstallerError('INVALID_INPUT', 'Multiple skills require an MCP install Plan.');
     }
@@ -379,7 +389,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
         kind = kinds.get(installKinds.get(selection.recipe ? selection.recipe.backend : 'files'));
         if (!kind) throw new InstallerError('INVALID_INPUT', 'Unsupported Backend.');
         if (pinDetection && value.ref !== 'HEAD') throw new InstallerError('INVALID_INPUT', 'Use the selected Card’s detected commit.');
-        receipt = await kind.planInstall({ value, recipe: selection.recipe, detection, receipts: saved.receipts, pinDetection, signal });
+        receipt = await kind.planInstall({ value, recipe: selection.recipe, agent: selection.agent, detection, receipts: saved.receipts, pinDetection, signal });
         for (const { path: target } of Object.values(receipt.activations)) {
           if (targets.has(target)) throw new InstallerError('CONFLICT', `Selected Components share an Activation path: ${target}`);
           targets.add(target);
@@ -401,7 +411,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     }
     signal?.throwIfAborted();
     const components = entries.map(({ receipt, candidate }) => ({ componentId: receipt.id, version: candidate?.version ?? receipt.version,
-      description: installing && (origin === 'mcp' || receipt.kind === 'desktop-app') ? describeInstall(receipt) : `${action} ${receipt.name}` }));
+      description: installing && (origin === 'mcp' || ['desktop-app', 'mcp'].includes(receipt.kind)) ? describeInstall(receipt) : `${action} ${receipt.name}` }));
     const id = randomUUID();
     const proposal = { id, link: `/#plan-${id}`, source: origin, status: 'pending', action,
       ...(components.length === 1 ? components[0] : { components, description: components.map(component => component.description).join(' ') }),
@@ -421,6 +431,10 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     if (receipt.kind === 'desktop-app') {
       const { asset, digest } = receipt.recipe.source;
       return `Install AppImage ${receipt.name} ${receipt.version} (${asset}) from ${githubUrl} and add a menu launcher.${digest ? '' : ' No source digest; the download will be unverified.'}`;
+    }
+    if (receipt.kind === 'mcp') {
+      const agent = receipt.agent === 'codex' ? 'Codex' : 'Claude Code';
+      return `Register ${receipt.name} (${mcpInvocation(receipt).join(' ')}) for ${agent} at ${receipt.activations.mcp.path} using ${receipt.recipe.requirements.join(', ')} via Nix. Source: ${githubUrl}.`;
     }
     if (receipt.recipe.backend === 'mise') {
       const { requirements } = receipt.recipe;
@@ -457,6 +471,11 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     await checkParents(target);
     await mkdir(path.dirname(target), { recursive: true });
     await kind.createActivation(receipt, target);
+  }
+
+  async function deleteActivation(receipt, kind, target) {
+    if (kind.deleteActivation) return kind.deleteActivation(receipt, target);
+    await unlink(target);
   }
 
   async function execute(id, origin = 'ui', approvedRemovals) {
@@ -691,7 +710,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
           quarantined.push({ version, target });
         }
         for (const agent of kind.activationKeys) if (current[agent].enabled) {
-          await unlink(current[agent].path);
+          await deleteActivation(receipt, kind, current[agent].path);
           removed.push(current[agent].path);
         }
         await save(receipts.filter(item => item.id !== receipt.id));
@@ -707,12 +726,12 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     const enabled = action === 'enable';
     if (enabled === current[activationKey].enabled) return;
     if (enabled) await createActivation(receipt, kind, target);
-    else await unlink(target);
+    else await deleteActivation(receipt, kind, target);
     try {
       receipt.activations = { ...current, [activationKey]: { path: target, enabled } };
       await save(receipts.map(item => item.id === receipt.id ? receipt : item));
     } catch (error) {
-      if (enabled) await unlink(target);
+      if (enabled) await deleteActivation(receipt, kind, target);
       else await createActivation(receipt, kind, target);
       throw error;
     }
@@ -741,8 +760,11 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     } catch (error) {
       for (const { receipt, kind, created } of installed.reverse()) {
         for (const target of created) {
-          const info = await optionalStat(target);
-          if (info && await kind.ownsActivation(receipt, target, info)) await unlink(target);
+          if (kind.deleteActivation) await deleteActivation(receipt, kind, target);
+          else {
+            const info = await optionalStat(target);
+            if (info && await kind.ownsActivation(receipt, target, info)) await unlink(target);
+          }
         }
         await removeStore(receipt, kind);
       }
@@ -913,7 +935,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     const value = source(body);
     if (cardDetection) requirePinnedDetection(cardDetection);
     const commit = cardDetection?.commit;
-    const { detection: { badges, commit: version, error }, recipes, appImages, warnings } = await github.detect(value.githubUrl, {
+    const { detection: { badges, commit: version, error }, recipes, mcpExecutables, appImages, warnings } = await github.detect(value.githubUrl, {
       ref: commit ?? value.ref,
       // Inspect the pinned tree and release, not a newer HEAD or a different latest release.
       appImage: cardDetection?.badges.includes('AppImage'),
@@ -924,6 +946,8 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     });
     if (commit && version !== commit) throw new InstallerError('CONFLICT', 'Detector revision did not match the Card. Refresh detection and try again.');
     const candidates = value.subpath ? [] : recipes.map(recipe => ({ kind: 'cli', recipe, reason: `Compatible ${recipe.source.type} Recipe; prefer mise over Nix for this CLI.` }));
+    for (const recipe of mcpExecutables) candidates.push({ kind: 'mcp', recipe: mcpRecipe(recipe),
+      reason: `MCP signals and a published executable; register a version-pinned ${recipe.source.type === 'npm' ? 'npx' : 'uvx'} wrapper for the selected agent.` });
     for (const recipe of appImages) candidates.push({ kind: 'desktop-app', recipe, reason: `GitHub release AppImage; launch with appimage-run on NixOS.${recipe.source.digest ? '' : ' No source digest.'}` });
     if (!error && referenceBadge(badges)) return { candidates, version, warnings };
     const candidate = (type, attribute, reason) => ({ kind: 'cli', recipe: { backend: 'nix', source: { ...value, type, attribute } }, reason });
@@ -1270,7 +1294,96 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     ownsActivation: async (receipt, target, info) => info.isFile() && await readFile(target, 'utf8') === launcher(receipt),
   };
 
-  const kinds = new Map([['skill', skill], ['cli', cli], ['desktop-app', appImage]]);
+  const mcpId = (recipe, agent) => componentId(recipe.source, `mcp\n${agent}\n${recipe.source.type}\n${recipe.source.package}\n${recipe.binary}`);
+  const mcpStorePath = (id, version) => storeVersionPath('store/mcp', id, version);
+  const mcpTarget = receipt => ({ agent: receipt.agent, target: receipt.activations.mcp.path,
+    key: `dotcode-${receipt.id}`, command: binaryPath(receipt) });
+  const requirementBinary = (receipt, requirement, binary) => path.join(requirementsDir(receipt), requirement, 'bin', binary);
+  function mcpInvocation({ recipe: { source, version, binary } }) {
+    return source.type === 'npm' ? ['npx', '--yes', `--package=${source.package}@${version}`, '--', binary]
+      : ['uvx', '--no-config', '--no-build', '--no-python-downloads', '--from', `${source.package}==${version}`, binary];
+  }
+  function mcpWrapper(receipt) {
+    const [runner, ...args] = mcpInvocation(receipt);
+    const requirements = receipt.recipe.requirements.map(name => path.join(requirementsDir(receipt), name, 'bin')).join(':');
+    const command = requirementBinary(receipt, runner === 'npx' ? 'nodejs' : 'uv', runner);
+    if (runner === 'uvx') args.splice(0, 0, '--python', requirementBinary(receipt, 'python3', 'python3'));
+    // Run npm outside the agent's project so project .npmrc and local tools do not shadow the pin.
+    const npm = runner === 'npx' ? `cd ${shellQuote(receipt.storePath)} || exit 1\nexport npm_config_registry=https://registry.npmjs.org npm_config_userconfig=/dev/null npm_config_globalconfig=/dev/null\n` : '';
+    return `#!/bin/sh\n# managed-by: dotcode\n# component: ${receipt.id}\nexport PATH=${shellQuote(requirements)}\${PATH:+:$PATH}\n${npm}exec ${[command, ...args].map(shellQuote).join(' ')}\n`;
+  }
+  const mcp = {
+    activationKeys: ['mcp'],
+    activationKey: () => 'mcp',
+    validReceipt(receipt, value, ids) {
+      const { id, name, recipe, agent, version } = receipt;
+      const normalized = ['npm', 'pipx'].includes(recipe.source.type) && miseRecipe(value, recipe.source.type, recipe.source.package, version, name);
+      return normalized && !value.subpath && isDeepStrictEqual(mcpRecipe(normalized), recipe) && agentNames.includes(agent) &&
+        id === mcpId(recipe, agent) && !ids.has(id) && receipt.storePath === mcpStorePath(id, version) &&
+        receipt.activations?.mcp?.path === agentMcp.configPath(agent);
+    },
+    async planInstall({ value, recipe, agent, receipts, detection, pinDetection, signal }) {
+      if (!agentNames.includes(agent)) throw new InstallerError('INVALID_INPUT', 'Choose Codex or Claude Code for the MCP server.');
+      const { candidates } = await detect(value, pinDetection ? detection : undefined, signal);
+      const selected = candidates.find(candidate => candidate.kind === 'mcp' && isDeepStrictEqual(candidate.recipe, recipe))?.recipe;
+      if (!selected) throw new InstallerError('INVALID_INPUT', 'Choose a detected, version-pinned MCP Recipe for this Card.');
+      const { version, binary: name } = selected;
+      const id = availableId(receipts, mcpId(selected, agent));
+      const storePath = mcpStorePath(id, version);
+      const target = agentMcp.configPath(agent);
+      if (/[:\x00-\x1f\x7f]/.test(storePath) || contains(directory, target) || contains(appDirectory, target) ||
+          contains(path.join(home, 'nix-dev/nixos-conf'), target)) conflict(target);
+      return { id, name, agent, kind: 'mcp', recipe: selected, version, storePath, installedAt: new Date(now()).toISOString(),
+        activations: { mcp: { path: target } } };
+    },
+    async installStore(receipt) {
+      const { storePath, recipe } = receipt;
+      await mkdir(path.dirname(storePath), { recursive: true, mode: 0o700 });
+      await mkdir(storePath, { mode: 0o700 });
+      try {
+        await mkdir(requirementsDir(receipt));
+        const binaries = { nodejs: ['node', 'npx'], uv: ['uvx'], python3: ['python3'] };
+        for (const name of recipe.requirements) {
+          const link = path.join(requirementsDir(receipt), name);
+          await run('nix', ['build', `${nixpkgs}#${name}`, '--out-link', link], { timeout: 10 * 60_000, maxBuffer: 4 * 1024 * 1024 });
+          for (const binary of binaries[name]) {
+            const target = requirementBinary(receipt, name, binary);
+            if (!(await optionalStat(link))?.isSymbolicLink() || !fromNix(await resolved(target)) || !isExecutable(await stat(target).catch(() => null))) {
+              throw new InstallerError('INVALID_SOURCE', `Nix did not provide an executable ${binary} Requirement.`);
+            }
+          }
+        }
+        await mkdir(path.dirname(binaryPath(receipt)));
+        await writeFile(binaryPath(receipt), mcpWrapper(receipt), { flag: 'wx', mode: 0o755 });
+        await writeFile(path.join(storePath, '.dotcode'), storeMarker(receipt), { flag: 'wx', mode: 0o600 });
+      } catch (error) { await rm(storePath, { recursive: true, force: true }); throw error; }
+    },
+    async ownsStore(receipt, target, info) {
+      if (!await ownsMarkedStore(receipt, target, info)) return false;
+      const bin = path.join(target, 'bin');
+      const requirements = path.join(target, 'requirements');
+      if ((await readdir(target)).length !== 3 || !(await optionalStat(bin))?.isDirectory() || !(await optionalStat(requirements))?.isDirectory() ||
+        (await readdir(bin)).length !== 1 || (await readdir(requirements)).length !== receipt.recipe.requirements.length) return false;
+      const wrapper = path.join(bin, receipt.name);
+      if (!isExecutable(await optionalStat(wrapper)) || await readFile(wrapper, 'utf8') !== mcpWrapper(receipt)) return false;
+      for (const name of receipt.recipe.requirements) {
+        const link = path.join(requirements, name);
+        if (!(await optionalStat(link))?.isSymbolicLink() || !fromNix(await resolved(link))) return false;
+      }
+      return true;
+    },
+    removeStore: target => rm(target, { recursive: true }),
+    async inspectActivation(receipt, installing) {
+      const activation = mcpTarget(receipt);
+      const { enabled } = await agentMcp.inspect(activation, Boolean(installing));
+      return { mcp: { path: activation.target, enabled } };
+    },
+    createActivation: receipt => agentMcp.set(mcpTarget(receipt), true),
+    deleteActivation: receipt => agentMcp.set(mcpTarget(receipt), false),
+    ownsActivation: async () => false, // A whole config file is never an owned path.
+  };
+
+  const kinds = new Map([['skill', skill], ['cli', cli], ['desktop-app', appImage], ['mcp', mcp]]);
   return { snapshot, plan, planStatus, listPlans, reject, execute, retryCleanup, unmanaged, inventory, info: github.info, detect,
     search: async query => {
       const { results, warning } = await github.search(query);

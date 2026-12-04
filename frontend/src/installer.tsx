@@ -34,7 +34,13 @@ export type DesktopAppReceipt = ReceiptFields & {
   unverified: boolean;
   activations: { launcher: Activation };
 };
-export type Receipt = SkillReceipt | CliReceipt | DesktopAppReceipt;
+type McpReceipt = ReceiptFields & {
+  kind: 'mcp';
+  agent: 'codex' | 'claude';
+  recipe: { backend: 'mcp'; source: Source };
+  activations: { mcp: Activation };
+};
+export type Receipt = SkillReceipt | CliReceipt | DesktopAppReceipt | McpReceipt;
 export type InstallKind = Receipt['kind'];
 
 export const displayVersion = (version: string) => /^[a-f\d]{40}$/.test(version) ? version.slice(0, 12) : version;
@@ -109,6 +115,8 @@ export function InstallerControls({ item, onChanged, onInstall, installDisabled 
   const usable = detection?.source === 'github-detector' && !detection.error;
   const mayHaveCli = usable && (detection.nixpkgsCli === true || detection.badges.some(badge => ['CLI', 'Nix flake', 'npm CLI'].includes(badge)));
   const mayHaveDesktopApp = usable && detection.badges.includes('AppImage');
+  const mayHaveMcp = usable && detection.badges.includes('MCP') && ['codex', 'claude'].some(agent =>
+    !receipts.some(receipt => receipt.kind === 'mcp' && receipt.agent === agent));
   const hasRemainingSkill = detection?.skillPaths.some(subpath =>
     !receipts.some(receipt => receipt.kind === 'skill' && receipt.recipe.source.subpath === subpath));
   const installButton = (label: string, kind?: InstallKind) => <button type="button" disabled={working || Boolean(approval) || installDisabled}
@@ -158,17 +166,22 @@ export function InstallerControls({ item, onChanged, onInstall, installDisabled 
       <button type="button" disabled={locked} className="rt-button" onClick={() => act({ action: 'uninstall', componentId: receipt.id })}>Uninstall</button>
       {receipt.needsPath && <p className="text-xs">Add {receipt.activations.cli.path.slice(0, receipt.activations.cli.path.lastIndexOf('/'))} to PATH to run {receipt.name}.</p>}
       {receipt.error && <p role="alert" className="text-xs text-(--ctp-red)">{receipt.error}</p>}
-    </div> : receipt.kind === 'desktop-app' ? <div key={receipt.id} className="flex flex-wrap items-center gap-2">
-      <span className="text-xs">AppImage {receipt.name} · {receipt.version} · {receipt.status}</span>
-      {receipt.unverified && <span className="text-xs" title="The release did not provide a digest">Unverified</span>}
-      <code className="text-xs">{receipt.activations.launcher.path}</code>
-      <button type="button" role="switch" aria-label={`Enable ${receipt.name} in the application menu`} aria-checked={receipt.activations.launcher.enabled}
-        disabled={locked || receipt.status === 'conflict'} className="rt-button" onClick={() => act({ action: receipt.activations.launcher.enabled ? 'disable' : 'enable', componentId: receipt.id })}>
-        Launcher: {receipt.activations.launcher.enabled ? 'On' : 'Off'}
-      </button>
-      <button type="button" disabled={locked || receipt.status === 'conflict'} className="rt-button" onClick={() => act({ action: 'uninstall', componentId: receipt.id })}>Uninstall</button>
-      {receipt.error && <p role="alert" className="text-xs text-(--ctp-red)">{receipt.error}</p>}
-    </div> : <div key={receipt.id} className="flex flex-wrap items-center gap-2">
+    </div> : receipt.kind !== 'skill' ? (() => {
+      const activation = receipt.kind === 'desktop-app' ? receipt.activations.launcher : receipt.activations.mcp;
+      const label = receipt.kind === 'desktop-app' ? 'Launcher' : receipt.agent === 'codex' ? 'Codex' : 'Claude Code';
+      const context = receipt.kind === 'desktop-app' ? 'in the application menu' : `for ${label}`;
+      return <div key={receipt.id} className="flex flex-wrap items-center gap-2">
+        <span className="text-xs">{receipt.kind === 'desktop-app' ? 'AppImage' : 'MCP'} {receipt.name} · {receipt.version} · {receipt.status}</span>
+        {receipt.kind === 'desktop-app' && receipt.unverified && <span className="text-xs" title="The release did not provide a digest">Unverified</span>}
+        <code className="text-xs">{activation.path}</code>
+        <button type="button" role="switch" aria-label={`Enable ${receipt.name} ${context}`} aria-checked={activation.enabled}
+          disabled={locked || receipt.status === 'conflict'} className="rt-button" onClick={() => act({ action: activation.enabled ? 'disable' : 'enable', componentId: receipt.id })}>
+          {label}: {activation.enabled ? 'On' : 'Off'}
+        </button>
+        <button type="button" disabled={locked || receipt.status === 'conflict'} className="rt-button" onClick={() => act({ action: 'uninstall', componentId: receipt.id })}>Uninstall</button>
+        {receipt.error && <p role="alert" className="text-xs text-(--ctp-red)">{receipt.error}</p>}
+      </div>;
+    })() : <div key={receipt.id} className="flex flex-wrap items-center gap-2">
       <span className="text-xs">{receipt.name} · {displayVersion(receipt.version)}</span>
       {(['codex', 'claude'] as const).map(agent => {
         const activation = receipt.activations[agent];
@@ -189,6 +202,7 @@ export function InstallerControls({ item, onChanged, onInstall, installDisabled 
       : !receipts.length ? installButton('Install') : <>
         {!hasCli && mayHaveCli && installButton('Install CLI', 'cli')}
         {!hasDesktopApp && mayHaveDesktopApp && installButton('Install desktop app', 'desktop-app')}
+        {mayHaveMcp && installButton('Install MCP server', 'mcp')}
         {hasRemainingSkill && installButton('Install skill', 'skill')}
       </>}
     {approval && <UpdateApproval plan={approval} disabled={working} onCancel={() => setApproval(undefined)}

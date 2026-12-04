@@ -560,6 +560,50 @@ test('Card Install offers an AppImage and a matching nixpkgs CLI without confusi
   assert.deepEqual(await (await fetch(origin + '/api/installer')).json(), { receipts: [] });
 });
 
+test('Card chat can propose a pinned MCP registration for the chosen agent without installing it', async t => {
+  const pkg = { name: 'tool', version: '1.2.3', bin: 'server.js', repository: githubUrl, dist: { tarball: 'https://registry.npmjs.org/tool/-/tool-1.2.3.tgz' } };
+  const { origin, post } = await serve(t, ({ config, env }) => ({ startThread: () => ({ run: async () => {
+    const call = async (name, args) => {
+      const { result } = await (await fetch(config.mcp_servers.dotcode.url, { method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${env.DOTCODE_MCP_TOKEN}` },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }) })).json();
+      return result;
+    };
+    const detected = await call('detect', { githubUrl });
+    const { candidates } = JSON.parse(detected.content[0].text);
+    const recipe = candidates.find(candidate => candidate.kind === 'mcp').recipe;
+    const plan = { action: 'install', githubUrl, recipe };
+    assert.equal(JSON.parse((await call('plan', plan)).content[0].text).code, 'INVALID_INPUT');
+    const result = await call('plan', { ...plan, agent: 'codex' });
+    assert.ok(!result.isError, result.content[0].text);
+    return { finalResponse: 'Plan ready for approval.' };
+  } }) }), '127.0.0.1', {
+    home: '/unused', searchPath: '', env: { GITHUB_TOKEN: 'test-token' },
+    run: async (program, args) => {
+      assert.deepEqual([program, args[0]], ['nix', 'search'], 'Planning does not invoke builds or agent writes');
+      return { stdout: '{}' };
+    },
+    fetchRemote: async url => {
+      const { hostname, pathname } = new URL(url);
+      if (hostname === 'registry.npmjs.org') return Response.json(pkg);
+      if (pathname.includes('/commits/')) return Response.json({ sha: 'c'.repeat(40) });
+      if (pathname.includes('/git/trees/')) return Response.json({ tree: ['package.json', 'server.js'].map(path => ({ path, type: 'blob', mode: '100644' })) });
+      if (pathname.endsWith('/package.json')) return Response.json({ content: Buffer.from(JSON.stringify(pkg)).toString('base64') });
+      if (pathname.endsWith('/releases/latest')) return new Response(null, { status: 404 });
+      return Response.json({ full_name: 'example/tool', name: 'Tool', topics: ['mcp-server'] });
+    },
+  });
+  const added = await fetch(origin + '/api/catalog/cards', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ githubUrl }) });
+  assert.equal(added.status, 201);
+  const { item: card } = await added.json();
+  const response = await post({ message: 'Install the Tool MCP server for Codex.', installCardId: card.id });
+  const result = await response.json();
+  assert.equal(response.status, 200, JSON.stringify(result));
+  assert.equal(result.plans[0]?.status, 'pending');
+  assert.match(result.plans[0]?.description, /tool@1\.2\.3.*Codex.*nodejs/);
+  assert.deepEqual(await (await fetch(origin + '/api/installer')).json(), { receipts: [] });
+});
+
 test('Install guidance makes the user’s selected CLI Recipe override Detector rank', async () => {
   await answerChat({ message: 'Use nixpkgs', githubUrl, card: { githubUrl }, history: [
     { role: 'assistant', text: 'Use the repository flake or nixpkgs?' },

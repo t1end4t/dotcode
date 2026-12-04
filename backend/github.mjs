@@ -291,7 +291,8 @@ export function createGithub({ fetchRemote = globalThis.fetch, run = promisify(e
     const error = warnings.join(' ');
     return { detection: { source: detectorSource, checkedAt: new Date(now()).toISOString(), commit: version, badges: badges.length ? badges : ['Unknown'], skillPaths,
       ...((releaseNames.size || badges.includes('AppImage')) && releaseTagValid(release?.tag_name) && { releaseTag: release.tag_name }), ...(error && { error }) },
-    recipes, appImages: includeRecipes ? releaseAppImages(release, source) : [], latestReleaseAt: releaseDate(release), warnings };
+    recipes, mcpExecutables: !plugin && badges.includes('MCP') ? recipes.filter(recipe => ['npm', 'pipx'].includes(recipe.source.type)) : [],
+    appImages: includeRecipes ? releaseAppImages(release, source) : [], latestReleaseAt: releaseDate(release), warnings };
   }
   async function inspectRepo(repo, credential, onRateLimit) {
     const metadata = await request(`/repos/${repo}`, credential);

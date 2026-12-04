@@ -20,6 +20,22 @@ test('AppImage Receipts show an unverified badge and a menu launcher switch', ()
   assert.doesNotMatch(render(false), /Unverified/);
 });
 
+test('an MCP Receipt shows the chosen agent switch and no PATH controls', () => {
+  const item = { ...INITIAL_ITEMS[0], installed: false };
+  const saved = {
+    id: 'tool', name: 'tool', kind: 'mcp' as const, agent: 'claude' as const, version: '1.2.3', storePath: '/data/store/mcp/tool', status: 'disabled' as const,
+    recipe: { backend: 'mcp' as const, source: { githubUrl: item.githubUrl, subpath: '', ref: 'HEAD' } },
+    activations: { mcp: { path: '/home/.claude.json', enabled: false } },
+  };
+  const [installed] = mergeInstallerReceipts([item], [saved]);
+  assert.equal(installationState(installed), 'disabled');
+  const html = renderToStaticMarkup(<InstallerControls item={installed} onChanged={async () => {}} onInstall={() => {}} />);
+  assert.match(html, /MCP tool · 1\.2\.3 · disabled/);
+  assert.match(html, /role="switch" aria-label="Enable tool for Claude Code" aria-checked="false"/);
+  assert.match(html, />Uninstall<\/button>/);
+  assert.doesNotMatch(html, /Codex|PATH|Check for updates/);
+});
+
 const receipt: SkillReceipt = {
   id: 'review', name: 'review', kind: 'skill', version: 'a'.repeat(40), storePath: '/data/store/skills/review', status: 'enabled',
   recipe: { backend: 'files', source: { githubUrl: INITIAL_ITEMS[0].githubUrl, subpath: 'skills/review', ref: 'HEAD' } },
