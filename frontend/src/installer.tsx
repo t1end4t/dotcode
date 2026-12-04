@@ -7,6 +7,8 @@ type ReceiptFields = {
   version: string;
   storePath: string;
   status: 'enabled' | 'disabled' | 'conflict';
+  previous?: { version: string };
+  pinnedVersion?: string;
   error?: string;
 };
 type Source = { githubUrl: string; subpath: string; ref: string };
@@ -61,20 +63,44 @@ export function installationState(item: ManageableItem) {
   return receipts.some(receipt => receipt.status === 'enabled') ? 'enabled' : 'disabled';
 }
 
-export async function executeInstallerAction(body: Record<string, unknown>) {
-  const post = async (route: string, value: Record<string, unknown>) => {
-    const response = await fetch(`/api/installer/${route}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(value) });
-    const data = await response.json();
-    if (!response.ok) throw Object.assign(new Error(data.error || 'Installer request failed.'), { code: data.code });
-    return data;
-  };
-  const plan = await post('plan', body);
-  return post('execute', { planId: plan.id });
+type UpdatePlan = { id: string; action?: 'update' | 'rollback'; componentName: string; currentVersion: string; version: string; removedFiles?: string[] };
+type InstallerResult = { approval?: UpdatePlan; message?: string; warnings?: string[] };
+
+async function postInstaller(route: string, value: Record<string, unknown>) {
+  const response = await fetch(`/api/installer/${route}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(value) });
+  const data = await response.json();
+  if (!response.ok) throw Object.assign(new Error(data.error || 'Installer request failed.'), { code: data.code });
+  return data;
+}
+
+export async function executeInstallerAction(body: Record<string, unknown>): Promise<InstallerResult> {
+  const plan = await postInstaller('plan', body);
+  if (body.action === 'update') return plan.componentName ? { approval: plan } : { message: 'Already up to date.' };
+  if (body.action === 'rollback' && plan.removedFiles?.length) return { approval: plan };
+  return postInstaller('execute', { planId: plan.id });
+}
+
+export function UpdateApproval({ plan, disabled, onApprove, onCancel }: { plan: UpdatePlan; disabled: boolean; onApprove: () => void; onCancel: () => void }) {
+  const rollback = plan.action === 'rollback';
+  return <section className="update-approval" aria-label={`Review ${rollback ? 'rollback' : 'update'} for ${plan.componentName}`}>
+    <strong>{rollback ? 'Roll back' : 'Update'} {plan.componentName}</strong>
+    <p><code>{displayVersion(plan.currentVersion)}</code> to <code>{displayVersion(plan.version)}</code></p>
+    {Boolean(plan.removedFiles?.length) && <>
+      <p>Files that will no longer be available in the active skill:</p>
+      <ul aria-label="Files to remove">{plan.removedFiles?.map(file => <li key={file}><code>{file}</code></li>)}</ul>
+    </>}
+    <div className="flex flex-wrap gap-2">
+      <button type="button" disabled={disabled} className="rt-button rt-primary" onClick={onApprove}>Approve {rollback ? 'rollback' : 'update'}</button>
+      <button type="button" disabled={disabled} className="rt-button" onClick={onCancel}>Cancel</button>
+    </div>
+  </section>;
 }
 
 export function InstallerControls({ item, onChanged, onInstall, installDisabled }: { item: ManageableItem; onChanged: () => Promise<void>; onInstall: (kind?: InstallKind) => void; installDisabled?: boolean }) {
   const [working, setWorking] = useState(false);
   const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const [approval, setApproval] = useState<UpdatePlan>();
   const receipts = item.installedComponents ?? [];
   const hasCli = receipts.some(receipt => receipt.kind === 'cli');
   const hasDesktopApp = receipts.some(receipt => receipt.kind === 'desktop-app');
@@ -85,18 +111,39 @@ export function InstallerControls({ item, onChanged, onInstall, installDisabled 
   const mayHaveDesktopApp = usable && detection.badges.includes('AppImage');
   const hasRemainingSkill = detection?.skillPaths.some(subpath =>
     !receipts.some(receipt => receipt.kind === 'skill' && receipt.recipe.source.subpath === subpath));
-  const installButton = (label: string, kind?: InstallKind) => <button type="button" disabled={working || installDisabled}
+  const installButton = (label: string, kind?: InstallKind) => <button type="button" disabled={working || Boolean(approval) || installDisabled}
     className="rt-button rt-primary" onClick={() => onInstall(kind)}>{label}</button>;
-  const apply = async (body: Record<string, unknown>) => {
+  const apply = async (operation: () => Promise<InstallerResult>) => {
     if (working) return;
     setWorking(true);
     setError('');
+    setNotice('');
+    setApproval(undefined);
     try {
-      await executeInstallerAction(body);
-      await onChanged();
+      const result = await operation();
+      if (result.approval) setApproval(result.approval);
+      else if (!result.message) await onChanged();
+      setNotice([result.message, ...result.warnings ?? []].filter(Boolean).join(' '));
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : 'Installer request failed.');
     } finally { setWorking(false); }
+  };
+  const act = (body: Record<string, unknown>) => void apply(() => executeInstallerAction(body));
+  const locked = working || Boolean(approval);
+  const versionControls = (receipt: Receipt) => {
+    if (receipt.recipe.backend !== 'files' && receipt.recipe.backend !== 'nix') return null;
+    const disabled = locked || receipt.status === 'conflict';
+    const pinned = Boolean(receipt.pinnedVersion);
+    const change = (action: string) => act({ action, componentId: receipt.id });
+    return <>
+      {pinned && <span className="text-xs">Pinned</span>}
+      <button type="button" className="rt-button" disabled={disabled || pinned}
+        aria-label={`Check for updates for ${receipt.name}`} onClick={() => change('update')}>Check for updates</button>
+      {receipt.previous && <button type="button" className="rt-button" disabled={disabled}
+        aria-label={`Roll back ${receipt.name} to ${displayVersion(receipt.previous.version)}`} onClick={() => change('rollback')}>Rollback</button>}
+      <button type="button" className="rt-button" disabled={disabled}
+        aria-label={`${pinned ? 'Unpin' : 'Pin'} ${receipt.name}`} onClick={() => change(pinned ? 'unpin' : 'pin')}>{pinned ? 'Unpin' : 'Pin'}</button>
+    </>;
   };
   return <div className="skill-controls flex flex-col gap-2" onClick={event => event.stopPropagation()} aria-busy={working}>
     {receipts.map(receipt => receipt.kind === 'cli' ? <div key={receipt.id} className="flex flex-wrap items-center gap-2">
@@ -104,10 +151,11 @@ export function InstallerControls({ item, onChanged, onInstall, installDisabled 
       <code className="text-xs">{receipt.activations.cli.path}</code>
       {/* One wrapper per CLI: the switch adds or removes DotCode's own wrapper; the Store version stays. */}
       <button type="button" role="switch" aria-label={`Enable ${receipt.name} on PATH`} aria-checked={receipt.activations.cli.enabled}
-        disabled={working || receipt.status === 'conflict'} className="rt-button" onClick={() => void apply({ action: receipt.activations.cli.enabled ? 'disable' : 'enable', componentId: receipt.id })}>
+        disabled={locked || receipt.status === 'conflict'} className="rt-button" onClick={() => act({ action: receipt.activations.cli.enabled ? 'disable' : 'enable', componentId: receipt.id })}>
         PATH: {receipt.activations.cli.enabled ? 'On' : 'Off'}
       </button>
-      <button type="button" disabled={working} className="rt-button" onClick={() => void apply({ action: 'uninstall', componentId: receipt.id })}>Uninstall</button>
+      {versionControls(receipt)}
+      <button type="button" disabled={locked} className="rt-button" onClick={() => act({ action: 'uninstall', componentId: receipt.id })}>Uninstall</button>
       {receipt.needsPath && <p className="text-xs">Add {receipt.activations.cli.path.slice(0, receipt.activations.cli.path.lastIndexOf('/'))} to PATH to run {receipt.name}.</p>}
       {receipt.error && <p role="alert" className="text-xs text-(--ctp-red)">{receipt.error}</p>}
     </div> : receipt.kind === 'desktop-app' ? <div key={receipt.id} className="flex flex-wrap items-center gap-2">
@@ -115,23 +163,24 @@ export function InstallerControls({ item, onChanged, onInstall, installDisabled 
       {receipt.unverified && <span className="text-xs" title="The release did not provide a digest">Unverified</span>}
       <code className="text-xs">{receipt.activations.launcher.path}</code>
       <button type="button" role="switch" aria-label={`Enable ${receipt.name} in the application menu`} aria-checked={receipt.activations.launcher.enabled}
-        disabled={working || receipt.status === 'conflict'} className="rt-button" onClick={() => void apply({ action: receipt.activations.launcher.enabled ? 'disable' : 'enable', componentId: receipt.id })}>
+        disabled={locked || receipt.status === 'conflict'} className="rt-button" onClick={() => act({ action: receipt.activations.launcher.enabled ? 'disable' : 'enable', componentId: receipt.id })}>
         Launcher: {receipt.activations.launcher.enabled ? 'On' : 'Off'}
       </button>
-      <button type="button" disabled={working || receipt.status === 'conflict'} className="rt-button" onClick={() => void apply({ action: 'uninstall', componentId: receipt.id })}>Uninstall</button>
+      <button type="button" disabled={locked || receipt.status === 'conflict'} className="rt-button" onClick={() => act({ action: 'uninstall', componentId: receipt.id })}>Uninstall</button>
       {receipt.error && <p role="alert" className="text-xs text-(--ctp-red)">{receipt.error}</p>}
     </div> : <div key={receipt.id} className="flex flex-wrap items-center gap-2">
-      <span className="text-xs">{receipt.name}</span>
+      <span className="text-xs">{receipt.name} · {displayVersion(receipt.version)}</span>
       {(['codex', 'claude'] as const).map(agent => {
         const activation = receipt.activations[agent];
         const label = agent === 'codex' ? 'Codex' : 'Claude';
         return <button key={agent} type="button" role="switch"
           aria-label={`Enable ${receipt.name} for ${label}`} aria-checked={activation.enabled}
-          disabled={working || receipt.status === 'conflict'} className="rt-button" onClick={() => void apply({ action: activation.enabled ? 'disable' : 'enable', componentId: receipt.id, agent })}>
+          disabled={locked || receipt.status === 'conflict'} className="rt-button" onClick={() => act({ action: activation.enabled ? 'disable' : 'enable', componentId: receipt.id, agent })}>
           {label}: {activation.enabled ? 'On' : 'Off'}
         </button>;
       })}
-      <button type="button" aria-label={`Uninstall ${receipt.name}`} disabled={working || receipt.status === 'conflict'} className="rt-button" onClick={() => void apply({ action: 'uninstall', componentId: receipt.id })}>Uninstall</button>
+      {versionControls(receipt)}
+      <button type="button" aria-label={`Uninstall ${receipt.name}`} disabled={locked || receipt.status === 'conflict'} className="rt-button" onClick={() => act({ action: 'uninstall', componentId: receipt.id })}>Uninstall</button>
       {receipt.error && <p role="alert" className="text-xs text-(--ctp-red)">{receipt.error}</p>}
     </div>)}
     {/* Without a Receipt, an existing installation remains display-only. */}
@@ -142,6 +191,9 @@ export function InstallerControls({ item, onChanged, onInstall, installDisabled 
         {!hasDesktopApp && mayHaveDesktopApp && installButton('Install desktop app', 'desktop-app')}
         {hasRemainingSkill && installButton('Install skill', 'skill')}
       </>}
+    {approval && <UpdateApproval plan={approval} disabled={working} onCancel={() => setApproval(undefined)}
+      onApprove={() => void apply(() => postInstaller('execute', { planId: approval.id, approvedRemovals: approval.removedFiles }))} />}
+    {notice && <p role="status" className="text-xs">{notice}</p>}
     {error && <p role="alert" className="text-xs text-(--ctp-red)">{error}</p>}
   </div>;
 }

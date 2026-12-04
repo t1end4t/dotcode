@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { mkdtemp, mkdir, readFile, readlink, readdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, readlink, readdir, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -56,6 +56,82 @@ test('installing a subdirectory pins a Store version and activates it for both a
   }
   assert.equal(JSON.parse(await readFile(path.join(directory, 'receipts.json'), 'utf8')).receipts.length, 1);
   await assert.rejects(installer.execute(plan.id), /used|expired/);
+});
+
+test('a Pin blocks version checks and updates until the Component is unpinned', async t => {
+  const { installer, install, calls } = await fixture(t);
+  await install();
+  const [original] = (await installer.snapshot()).receipts;
+  const plan = action => installer.plan({ action, componentId: original.id });
+  await installer.execute((await plan('pin')).id);
+  assert.equal((await installer.snapshot()).receipts[0].pinnedVersion, original.version);
+  const downloads = calls.length;
+  await assert.rejects(plan('update'), { code: 'PINNED' });
+  assert.equal(calls.length, downloads);
+  await installer.execute((await plan('unpin')).id);
+  assert.equal((await installer.snapshot()).receipts[0].pinnedVersion, undefined);
+  assert.equal((await plan('update')).version, original.version);
+});
+
+test('a skill update lists lost files and requires a new approval when the list changes', async t => {
+  let revision = commit;
+  let checkoutRevision;
+  const next = 'c'.repeat(40);
+  const { installer, install } = await fixture(t, {
+    async run(program, args, { cwd }) {
+      if (program === 'gh') return { stdout: '' };
+      if (args.includes('fetch')) checkoutRevision = args.at(-1);
+      if (args.includes('checkout')) {
+        const skill = path.join(cwd, 'skills/review');
+        await mkdir(path.join(skill, 'notes'), { recursive: true });
+        await writeFile(path.join(skill, 'SKILL.md'), checkoutRevision);
+        if (checkoutRevision === commit) await writeFile(path.join(skill, 'notes/obsolete.md'), 'v1');
+        else await writeFile(path.join(skill, 'new.txt'), 'v2');
+      }
+      return { stdout: args.includes('rev-parse') ? `${checkoutRevision}\n` : '' };
+    },
+    fetchRemote: async url => new Response(JSON.stringify(url.includes('/commits/') ? { sha: revision } : {
+      tree: ['SKILL.md', ...(revision === next ? ['new.txt'] : [])].map(name => ({ path: `skills/review/${name}`, type: 'blob', mode: '100644' })),
+    })),
+  });
+  await install();
+  const [original] = (await installer.snapshot()).receipts;
+  const apply = async body => installer.execute((await installer.plan({ componentId: original.id, ...body })).id);
+  await apply({ action: 'disable', agent: 'claude' });
+  const plan = () => installer.plan({ action: 'update', componentId: original.id });
+  revision = next;
+  const approval = await plan();
+  assert.deepEqual(approval.removedFiles, ['notes/obsolete.md']);
+  await writeFile(path.join(original.storePath, 'local.txt'), 'local notes');
+  await assert.rejects(installer.execute(approval.id, 'ui', approval.removedFiles), { code: 'FILES_CHANGED' });
+  assert.equal(await readlink(original.activations.codex.path), original.storePath);
+  assert.equal((await installer.snapshot()).receipts[0].version, commit);
+  assert.deepEqual(await readdir(path.dirname(original.storePath)), [commit]);
+  const replacement = await plan();
+  assert.deepEqual(replacement.removedFiles, ['local.txt', 'notes/obsolete.md']);
+  await assert.rejects(installer.execute(replacement.id), { code: 'APPROVAL_REQUIRED' });
+  await installer.execute(replacement.id, 'ui', replacement.removedFiles);
+  const [updated] = (await installer.snapshot()).receipts;
+  assert.equal(updated.version, next);
+  assert.equal(updated.previous.version, commit);
+  assert.equal(updated.activations.claude.enabled, false);
+  assert.equal(await readFile(path.join(original.activations.codex.path, 'SKILL.md'), 'utf8'), next);
+  await apply({ action: 'pin' });
+  const rollback = await installer.plan({ action: 'rollback', componentId: original.id });
+  assert.deepEqual(rollback.removedFiles, ['new.txt']);
+  await assert.rejects(installer.execute(rollback.id), { code: 'APPROVAL_REQUIRED' });
+  await installer.execute(rollback.id, 'ui', rollback.removedFiles);
+  assert.equal((await installer.snapshot()).receipts[0].pinnedVersion, commit);
+  const [restored] = (await installer.snapshot()).receipts;
+  assert.equal(await readFile(path.join(original.activations.codex.path, 'local.txt'), 'utf8'), 'local notes');
+  const target = restored.previous.storePath;
+  await rename(target, `${target}-moved`);
+  await mkdir(target);
+  await writeFile(path.join(target, 'SKILL.md'), 'Unmanaged replacement');
+  await assert.rejects(installer.plan({ action: 'rollback', componentId: original.id }), { code: 'CONFLICT' });
+  await assert.rejects(apply({ action: 'uninstall' }), { code: 'CONFLICT' });
+  assert.equal(await readFile(path.join(target, 'SKILL.md'), 'utf8'), 'Unmanaged replacement');
+  assert.equal(await readlink(original.activations.codex.path), original.storePath);
 });
 
 test('Activation toggles preserve Store and the other agent and never download again', async t => {

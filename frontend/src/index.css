@@ -195,6 +195,9 @@ aside.assistant { position: sticky; top: 12px; display: flex; flex-direction: co
 .skill-controls label { display: flex; flex-direction: column; gap: 6px; }
 .skill-controls input { width: 100%; border: 1px solid #ffffff30; border-radius: 8px; padding: 8px; background: #1a1a1a; color: #eee; }
 .skill-controls [role=alert], .library-error { color: #f0b6ac; }
+.update-approval { display: grid; gap: 8px; padding: 10px 0; border-top: 1px solid #ffffff15; overflow-wrap: anywhere; }
+.update-approval p, .update-approval ul { margin: 0; }
+.update-approval ul { max-height: 10rem; overflow: auto; list-style: disc; padding-inline-start: 1.5em; }
 .library-error { margin-bottom: 20px; }
 .unmanaged-inventory { margin-top: 26px; padding-top: 18px; border-top: 1px solid #ffffff15; color: #aaa; font-size: 13px; overflow-wrap: anywhere; }
 .unmanaged-inventory h2 { margin: 0; color: #ddd; font-size: 16px; }

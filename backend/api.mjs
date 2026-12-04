@@ -218,7 +218,7 @@ export function attachApi(app, {
     try { return await call(...args); }
     finally { busy = false; }
   });
-  const installerFailure = (res, error) => res.status(['CONFLICT', 'BUSY'].includes(error.code) ? 409 : error.code === 'NOT_FOUND' ? 404 : 400)
+  const installerFailure = (res, error) => res.status(['CONFLICT', 'BUSY', 'FILES_CHANGED'].includes(error.code) ? 409 : error.code === 'NOT_FOUND' ? 404 : 400)
     .json({ error: error.message, code: error.code });
   // Callers hold the busy lock; `cards` is the Library that `card` was read from.
   const refreshCard = async (cards, card, { signal, force } = {}) => {
@@ -432,10 +432,10 @@ export function attachApi(app, {
   app.get('/api/installer/plans', (_req, res) => res.json({ plans: installer.listPlans() }));
   const planDecision = decide => async (req, res) => {
     if (typeof req.body?.planId !== 'string') return res.status(400).json({ error: 'A plan ID is required.' });
-    try { res.json(await decide(req.body.planId)); }
+    try { res.json(await decide(req.body.planId, req.body.approvedRemovals)); }
     catch (error) { installerFailure(res, error); }
   };
-  app.post('/api/installer/execute', planDecision(exclusive(id => installer.execute(id))));
+  app.post('/api/installer/execute', planDecision(exclusive((id, approvedRemovals) => installer.execute(id, 'ui', approvedRemovals))));
   app.post('/api/installer/approve', requirePairing, planDecision(exclusive(id => installer.execute(id, 'mcp'))));
   app.post('/api/installer/reject', requirePairing, planDecision(whenIdle(installer.reject)));
 
@@ -532,5 +532,9 @@ export function attachApi(app, {
     catch (error) { res.status(500).json({ error: error.message }); }
     finally { initializingCatalog = false; }
   });
-  return async () => {};
+  const cleanup = exclusive(installer.retryCleanup);
+  const cleanupTimer = setInterval(() => {
+    if (!busy && !initializingCatalog) void cleanup().catch(error => console.error(`Store cleanup failed: ${error.message}`));
+  }, 60_000).unref();
+  return async () => { clearInterval(cleanupTimer); };
 }

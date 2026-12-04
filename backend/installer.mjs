@@ -18,6 +18,9 @@ const conflict = target => { throw new InstallerError('CONFLICT', `Path is not o
 const optionalStat = target => lstat(target).catch(error => { if (error.code === 'ENOENT') return null; throw error; });
 // ponytail: keep the defaults for existing requests; add an explicit Kind when a Backend is shared.
 const installKinds = new Map([['files', 'skill'], ['nix', 'cli'], ['mise', 'cli'], ['appimage', 'desktop-app']]);
+const versionActions = ['update', 'rollback', 'pin', 'unpin'];
+const supportsVersions = receipt => ['files', 'nix'].includes(receipt.recipe.backend);
+const versionRecord = ({ previous, pinnedVersion, retired, ...receipt }) => receipt;
 
 function source(value) {
   if (!value || typeof value.githubUrl !== 'string' || !/^https:\/\/github\.com\/[\w-]+\/[\w.-]+\/?$/.test(value.githubUrl)) throw new InstallerError('INVALID_INPUT', 'Use a GitHub repository URL.');
@@ -79,6 +82,22 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     return receipt.id === expectedId && !ids.has(receipt.id) && /^[\da-f]{40}$/.test(receipt.version) && validName(receipt.name);
   }
 
+  function validVersionHistory(receipt, kind, value) {
+    const { previous, retired, pinnedVersion } = receipt;
+    if (!supportsVersions(receipt)) return previous === undefined && retired === undefined && pinnedVersion === undefined;
+    if (pinnedVersion !== undefined && pinnedVersion !== receipt.version || retired !== undefined && !Array.isArray(retired)) return false;
+    const versions = new Set([receipt.version]);
+    for (const old of [...(previous === undefined ? [] : [previous]), ...(retired ?? [])]) {
+      if (!old || old.id !== receipt.id || old.kind !== receipt.kind || old.name !== receipt.name || versions.has(old.version) ||
+          (old.kind === 'skill' && !/^\d+:\d+:\d+$/.test(old.storeIdentity)) ||
+          !isDeepStrictEqual(old.recipe, receipt.recipe) || old.previous !== undefined || old.retired !== undefined || old.pinnedVersion !== undefined ||
+          !isDeepStrictEqual(Object.fromEntries(kind.activationKeys.map(key => [key, old.activations?.[key]?.path])),
+            Object.fromEntries(kind.activationKeys.map(key => [key, receipt.activations[key].path]))) || !kind.validReceipt(old, value, new Set())) return false;
+      versions.add(old.version);
+    }
+    return true;
+  }
+
   async function state() {
     await checkParents(receiptFile);
     const info = await optionalStat(receiptFile);
@@ -90,7 +109,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     for (const receipt of value.receipts) {
       const value = source(receipt?.recipe?.source);
       const kind = kinds.get(receipt.kind);
-      if (!kind || !kind.validReceipt(receipt, value, ids)) throw new Error('Invalid stored Receipt. File unchanged.');
+      if (!kind || !kind.validReceipt(receipt, value, ids) || !validVersionHistory(receipt, kind, value)) throw new Error('Invalid stored Receipt. File unchanged.');
       ids.add(receipt.id);
     }
     return { raw, receipts: value.receipts };
@@ -326,7 +345,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
 
   async function plan(body, detection, origin = 'ui', pinDetection = false, signal) {
     signal?.throwIfAborted();
-    if (!body || !['install', 'enable', 'disable', 'uninstall'].includes(body.action)) throw new InstallerError('INVALID_INPUT', 'Invalid installer action.');
+    if (!body || !['install', 'enable', 'disable', 'uninstall', ...versionActions].includes(body.action)) throw new InstallerError('INVALID_INPUT', 'Invalid installer action.');
     const { action, githubUrl, subpath, subpaths, recipe, ref } = body;
     const installing = action === 'install';
     let selections = [body];
@@ -368,22 +387,26 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
         current = await checkInstall(receipt, kind, saved.receipts);
       } else {
         receipt = saved.receipts.find(receipt => receipt.id === body.componentId);
-        if (receipt) {
-          kind = kinds.get(receipt.kind);
-          if (action !== 'uninstall') activationKey = kind.activationKey(body.agent);
+        if (!receipt) throw new InstallerError('INVALID_INPUT', 'Choose an installed Component.');
+        kind = kinds.get(receipt.kind);
+        if (action === 'enable' || action === 'disable') {
+          activationKey = kind.activationKey(body.agent);
+          if (!activationKey) throw new InstallerError('INVALID_INPUT', 'Choose an agent.');
         }
-        if (!receipt || (action !== 'uninstall' && !activationKey)) throw new InstallerError('INVALID_INPUT', 'Choose an installed Component and agent.');
         current = await activations(receipt, kind);
         await checkStore(receipt, kind);
       }
-      entries.push({ receipt, activationKey, current });
+      const versionPlan = versionActions.includes(action) ? await planVersion(receipt, kind, action, signal) : undefined;
+      entries.push({ receipt, activationKey, current, ...versionPlan });
     }
     signal?.throwIfAborted();
-    const components = entries.map(({ receipt }) => ({ componentId: receipt.id, version: receipt.version,
+    const components = entries.map(({ receipt, candidate }) => ({ componentId: receipt.id, version: candidate?.version ?? receipt.version,
       description: installing && (origin === 'mcp' || receipt.kind === 'desktop-app') ? describeInstall(receipt) : `${action} ${receipt.name}` }));
     const id = randomUUID();
     const proposal = { id, link: `/#plan-${id}`, source: origin, status: 'pending', action,
       ...(components.length === 1 ? components[0] : { components, description: components.map(component => component.description).join(' ') }),
+      ...(entries[0].candidate && { componentName: entries[0].receipt.name, currentVersion: entries[0].receipt.version }),
+      ...(entries[0].removedFiles && { removedFiles: entries[0].removedFiles }),
       expiresAt: now() + planLifetime[origin] };
     // ponytail: keep recent statuses in memory; add persistence only if Plans must survive restarts.
     for (const [key, record] of plans) {
@@ -419,6 +442,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     await checkParents(receipt.storePath);
     const info = await optionalStat(receipt.storePath);
     if (installing ? info : !info || !await kind.ownsStore(receipt, receipt.storePath, info)) conflict(receipt.storePath);
+    return info;
   }
 
   async function removeStore(receipt, kind, target = receipt.storePath) {
@@ -435,10 +459,12 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     await kind.createActivation(receipt, target);
   }
 
-  async function execute(id, origin = 'ui') {
+  async function execute(id, origin = 'ui', approvedRemovals) {
     if (executing) throw new InstallerError('BUSY', 'Another installer action is running.');
     const approved = planRecord(id);
     if (approved?.public.source !== origin || approved.public.status !== 'pending') throw new InstallerError('INVALID_PLAN', 'Plan expired or already used, or requires a different approval.');
+    const { removedFiles } = approved.public;
+    if (removedFiles?.length && !isDeepStrictEqual(removedFiles, approvedRemovals)) throw new InstallerError('APPROVAL_REQUIRED', 'Approve the listed file removals to continue.');
     approved.public.status = 'running';
     executing = true;
     try {
@@ -461,29 +487,220 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
       if (!isDeepStrictEqual(latest, current)) throw new InstallerError('CONFLICT', 'Activations changed. Create a new plan.');
     }
     if (action === 'install') await installComponents(entries, saved);
+    else if (action === 'update' || action === 'rollback') return changeVersion(entries[0], saved);
     else await manageComponent(entries[0], action, saved.receipts);
     return { ok: true };
+  }
+
+  async function planVersion(receipt, kind, action, signal) {
+    if (!supportsVersions(receipt)) throw new InstallerError('INVALID_INPUT', 'Version management is available for skills and Nix CLIs.');
+    if (receipt.pinnedVersion && action === 'update') throw new InstallerError('PINNED', 'Unpin this Component before updating.');
+    if (action === 'rollback') {
+      if (!receipt.previous) throw new InstallerError('INVALID_INPUT', 'No rollback version is available.');
+      await verifyVersion(receipt.previous, kind);
+      return { candidate: receipt.previous, ...(receipt.kind === 'skill' && {
+        removedFiles: await removedSkillFiles(receipt, await skillFiles(receipt.previous.storePath)),
+      }) };
+    }
+    if (action !== 'update') return;
+    const selected = receipt.recipe.source;
+    const skillSource = receipt.kind === 'skill' ? await github.repository(selected.githubUrl, selected.ref) : undefined;
+    if (skillSource) requireSkill(selected, skillSource.tree);
+    const version = skillSource?.version ?? (selected.type === 'nixpkgs' ? await nixpkgsVersion(signal)
+      : (await github.repository(selected.githubUrl, selected.ref)).version);
+    if (version === receipt.version) return;
+    const retained = [receipt.previous, ...(receipt.retired ?? [])].find(old => old?.version === version);
+    const candidate = retained ?? (skillSource
+      ? { ...versionRecord(receipt), version, storePath: skillStorePath(receipt.id, version), storeIdentity: undefined, installedAt: new Date(now()).toISOString() }
+      : await nix.versionReceipt(receipt, selected, version, signal));
+    if (candidate.name !== receipt.name) throw new InstallerError('CONFLICT', 'The new version changes the CLI name.');
+    if (!retained) candidate.activations = receipt.activations;
+    await checkStore(candidate, kind, !retained);
+    if (!skillSource) return { candidate };
+    const prefix = selected.subpath ? `${selected.subpath}/` : '';
+    const nextFiles = retained ? await skillFiles(retained.storePath) : skillSource.tree
+      .filter(entry => entry.path.startsWith(prefix) && entry.type === 'blob' && !entry.path.split('/').includes('.git'))
+      .map(entry => entry.path.slice(prefix.length));
+    return { candidate, removedFiles: await removedSkillFiles(receipt, nextFiles) };
+  }
+
+  async function skillFiles(root) {
+    const files = [];
+    const walk = async relative => {
+      const folder = path.join(root, relative);
+      if (!(await optionalStat(folder))?.isDirectory()) conflict(folder);
+      for (const entry of await readdir(folder, { withFileTypes: true })) {
+        const name = path.join(relative, entry.name);
+        if (entry.isDirectory()) await walk(name);
+        else files.push(name);
+      }
+    };
+    await walk('');
+    return files;
+  }
+
+  async function removedSkillFiles(receipt, nextFiles) {
+    const remaining = new Set(nextFiles);
+    return (await skillFiles(receipt.storePath)).filter(name => !remaining.has(name)).sort();
+  }
+
+  async function verifyVersion(receipt, kind) {
+    if (receipt.kind === 'skill') {
+      await checkStore(receipt, kind);
+      await verifySkill(receipt.storePath);
+    } else await verifyNix(receipt);
+  }
+
+  async function switchVersion(receipt, candidate, kind, current, saved, removedFiles) {
+    const currentStore = await checkStore(receipt, kind);
+    await checkStore(candidate, kind);
+    // Legacy skills lack Store identity; record the checked directory before retaining it.
+    if (receipt.kind === 'skill') candidate.previous.storeIdentity = skillStoreIdentity(currentStore);
+    const latest = await activations(receipt, kind);
+    if (!isDeepStrictEqual(latest, current) || (await state()).raw !== saved.raw) {
+      throw new InstallerError('CONFLICT', 'Activations or Receipts changed. Create a new plan.');
+    }
+    if (removedFiles && !isDeepStrictEqual(await removedSkillFiles(receipt, await skillFiles(candidate.storePath)), removedFiles)) {
+      throw new InstallerError('FILES_CHANGED', 'The list of files to remove changed. Review a new Plan before continuing.');
+    }
+    const switched = [];
+    const replaceActivation = async (from, to, target) => {
+      const temporary = `${target}.dotcode-${randomUUID()}`;
+      await createActivation(to, kind, temporary);
+      try {
+        const info = await optionalStat(target);
+        if (!info || !await kind.ownsActivation(from, target, info)) conflict(target);
+        await rename(temporary, target);
+      } finally { await rm(temporary, { force: true }); }
+    };
+    try {
+      for (const { path: target, enabled } of Object.values(current)) if (enabled) {
+        await replaceActivation(receipt, candidate, target);
+        switched.push(target);
+      }
+      await save(saved.receipts.map(item => item.id === receipt.id ? { ...candidate, activations: current } : item));
+    } catch (error) {
+      for (const target of switched.reverse()) {
+        try { await replaceActivation(candidate, receipt, target); }
+        catch (recovery) {
+          throw new InstallerError('RECOVERY_FAILED', `Could not restore Activation at ${target}: ${recovery.message}. Both Store versions were kept.`);
+        }
+      }
+      throw error;
+    }
+  }
+
+  async function changeVersion({ receipt, candidate, current, removedFiles }, saved) {
+    if (!candidate) return { ok: true, message: 'Already up to date.' };
+    const kind = kinds.get(receipt.kind);
+    const stored = [receipt.previous, ...(receipt.retired ?? [])].filter(Boolean);
+    const existing = stored.some(old => old.version === candidate.version);
+    if (existing) await verifyVersion(candidate, kind);
+    else {
+      await checkStore(candidate, kind, true);
+      await kind.installStore(candidate);
+    }
+    const retired = stored.filter(old => old.version !== candidate.version);
+    const previous = versionRecord(receipt);
+    const next = { ...candidate, previous, ...(retired.length && { retired }),
+      ...(receipt.pinnedVersion && { pinnedVersion: candidate.version }) };
+    try { await switchVersion(receipt, next, kind, current, saved, removedFiles); }
+    catch (error) {
+      if (!existing && error.code !== 'RECOVERY_FAILED') await removeStore(candidate, kind);
+      throw error;
+    }
+    const warnings = retired.length ? await collectRetired(receipt.id).catch(error => [`Version switched, but cleanup could not finish: ${error.message}`]) : [];
+    return { ok: true, warnings };
+  }
+
+  async function collectRetired(componentId) {
+    const saved = await state();
+    const activePaths = new Set(saved.receipts.flatMap(item => [item.storePath, item.previous?.storePath]));
+    const warnings = [];
+    let changed = false;
+    for (const receipt of saved.receipts) {
+      if (!receipt.retired?.length || (componentId && receipt.id !== componentId)) continue;
+      const kind = kinds.get(receipt.kind);
+      const retained = [];
+      for (const old of receipt.retired) {
+        try {
+          if (!activePaths.has(old.storePath) && !await versionInUse(old)) {
+            await removeStore(old, kind);
+            changed = true;
+            continue;
+          }
+        } catch { /* Keep the record for a later retry. */ }
+        retained.push(old);
+        warnings.push(`Kept ${old.version}: still in use or could not be safely removed.`);
+      }
+      receipt.retired = retained.length ? retained : undefined;
+    }
+    if (changed) await save(saved.receipts);
+    return warnings;
+  }
+
+  async function retryCleanup() {
+    if (executing) return;
+    executing = true;
+    try { await collectRetired(); }
+    finally { executing = false; }
+  }
+
+  async function versionInUse(receipt, removing = {}) {
+    const roots = [receipt.storePath, receipt.outputPath].filter(Boolean);
+    const matches = target => roots.some(root => contains(root, target.replace(/ \(deleted\)$/, '')));
+    const ignored = new Set(Object.values(removing).filter(activation => activation.enabled).map(activation => activation.path));
+    // ponytail: find references in the supported Activation directories, not arbitrary paths in home.
+    for (const folder of new Set(Object.values(receipt.activations).map(({ path: target }) => path.dirname(target)))) {
+      await checkParents(path.join(folder, '_'));
+      for (const name of await readdir(folder).catch(error => { if (error.code === 'ENOENT') return []; throw error; })) {
+        const target = path.join(folder, name);
+        if (!ignored.has(target) && matches(await resolved(target) ?? '')) return true;
+      }
+    }
+    // A running CLI or skill script may still use its version after Activation switches.
+    if (process.platform === 'linux') for (const pid of await readdir('/proc')) if (/^\d+$/.test(pid)) {
+      for (const key of ['exe', 'cwd']) {
+        if (matches(await readlink(`/proc/${pid}/${key}`).catch(() => ''))) return true;
+      }
+      const args = await readFile(`/proc/${pid}/cmdline`, 'utf8').catch(() => '');
+      if (args.split('\0').some(matches)) return true;
+    }
+    return false;
   }
 
   async function manageComponent({ receipt, activationKey, current }, action, receipts) {
     const kind = kinds.get(receipt.kind);
     await checkStore(receipt, kind);
+    if (action === 'pin' || action === 'unpin') {
+      await save(receipts.map(item => item.id === receipt.id ? { ...receipt, pinnedVersion: action === 'pin' ? receipt.version : undefined } : item));
+      return;
+    }
     if (action === 'uninstall') {
-      const quarantine = receipt.storePath + '.remove-' + randomUUID();
-      await rename(receipt.storePath, quarantine);
+      const versions = [receipt, receipt.previous, ...(receipt.retired ?? [])].filter(Boolean);
+      const quarantined = [];
       const removed = [];
       try {
+        for (const version of versions) {
+          await checkParents(version.storePath);
+          if (version !== receipt && !await optionalStat(version.storePath)) continue;
+          await checkStore(version, kind);
+          if (supportsVersions(receipt) && await versionInUse(version, current)) throw new InstallerError('CONFLICT', 'A Store version is still in use.');
+          const target = `${version.storePath}.remove-${randomUUID()}`;
+          await rename(version.storePath, target);
+          quarantined.push({ version, target });
+        }
         for (const agent of kind.activationKeys) if (current[agent].enabled) {
           await unlink(current[agent].path);
           removed.push(current[agent].path);
         }
         await save(receipts.filter(item => item.id !== receipt.id));
       } catch (error) {
-        await rename(quarantine, receipt.storePath);
+        for (const { version, target } of quarantined.reverse()) await rename(target, version.storePath);
         for (const target of removed) await createActivation(receipt, kind, target);
         throw error;
       }
-      await removeStore(receipt, kind, quarantine);
+      for (const { version, target } of quarantined) await removeStore(version, kind, target);
       return;
     }
     const target = current[activationKey].path;
@@ -535,6 +752,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
 
   const agentNames = ['codex', 'claude'];
   const skillId = value => componentId(value, value.subpath);
+  const skillStoreIdentity = info => `${info.dev}:${info.ino}:${info.birthtimeMs.toFixed(0)}`;
   const skillStorePath = (id, version, outputName) => storeVersionPath('store/skills', id, version, outputName);
   const skillActivationPath = (agent, name) => path.join(home, agent === 'codex' ? '.agents' : '.claude', 'skills', name);
 
@@ -544,9 +762,18 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
       return detection.commit;
     }
     const { version, tree } = await github.repository(value.githubUrl, value.ref);
+    requireSkill(value, tree);
+    return version;
+  }
+
+  function requireSkill(value, tree) {
     const marker = value.subpath ? `${value.subpath}/` : '';
     if (!tree.some(entry => [marker + 'SKILL.md', marker + 'skill.md'].includes(entry.path) && entry.type === 'blob' && ['100644', '100755'].includes(entry.mode))) throw new InstallerError('NOT_SKILL', 'No SKILL.md or skill.md in that directory.');
-    return version;
+  }
+
+  async function verifySkill(target) {
+    await checkTree(target);
+    if (!(await Promise.all(['SKILL.md', 'skill.md'].map(name => optionalStat(path.join(target, name))))).some(info => info?.isFile())) throw new InstallerError('INVALID_SOURCE', 'Checkout has no skill marker.');
   }
 
   async function checkTree(target) {
@@ -573,14 +800,14 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
       if ((await git(['rev-parse', 'HEAD'])).stdout.trim() !== receipt.version) throw new Error('Checkout does not match the pinned commit.');
       const skillDirectory = path.join(checkoutDirectory, receipt.recipe.source.subpath);
       await checkParents(path.join(skillDirectory, 'SKILL.md'));
-      await checkTree(skillDirectory);
-      if (!(await Promise.all(['SKILL.md', 'skill.md'].map(name => optionalStat(path.join(skillDirectory, name))))).some(info => info?.isFile())) throw new Error('Checkout has no skill marker.');
+      await verifySkill(skillDirectory);
       await checkParents(receipt.storePath);
       if (await optionalStat(receipt.storePath)) conflict(receipt.storePath);
       await mkdir(path.dirname(receipt.storePath), { recursive: true, mode: 0o700 });
       const payload = path.join(temporary, 'payload');
       await cp(skillDirectory, payload, { recursive: true, errorOnExist: true, force: false, filter: target => path.basename(target) !== '.git' });
       await checkStore(receipt, skill, true);
+      receipt.storeIdentity = skillStoreIdentity(await lstat(payload));
       await rename(payload, receipt.storePath);
     } finally { await rm(temporary, { recursive: true, force: true }); }
   }
@@ -592,7 +819,8 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     validReceipt(receipt, value, ids) {
       const validActivation = agentNames.every(agent => receipt.activations?.[agent]?.path === skillActivationPath(agent, receipt.name));
       return receipt.recipe.backend === skill.backend && validReceiptIdentity(receipt, skillId(value), ids)
-        && receipt.storePath === skillStorePath(receipt.id, receipt.version, receipt.outputName) && validActivation;
+        && (receipt.storeIdentity === undefined || (typeof receipt.storeIdentity === 'string' && /^\d+:\d+:\d+$/.test(receipt.storeIdentity)))
+        && receipt.storePath === skillStorePath(receipt.id, receipt.version) && validActivation;
     },
     async planInstall({ value, detection, receipts, pinDetection }) {
       const id = availableId(receipts, skillId(value));
@@ -603,7 +831,8 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
       return { id, name, kind: 'skill', recipe: { backend: skill.backend, source: value }, version, storePath: skillStorePath(id, version), installedAt: new Date(now()).toISOString(), activations };
     },
     installStore: checkout,
-    ownsStore: (_receipt, _target, info) => info.isDirectory(),
+    ownsStore: (receipt, _target, info) => info.isDirectory() &&
+      (receipt.storeIdentity === undefined || receipt.storeIdentity === skillStoreIdentity(info)),
     removeStore: target => rm(target, { recursive: true }),
     createActivation: (receipt, target) => symlink(receipt.storePath, target),
     ownsActivation: async (receipt, target, info) => info.isSymbolicLink() && path.resolve(path.dirname(target), await readlink(target)) === receipt.storePath,
@@ -755,13 +984,25 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     return warnings.length ? card : { ...card, detection: { ...detection, nixpkgsCli: false } };
   }
 
+  async function nixpkgsVersion(signal) {
+    const version = (await nixJSON(['flake', 'metadata', '--json', 'nixpkgs'], signal)).locked?.rev;
+    if (!/^[\da-f]{40}$/.test(version)) throw new InstallerError('SOURCE_ERROR', 'Nix returned an invalid revision.');
+    return version;
+  }
+
+  async function verifyNix(receipt) {
+    await checkStore(receipt, cli);
+    if (!isExecutable(await stat(binaryPath(receipt)).catch(error => {
+      if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') throw error;
+      return null;
+    }))) throw new InstallerError('INVALID_SOURCE', 'Nix output does not contain the executable CLI.');
+  }
+
   async function buildNix(receipt) {
     await mkdir(path.dirname(receipt.storePath), { recursive: true, mode: 0o700 });
     try {
       await run('nix', ['build', `${installable(receipt)}^${receipt.outputName}`, '--out-link', cliStorePath(receipt.id, receipt.version)], { timeout: 10 * 60 * 1000, maxBuffer: 4 * 1024 * 1024 });
-      await checkStore(receipt, cli);
-      const binary = await stat(path.join(receipt.storePath, 'bin', receipt.name));
-      if (!binary.isFile() || !(binary.mode & 0o111)) throw new InstallerError('INVALID_SOURCE', 'Nix output does not contain the executable CLI.');
+      await verifyNix(receipt);
     } catch (error) {
       await removeStore(receipt, cli);
       throw error;
@@ -875,9 +1116,11 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
         throw new InstallerError('INVALID_INPUT', 'Choose a detected Nix Recipe.');
       }
       const id = availableId(receipts, cliId(selected));
-      const version = selected.type === 'flake' ? repoVersion : (await nixJSON(['flake', 'metadata', '--json', 'nixpkgs'], signal)).locked?.rev;
-      if (!/^[\da-f]{40}$/.test(version)) throw new InstallerError('SOURCE_ERROR', 'Nix returned an invalid revision.');
-      const receipt = { id, kind: 'cli', recipe: { backend: 'nix', source: selected }, version, storePath: cliStorePath(id, version), installedAt: new Date(now()).toISOString() };
+      const version = selected.type === 'flake' ? repoVersion : await nixpkgsVersion(signal);
+      return nix.versionReceipt({ id }, selected, version, signal);
+    },
+    async versionReceipt({ id }, selected, version, signal) {
+      const receipt = { id, kind: 'cli', recipe: { backend: 'nix', source: selected }, version, installedAt: new Date(now()).toISOString() };
       const metadata = await nixPackage(installable(receipt), selected.type === 'flake', signal);
       const name = selected.type === 'nixpkgs'
         ? nixpkgsCliName(metadata)
@@ -1028,7 +1271,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
   };
 
   const kinds = new Map([['skill', skill], ['cli', cli], ['desktop-app', appImage]]);
-  return { snapshot, plan, planStatus, listPlans, reject, execute, unmanaged, inventory, info: github.info, detect,
+  return { snapshot, plan, planStatus, listPlans, reject, execute, retryCleanup, unmanaged, inventory, info: github.info, detect,
     search: async query => {
       const { results, warning } = await github.search(query);
       return { results: await Promise.all(results.map(card => withNixpkgsCli(card))), warning };

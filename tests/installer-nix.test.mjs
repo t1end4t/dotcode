@@ -17,7 +17,8 @@ async function fixture(t, options = {}) {
   t.after(() => rm(root, { recursive: true, force: true }));
   const home = path.join(root, 'home');
   const directory = path.join(root, 'data');
-  const output = path.join(root, 'nix-store/hello-1.0');
+  const initialOutput = path.join(root, 'nix-store/hello-1.0');
+  const outputFor = args => options.outputFor?.(args, root) ?? initialOutput;
   const calls = [];
   const run = async (program, args, { cwd }) => {
     calls.push([program, args]);
@@ -32,6 +33,7 @@ async function fixture(t, options = {}) {
       return { stdout: JSON.stringify({ 'legacyPackages.x86_64-linux.hello': { pname: 'hello', version: '1.0' } }) };
     }
     if (args[0] === 'flake') return { stdout: JSON.stringify({ locked: { type: 'github', owner: 'NixOS', repo: 'nixpkgs', rev: nixpkgsRevision } }) };
+    const output = outputFor(args);
     if (args[0] === 'eval') {
       if (options.metadataError && args.some(arg => arg.startsWith('nixpkgs#'))) throw new Error('package evaluation failed');
       return { stdout: JSON.stringify({ homepage: githubUrl, mainProgram: 'hello', pname: 'hello', outputName: options.outputName ?? 'out', outputPath: output, ...options.metadata }) };
@@ -48,7 +50,7 @@ async function fixture(t, options = {}) {
     throw new Error(`Unexpected command: ${program} ${args}`);
   };
   const fetchRemote = async url => new Response(JSON.stringify(url.includes('/commits/')
-    ? { sha: commit }
+    ? { sha: options.revision?.() ?? commit }
     : { tree: [
         ...(options.flake === false ? [] : [{ path: 'flake.nix', type: 'blob', mode: '100644' }]),
         ...(options.skill ? [{ path: 'SKILL.md', type: 'blob', mode: '100644' }] : []),
@@ -60,7 +62,7 @@ async function fixture(t, options = {}) {
     const recipe = candidates.find(candidate => candidate.recipe.source.type === type).recipe;
     return installer.execute((await installer.plan({ action: 'install', githubUrl, recipe })).id);
   };
-  return { root, home, directory, output, calls, installer, install };
+  return { root, home, directory, output: initialOutput, calls, installer, install };
 }
 
 test('Cancelling a Nix probe waits for a SIGTERM-resistant child to exit', { timeout: 5000 }, async t => {
@@ -178,6 +180,64 @@ test('duplicate PATH executables are reported and a CLI ahead of the wrapper blo
   assert.equal(calls.some(([, args]) => args[0] === 'build'), false);
   assert.deepEqual((await installer.snapshot()).receipts, []);
   assert.equal(await readFile(before, 'utf8'), '#!/bin/sh\n# first\n');
+});
+
+test('a failed Nix update leaves the working wrapper and Receipt in place', async t => {
+  let revision = commit;
+  const { installer, install } = await fixture(t, {
+    revision: () => revision,
+    outputFor: (args, root) => path.join(root, 'nix-store', args.some(arg => arg.includes('c'.repeat(40))) ? 'broken' : 'hello-1.0'),
+    afterBuild: async ({ output }) => {
+      if (output.endsWith('/broken')) await rm(path.join(output, 'bin/hello'));
+    },
+  });
+  await install();
+  const [original] = (await installer.snapshot()).receipts;
+  const wrapper = original.activations.cli.path;
+  const before = await readFile(wrapper, 'utf8');
+  revision = 'c'.repeat(40);
+  const plan = await installer.plan({ action: 'update', componentId: original.id });
+  assert.equal(plan.version, revision);
+  await assert.rejects(installer.execute(plan.id), { code: 'INVALID_SOURCE' });
+  assert.equal(await readFile(wrapper, 'utf8'), before);
+  assert.deepEqual((await installer.snapshot()).receipts, [original]);
+  assert.deepEqual(await readdir(path.dirname(original.storePath)), [commit]);
+});
+
+test('Nix update keeps one rollback version and rollback switches the wrapper without a build', async t => {
+  let revision = commit;
+  const { installer, install, calls } = await fixture(t, {
+    revision: () => revision,
+    outputFor: (_, root) => path.join(root, 'nix-store', revision),
+  });
+  await install();
+  const [original] = (await installer.snapshot()).receipts;
+  const apply = async action => installer.execute((await installer.plan({ action, componentId: original.id })).id);
+  revision = 'b'.repeat(40);
+  await apply('update');
+  const [second] = (await installer.snapshot()).receipts;
+  assert.equal(second.previous.version, commit);
+  const alias = path.join(path.dirname(original.activations.cli.path), 'hello-old');
+  await symlink(path.join(original.storePath, 'bin/hello'), alias);
+  revision = 'c'.repeat(40);
+  await apply('update');
+  const [third] = (await installer.snapshot()).receipts;
+  assert.equal(third.previous.version, second.version);
+  assert.deepEqual((await readdir(path.dirname(third.storePath))).sort(), [commit, second.version, third.version]);
+  assert.equal((await promisify(execFile)(alias, ['still working'])).stdout, 'still working\n');
+  await rm(alias);
+  await installer.retryCleanup();
+  assert.deepEqual((await readdir(path.dirname(third.storePath))).sort(), [second.version, third.version]);
+  assert.ok((await readFile(third.activations.cli.path, 'utf8')).includes(third.storePath.replaceAll("'", "'\\''")));
+  calls.length = 0;
+  await apply('rollback');
+  const [restored] = (await installer.snapshot()).receipts;
+  assert.equal(restored.version, second.version);
+  assert.ok((await readFile(restored.activations.cli.path, 'utf8')).includes(second.storePath.replaceAll("'", "'\\''")));
+  assert.deepEqual(calls, []);
+  assert.deepEqual((await readdir(path.dirname(restored.storePath))).sort(), [second.version, third.version]);
+  await apply('uninstall');
+  assert.deepEqual(await readdir(path.dirname(third.storePath)), []);
 });
 
 test('CLI enable and disable only change the wrapper; uninstall removes the out-link and Receipt', async t => {
