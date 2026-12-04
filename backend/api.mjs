@@ -283,11 +283,12 @@ export function attachApi(app, {
         subpath: { type: 'string', description: 'Legacy single-skill selection. Omit if using subpaths or recipe.' },
         subpaths: { type: 'array', minItems: 1, maxItems: 20, uniqueItems: true, items: { type: 'string' },
           description: 'Selected skill directories from Detector skillPaths. Use an empty string entry for a root skill.' },
-        recipe: { type: 'object', description: 'Optional CLI or AppImage Recipe exactly as returned in detect candidates[].recipe. May be used with subpaths.' },
+        recipe: { type: 'object', description: 'Optional CLI, AppImage or MCP Recipe exactly as returned in detect candidates[].recipe. May be used with subpaths.' },
+        agent: { type: 'string', enum: ['codex', 'claude'], description: 'Required for an MCP Recipe. The coding agent whose user config will be changed.' },
       }, required: ['action', 'githubUrl'] },
       call: exclusive(async (args, scope, req) => {
         const { action, githubUrl, recipe } = args;
-        if (action !== 'install' || Object.keys(args).some(key => !['action', 'githubUrl', 'subpath', 'subpaths', 'recipe'].includes(key))) {
+        if (action !== 'install' || Object.keys(args).some(key => !['action', 'githubUrl', 'subpath', 'subpaths', 'recipe', 'agent'].includes(key))) {
           throw new InstallerError('INVALID_INPUT', 'Select detected Components for an install Plan.');
         }
         const key = `https://github.com/${githubRepo(githubUrl)}`;

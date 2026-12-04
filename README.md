@@ -287,3 +287,20 @@ This badge describes digest verification, not whether the app is safe to run.
 The Launcher switch only adds or removes DotCode's own desktop entry. Uninstall
 also removes the Store installation and Receipt, leaving the Card, app data,
 other launchers, and NixOS and Home Manager configuration unchanged.
+
+### MCP servers for coding agents
+
+On an MCP Card, click **Install** (or **Install MCP server** on a mixed Card)
+and select Codex or Claude Code in chat. Review the pinned package, command,
+Requirements, and target config in **Pending Plans**. DotCode can propose MCP
+Recipes for published npm or PyPI executables with MCP signals. Approval builds
+Component-local Requirements from nixpkgs and registers an `npx` or `uvx`
+wrapper at user scope. The agent starts the server when it loads the entry;
+DotCode does not start it during installation. Review the package before approval:
+the agent runs it with your user's permissions.
+
+The Card switch removes or restores just that entry. Uninstall also removes the
+wrapper, Requirements links, and Receipt. DotCode refuses to modify symlinked
+or read-only config, including files managed by Nix or Home Manager, and leaves
+other MCP entries and settings unchanged. Restart or reload the agent to pick up
+changes. This does not configure DotCode's own `/mcp` endpoint.

@@ -278,7 +278,8 @@ function Prototype({ catalog }: { catalog?: ReturnType<typeof useCatalog> }) {
     if (!token || !card.source) { setInstallCardId(null); setPendingInstall({ card, kind }); requestAnimationFrame(() => pairingInput.current?.focus()); return; }
     setPendingInstall(null); setInstallCardId(card.source.id);
     const message = kind === 'skill' ? `Help me choose which remaining skills to install from ${card.name}.` : kind === 'cli' ? `Install a CLI from ${card.name}.`
-      : kind === 'desktop-app' ? `Install the AppImage desktop app from ${card.name}.` : `Install ${card.name}.`;
+      : kind === 'desktop-app' ? `Install the AppImage desktop app from ${card.name}.`
+      : kind === 'mcp' ? `Install an MCP server from ${card.name}.` : `Install ${card.name}.`;
     const choiceGeneration = updateChatScope(scope, { installCardId: card.source.id }).choiceGeneration;
     void sendChat({ role: "user", text: `[${card.repo}] ${message}` }, { message, installCardId: card.source.id }, token, choiceGeneration);
   };
