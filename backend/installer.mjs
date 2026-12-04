@@ -1309,7 +1309,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     const command = requirementBinary(receipt, runner === 'npx' ? 'nodejs' : 'uv', runner);
     if (runner === 'uvx') args.splice(0, 0, '--python', requirementBinary(receipt, 'python3', 'python3'));
     // Run npm outside the agent's project so project .npmrc and local tools do not shadow the pin.
-    const npm = runner === 'npx' ? `cd ${shellQuote(receipt.storePath)} || exit 1\nexport npm_config_registry=https://registry.npmjs.org npm_config_userconfig=/dev/null npm_config_globalconfig=/dev/null\n` : '';
+    const npm = runner === 'npx' ? `cd ${shellQuote(receipt.storePath)} || exit 1\nexport npm_config_registry=https://registry.npmjs.org npm_config_prefix=${shellQuote(receipt.storePath)}\nexport npm_config_userconfig=/dev/null npm_config_globalconfig=${shellQuote(path.join(receipt.storePath, '.npm-global-config'))}\n` : '';
     return `#!/bin/sh\n# managed-by: dotcode\n# component: ${receipt.id}\nexport PATH=${shellQuote(requirements)}\${PATH:+:$PATH}\n${npm}exec ${[command, ...args].map(shellQuote).join(' ')}\n`;
   }
   const mcp = {

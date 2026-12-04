@@ -25,7 +25,8 @@ async function fixture(t, { agent = 'codex', runner = 'npx', cli } = {}) {
   await mkdir(bin);
   const original = agent === 'codex' ? configText : '{\n  "mcpServers": {"mine": {"type":"stdio","command":"/bin/true"}},\n  "keep": 9007199254740993\n}\n';
   await writeFile(config, original, { mode: 0o640 });
-  await writeFile(path.join(toolchain, 'bin', runner), '#!/bin/sh\nprintf "%s\\n" "$@"\n', { mode: 0o755 });
+  const npmConfigCheck = runner === 'npx' ? '[ "$npm_config_userconfig" != "$npm_config_globalconfig" ] || exit 42\n' : '';
+  await writeFile(path.join(toolchain, 'bin', runner), `#!/bin/sh\n${npmConfigCheck}printf "%s\\n" "$@"\n`, { mode: 0o755 });
   for (const name of ['python3', 'node']) await writeFile(path.join(toolchain, 'bin', name), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
   if (cli) await writeFile(path.join(bin, agent), '', { mode: 0o755 });
   const calls = [];
