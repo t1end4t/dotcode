@@ -131,7 +131,7 @@ export function InstallerControls({ item, onChanged, onInstall, installDisabled 
           {label}: {activation.enabled ? 'On' : 'Off'}
         </button>;
       })}
-      <button type="button" disabled={working || receipt.status === 'conflict'} className="rt-button" onClick={() => void apply({ action: 'uninstall', componentId: receipt.id })}>Uninstall</button>
+      <button type="button" aria-label={`Uninstall ${receipt.name}`} disabled={working || receipt.status === 'conflict'} className="rt-button" onClick={() => void apply({ action: 'uninstall', componentId: receipt.id })}>Uninstall</button>
       {receipt.error && <p role="alert" className="text-xs text-(--ctp-red)">{receipt.error}</p>}
     </div>)}
     {/* Without a Receipt, an existing installation remains display-only. */}

@@ -91,7 +91,8 @@ const kindLabels = { cli: "CLI", "desktop-app": "Desktop app", skill: "Skill", m
 const icons = { cli: Terminal, "desktop-app": Monitor, skill: BookOpen, mcp: MessageSquare };
 const actionLabels = { install: "Install", enable: "Enable", disable: "Disable", uninstall: "Uninstall" };
 const repoLabel = (url: string) => url.slice("https://github.com/".length).replace(/\/$/, "").replace(/\.git$/i, "");
-type Plan = { id: string; description: string; version: string; expiresAt: number };
+type PlanComponent = { componentId: string; description: string; version: string };
+type Plan = { id: string; expiresAt: number } & (PlanComponent | { description: string; components: PlanComponent[] });
 type Choice = { label: string; description: string };
 type ChatRequest = { message: string; githubUrls?: string[]; installCardId?: string };
 type Message = { role: "user" | "assistant"; text: string; planIds?: string[]; choices?: Choice[]; scope?: string; choiceGeneration?: number };
@@ -276,7 +277,7 @@ function Prototype({ catalog }: { catalog?: ReturnType<typeof useCatalog> }) {
     setContextRepo(card.repo); setChatOpen(true);
     if (!token || !card.source) { setInstallCardId(null); setPendingInstall({ card, kind }); requestAnimationFrame(() => pairingInput.current?.focus()); return; }
     setPendingInstall(null); setInstallCardId(card.source.id);
-    const message = kind === 'skill' ? `Install a remaining skill from ${card.name}.` : kind === 'cli' ? `Install a CLI from ${card.name}.`
+    const message = kind === 'skill' ? `Help me choose which remaining skills to install from ${card.name}.` : kind === 'cli' ? `Install a CLI from ${card.name}.`
       : kind === 'desktop-app' ? `Install the AppImage desktop app from ${card.name}.` : `Install ${card.name}.`;
     const choiceGeneration = updateChatScope(scope, { installCardId: card.source.id }).choiceGeneration;
     void sendChat({ role: "user", text: `[${card.repo}] ${message}` }, { message, installCardId: card.source.id }, token, choiceGeneration);
@@ -387,8 +388,10 @@ function Prototype({ catalog }: { catalog?: ReturnType<typeof useCatalog> }) {
           {planError && <p role="alert" className="library-error">{planError}</p>}
           {!pairingToken && plans.length > 0 && <p>Pair this page in the Assistant to approve or reject.</p>}
           {plans.length ? <ul aria-label="Pending Plans">{plans.map(plan => <li key={plan.id} id={`plan-${plan.id}`}>
-            <strong>{plan.description}</strong>
-            <br />Version <code>{displayVersion(plan.version)}</code> · expires <time dateTime={new Date(plan.expiresAt).toISOString()}>{new Date(plan.expiresAt).toLocaleTimeString()}</time>
+            {'components' in plan ? <><strong>Install {plan.components.length} Components</strong>
+              <ul>{plan.components.map(component => <li key={component.componentId}>{component.description} Version <code>{displayVersion(component.version)}</code></li>)}</ul></>
+              : <><strong>{plan.description}</strong><br />Version <code>{displayVersion(plan.version)}</code> · </>}
+            Expires <time dateTime={new Date(plan.expiresAt).toISOString()}>{new Date(plan.expiresAt).toLocaleTimeString()}</time>
             <div className="plan-actions"><button className="button primary" disabled={decidingPlan || !pairingToken} onClick={() => void decidePlan(plan, "approve")}>Approve</button><button className="button" disabled={decidingPlan || !pairingToken} onClick={() => void decidePlan(plan, "reject")}>Reject</button></div>
           </li>)}</ul> : <p>No pending Plans.</p>}
         </section>}

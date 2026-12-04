@@ -121,7 +121,7 @@ DotCode serves an MCP endpoint at `http://127.0.0.1:3000/mcp`
 | `detect` | Ranked candidate Recipes from the Detector. |
 | `list_components` | Installed Components from Receipts, with Activation status. |
 | `list_unmanaged` | The read-only Unmanaged inventory and its conflict warnings. |
-| `plan` | An install Plan for a detected skill, CLI, or AppImage, with a link for approval in DotCode. |
+| `plan` | One install Plan for selected skill directories (`subpaths`) and/or a detected CLI or AppImage `recipe` from one Card, with a link for approval in DotCode. |
 | `plan_status` | The status of an existing Plan. |
 
 No tool adds Cards, writes Receipts, or installs anything. `search` and `detect`
@@ -181,9 +181,17 @@ Production still needs the server source and dependencies. The build does not ty
 
 ### GitHub skills
 
-On a Library Card, click **Install** to install a repository containing `SKILL.md`
-(or legacy `skill.md`). When Detector finds a single skill, Install uses its
-directory automatically, including nested skills. Git must be available on `PATH`.
+On a Library Card, click **Install** to find skills containing `SKILL.md`
+(or legacy `skill.md`). Choose one or more skills in chat, then check the exact
+selection in **Pending Plans** before approving. Git must be available on `PATH`;
+installing skills does not require Nix.
+
+The offline demo creates a two-skill Git repository and exercises chat selection,
+approval, and independent Receipt controls without a live Codex session or Nix:
+
+```sh
+node --test --test-name-pattern='a two-skill Card' tests/chat.test.mjs
+```
 
 The files Backend fetches the selected directory at an exact Git commit into
 `DOTCODE_HOME/store/skills/<component>/<commit>`. Receipts live separately in
