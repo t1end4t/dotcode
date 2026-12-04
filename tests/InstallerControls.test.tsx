@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { InstallerControls, installationState, mergeInstallerReceipts, executeInstallerAction, type CliReceipt, type SkillReceipt } from '../frontend/src/installer';
+import { InstallerControls, UpdateApproval, installationState, mergeInstallerReceipts, executeInstallerAction, type CliReceipt, type SkillReceipt } from '../frontend/src/installer';
 import { INITIAL_ITEMS } from '../frontend/src/data/items';
 
 test('AppImage Receipts show an unverified badge and a menu launcher switch', () => {
@@ -45,6 +45,20 @@ test('Cards expose all three installation states and independent accessible agen
     assert.doesNotMatch(html, /Skill directory/);
   }
   assert.equal(mergeInstallerReceipts([item], [])[0].installed, false);
+});
+
+test('the Card offers version controls and a Pin disables version changes', () => {
+  const render = (saved: SkillReceipt) => renderToStaticMarkup(<InstallerControls
+    item={mergeInstallerReceipts([INITIAL_ITEMS[0]], [saved])[0]} onChanged={async () => {}} onInstall={() => {}} />);
+  const previous = { version: 'b'.repeat(40) };
+  const html = render({ ...receipt, previous });
+  assert.match(html, /aria-label="Check for updates for review"[^>]*>Check for updates/);
+  assert.match(html, /aria-label="Roll back review to bbbbbbbbbbbb"[^>]*>Rollback/);
+  assert.match(html, /aria-label="Pin review"[^>]*>Pin/);
+  const pinned = render({ ...receipt, previous, pinnedVersion: receipt.version });
+  assert.match(pinned, /disabled=""[^>]*aria-label="Check for updates for review"/);
+  assert.match(pinned, /disabled=""[^>]*aria-label="Roll back review/);
+  assert.match(pinned, /aria-label="Unpin review"[^>]*>Unpin/);
 });
 
 test('a Nix CLI Receipt shows its source, version, status and PATH switch, even alongside a skill', () => {
@@ -124,6 +138,25 @@ test('an installed app without a Receipt is Unmanaged and display-only', () => {
   const html = renderToStaticMarkup(<InstallerControls item={legacy} onChanged={async () => {}} onInstall={() => {}} />);
   assert.doesNotMatch(html, /<button/);
   assert.match(html, /Unmanaged · display only/);
+});
+
+test('checking for a skill update shows every removed file without executing the Plan', async t => {
+  const previous = globalThis.fetch;
+  t.after(() => { globalThis.fetch = previous; });
+  const calls: unknown[] = [];
+  const plan = { id: 'update-plan', componentName: 'review', currentVersion: 'a'.repeat(40), version: 'b'.repeat(40), removedFiles: ['local.txt', 'notes/obsolete.md'] };
+  globalThis.fetch = async (url, options) => {
+    calls.push([url, JSON.parse(options?.body as string)]);
+    return new Response(JSON.stringify(String(url).endsWith('/plan') ? plan : { ok: true }));
+  };
+  const result = await executeInstallerAction({ action: 'update', componentId: 'review' });
+  assert.deepEqual(calls, [['/api/installer/plan', { action: 'update', componentId: 'review' }]]);
+  assert.deepEqual(result.approval, plan);
+  const html = renderToStaticMarkup(<UpdateApproval plan={plan} disabled={false} onApprove={() => {}} onCancel={() => {}} />);
+  assert.match(html, /local\.txt/);
+  assert.match(html, /notes\/obsolete\.md/);
+  assert.match(html, />Approve update<\/button>/);
+  assert.match(html, />Cancel<\/button>/);
 });
 
 test('explicit installer actions execute only the returned plan ID and surface typed conflicts', async t => {
