@@ -3,7 +3,7 @@ import { miseEnv, miseRecipe, nixpkgs, validBinary } from './mise.mjs';
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { cp, lstat, mkdir, mkdtemp, open, readFile, readdir, readlink, realpath, rename, rm, stat, symlink, unlink, writeFile } from 'node:fs/promises';
+import { cp, lstat, mkdir, mkdtemp, open, readFile, readdir, readlink, realpath, rename, rm, rmdir, stat, symlink, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
@@ -870,10 +870,19 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
   const appImageId = value => componentId(value, 'desktop-app\nappimage');
   // A release tag is display data, not a filesystem segment.
   const appImageStore = (id, version) => storeVersionPath('store/appimages', id, createHash('sha256').update(version).digest('hex'));
-  const launcherPath = name => path.join(home, '.local/share/applications', `dotcode-${name}.desktop`);
+  const launcherPath = (name, id) => path.join(home, '.local/share/applications', `dotcode-${name}-${id}.desktop`);
   const imagePath = receipt => path.join(receipt.storePath, 'app.AppImage');
   const appImageRequirement = receipt => path.join(requirementsDir(receipt), 'appimage-run');
   const runtimePath = receipt => path.join(appImageRequirement(receipt), 'bin/appimage-run');
+  async function removeAppImageStore(target) {
+    const requirements = path.join(target, 'requirements');
+    for (const file of [path.join(requirements, 'appimage-run'), path.join(target, 'app.AppImage'), path.join(target, '.dotcode')]) {
+      await checkParents(file);
+      await unlink(file).catch(error => { if (error.code !== 'ENOENT') throw error; });
+    }
+    await rmdir(requirements).catch(error => { if (error.code !== 'ENOENT') throw error; });
+    await rmdir(target);
+  }
   // Desktop Entry escaping applies to the whole Exec value, before Exec argument parsing.
   const desktopArg = value => '"' + value.replace(/[\\`"$]/g, '\\$&').replaceAll('\\', '\\\\').replaceAll('%', '%%') + '"';
   const launcher = receipt => `[Desktop Entry]\nType=Application\nName=${receipt.name}\nExec=${desktopArg(runtimePath(receipt))} ${desktopArg(imagePath(receipt))}\nX-DotCode-Component=${receipt.id}\n`;
@@ -925,7 +934,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
       return normalized && isDeepStrictEqual(recipe, normalized) && appImageDigest(digest)
         && unverified === !recipe.source.digest && (unverified || digest === recipe.source.digest)
         && id === appImageId(value) && !ids.has(id) && validName(name) && name === value.githubUrl.split('/').at(-1)
-        && receipt.storePath === appImageStore(id, version) && receipt.activations?.launcher?.path === launcherPath(name);
+        && receipt.storePath === appImageStore(id, version) && receipt.activations?.launcher?.path === launcherPath(name, id);
     },
     async planInstall({ value, recipe, receipts, detection, pinDetection, signal }) {
       const { candidates } = await detect(value, pinDetection ? detection : undefined, signal);
@@ -937,7 +946,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
       const storePath = appImageStore(id, version);
       if (!validName(name) || /[\x00-\x1f\x7f]/.test(storePath)) throw new InstallerError('INVALID_INPUT', 'Invalid AppImage name or Store path.');
       return { id, name, kind: 'desktop-app', recipe: selected, version, storePath, installedAt: new Date(now()).toISOString(),
-        activations: { launcher: { path: launcherPath(name) } } };
+        activations: { launcher: { path: launcherPath(name, id) } } };
     },
     async installStore(receipt) {
       const { storePath, recipe } = receipt;
@@ -954,12 +963,19 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
         await writeFile(path.join(storePath, '.dotcode'), storeMarker(receipt), { flag: 'wx', mode: 0o600 });
         Object.assign(receipt, { digest, unverified: !recipe.source.digest });
       } catch (error) {
-        await rm(storePath, { recursive: true });
+        await removeAppImageStore(storePath);
         throw error;
       }
     },
-    ownsStore: ownsMarkedStore,
-    removeStore: target => rm(target, { recursive: true }),
+    async ownsStore(receipt, target, info) {
+      if (!await ownsMarkedStore(receipt, target, info)) return false;
+      const requirements = path.join(target, 'requirements');
+      const link = path.join(requirements, 'appimage-run');
+      return (await readdir(target)).length === 3 && (await optionalStat(path.join(target, 'app.AppImage')))?.isFile()
+        && (await optionalStat(requirements))?.isDirectory() && (await readdir(requirements)).length === 1
+        && (await optionalStat(link))?.isSymbolicLink() && fromNix(await resolved(link));
+    },
+    removeStore: removeAppImageStore,
     createActivation: (receipt, target) => writeFile(target, launcher(receipt), { flag: 'wx', mode: 0o644 }),
     ownsActivation: async (receipt, target, info) => info.isFile() && await readFile(target, 'utf8') === launcher(receipt),
   };

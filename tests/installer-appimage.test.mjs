@@ -9,6 +9,8 @@ const githubUrl = 'https://github.com/example/viewer';
 const version = 'v1.2.3';
 const asset = `Viewer-${process.arch === 'arm64' ? 'aarch64' : 'x86_64'}.AppImage`;
 const downloadUrl = `${githubUrl}/releases/download/${version}/${asset}`;
+const otherRepo = 'https://github.com/another/viewer';
+const otherDownload = `${otherRepo}/releases/download/${version}/${asset}`;
 const cdn = 'https://release-assets.githubusercontent.com/example';
 const digest = 'sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad'; // SHA-256 of abc
 
@@ -36,10 +38,10 @@ async function fixture(t, sourceDigest = digest) {
       return { stdout: '' };
     },
     fetchRemote: async (url, options) => {
-      if (url === downloadUrl || url === cdn) {
+      if ([downloadUrl, otherDownload, cdn].includes(url)) {
         downloads.push(url);
         assert.equal(options.headers?.authorization, undefined);
-        return url === downloadUrl ? Response.redirect(cdn) : new Response('abc');
+        return url === cdn ? new Response('abc') : Response.redirect(cdn);
       }
       const { origin, pathname } = new URL(url);
       assert.equal(origin, 'https://api.github.com');
@@ -79,13 +81,37 @@ test('AppImage is downloaded and gets a menu launcher only after user approval',
   assert.equal(receipt.unverified, false);
   assert.equal(receipt.status, 'enabled');
   assert.equal(await readFile(path.join(receipt.storePath, 'app.AppImage'), 'utf8'), 'abc');
-  const launcher = path.join(home, '.local/share/applications/dotcode-viewer.desktop');
-  assert.equal(receipt.activations.launcher.path, launcher);
+  const launcher = receipt.activations.launcher.path;
+  assert.equal(path.dirname(launcher), path.join(home, '.local/share/applications'));
   const desktopEntry = await readFile(launcher, 'utf8');
   assert.match(desktopEntry, /^\[Desktop Entry\]\nType=Application\nName=viewer\n/m);
   const store = receipt.storePath.replaceAll('%', '%%');
   assert.ok(desktopEntry.includes(`Exec="${store}/requirements/appimage-run/bin/appimage-run" "${store}/app.AppImage"\n`));
   assert.equal(await readFile(config, 'utf8'), '# do not modify\n');
+});
+
+test('AppImages from different repositories with the same name have independent launchers', async t => {
+  const { installer } = await fixture(t);
+  for (const url of [githubUrl, otherRepo]) {
+    const { candidates: [{ recipe }] } = await installer.detect({ githubUrl: url });
+    await installer.execute((await installer.plan({ action: 'install', githubUrl: url, recipe })).id);
+  }
+  const [first, second] = (await installer.snapshot()).receipts;
+  assert.notEqual(first.activations.launcher.path, second.activations.launcher.path);
+  await installer.execute((await installer.plan({ action: 'uninstall', componentId: first.id })).id);
+  assert.equal((await installer.snapshot()).receipts[0].status, 'enabled');
+});
+
+test('uninstall preserves unexpected files in the AppImage Store', async t => {
+  const { installer } = await fixture(t);
+  const { candidates: [{ recipe }] } = await installer.detect({ githubUrl });
+  await installer.execute((await installer.plan({ action: 'install', githubUrl, recipe })).id);
+  const [receipt] = (await installer.snapshot()).receipts;
+  const unexpected = path.join(receipt.storePath, 'notes.txt');
+  await writeFile(unexpected, 'Keep this');
+  await assert.rejects(installer.plan({ action: 'uninstall', componentId: receipt.id }), { code: 'CONFLICT' });
+  assert.equal(await readFile(unexpected, 'utf8'), 'Keep this');
+  assert.ok((await stat(receipt.activations.launcher.path)).isFile());
 });
 
 test('an AppImage digest mismatch leaves no installation, launcher or Receipt', async t => {
