@@ -232,8 +232,8 @@ export function attachApi(app, {
     signal.throwIfAborted();
     const card = cards.find(card => card.id === id);
     if (!card) throw new InstallerError('NOT_FOUND', 'Choose a Card from the Library.');
-    // Refresh mise-capable Cards at the start of an Install turn, then pin the resulting evidence.
-    const force = card.detection?.badges.some(badge => badge === 'CLI' || badge === 'npm CLI');
+    // Refresh mise-capable Cards and older AppImage evidence that lacks a release tag.
+    const force = card.detection?.badges.some(badge => badge === 'CLI' || badge === 'npm CLI' || badge === 'AppImage' && !card.detection.releaseTag);
     return refreshCard(cards, card, { signal, force });
   });
   // The busy lock keeps Library writes out while a scoped tool uses the current Card.
@@ -283,7 +283,7 @@ export function attachApi(app, {
         subpath: { type: 'string', description: 'Legacy single-skill selection. Omit if using subpaths or recipe.' },
         subpaths: { type: 'array', minItems: 1, maxItems: 20, uniqueItems: true, items: { type: 'string' },
           description: 'Selected skill directories from Detector skillPaths. Use an empty string entry for a root skill.' },
-        recipe: { type: 'object', description: 'Optional CLI Recipe exactly as returned in detect candidates[].recipe. May be used with subpaths.' },
+        recipe: { type: 'object', description: 'Optional CLI or AppImage Recipe exactly as returned in detect candidates[].recipe. May be used with subpaths.' },
       }, required: ['action', 'githubUrl'] },
       call: exclusive(async (args, scope, req) => {
         const { action, githubUrl, recipe } = args;

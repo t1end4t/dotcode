@@ -1,11 +1,12 @@
-import { createGithub, detectorSource, githubKey, referenceBadge } from './github.mjs';
+import { appImageDigest, appImageRecipe, appImageUrl, createGithub, detectorSource, githubKey, referenceBadge } from './github.mjs';
 import { miseEnv, miseRecipe, nixpkgs, validBinary } from './mise.mjs';
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { cp, lstat, mkdir, mkdtemp, open, readFile, readdir, readlink, realpath, rename, rm, stat, symlink, unlink, writeFile } from 'node:fs/promises';
+import { cp, lstat, mkdir, mkdtemp, open, readFile, readdir, readlink, realpath, rename, rm, rmdir, stat, symlink, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
+import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual, promisify } from 'node:util';
 
@@ -16,7 +17,7 @@ export class InstallerError extends Error {
 const conflict = target => { throw new InstallerError('CONFLICT', `Path is not owned by this Component: ${target}`); };
 const optionalStat = target => lstat(target).catch(error => { if (error.code === 'ENOENT') return null; throw error; });
 // ponytail: keep the defaults for existing requests; add an explicit Kind when a Backend is shared.
-const legacyInstallKinds = new Map([['files', 'skill'], ['nix', 'cli'], ['mise', 'cli']]);
+const installKinds = new Map([['files', 'skill'], ['nix', 'cli'], ['mise', 'cli'], ['appimage', 'desktop-app']]);
 
 function source(value) {
   if (!value || typeof value.githubUrl !== 'string' || !/^https:\/\/github\.com\/[\w-]+\/[\w.-]+\/?$/.test(value.githubUrl)) throw new InstallerError('INVALID_INPUT', 'Use a GitHub repository URL.');
@@ -331,11 +332,11 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     let selections = [body];
     if (origin === 'mcp') {
       const paths = subpaths ?? (subpath === undefined ? [] : [subpath]);
-      // ponytail: bound one approval to 20 skills and one CLI; expand only when larger batches are needed.
+      // ponytail: bound one approval to 20 skills and one other Recipe; expand when more are needed.
       if (!installing || (subpaths !== undefined && (subpath !== undefined || !Array.isArray(subpaths) || !subpaths.length)) ||
           paths.length > 20 || paths.some(path => typeof path !== 'string') || new Set(paths).size !== paths.length ||
-          (recipe === undefined ? !paths.length : !['mise', 'nix'].includes(recipe?.backend) || subpath !== undefined)) {
-        throw new InstallerError('INVALID_INPUT', 'Choose distinct skill directories and/or a detected CLI Recipe for an install Plan.');
+          (recipe === undefined ? !paths.length : !['mise', 'nix', 'appimage'].includes(recipe?.backend) || subpath !== undefined)) {
+        throw new InstallerError('INVALID_INPUT', 'Choose distinct skill directories and/or a detected CLI or AppImage Recipe for an install Plan.');
       }
       if (pinDetection) {
         requirePinnedDetection(detection);
@@ -356,7 +357,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
       let receipt, kind, activationKey, current;
       if (installing) {
         const value = source(selection);
-        kind = kinds.get(legacyInstallKinds.get(selection.recipe ? selection.recipe.backend : 'files'));
+        kind = kinds.get(installKinds.get(selection.recipe ? selection.recipe.backend : 'files'));
         if (!kind) throw new InstallerError('INVALID_INPUT', 'Unsupported Backend.');
         if (pinDetection && value.ref !== 'HEAD') throw new InstallerError('INVALID_INPUT', 'Use the selected Card’s detected commit.');
         receipt = await kind.planInstall({ value, recipe: selection.recipe, detection, receipts: saved.receipts, pinDetection, signal });
@@ -379,7 +380,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     }
     signal?.throwIfAborted();
     const components = entries.map(({ receipt }) => ({ componentId: receipt.id, version: receipt.version,
-      description: origin === 'mcp' ? describeInstall(receipt) : `${action} ${receipt.name}` }));
+      description: installing && (origin === 'mcp' || receipt.kind === 'desktop-app') ? describeInstall(receipt) : `${action} ${receipt.name}` }));
     const id = randomUUID();
     const proposal = { id, link: `/#plan-${id}`, source: origin, status: 'pending', action,
       ...(components.length === 1 ? components[0] : { components, description: components.map(component => component.description).join(' ') }),
@@ -394,6 +395,10 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
 
   function describeInstall(receipt) {
     const { githubUrl, subpath, type, attribute, package: packageName } = receipt.recipe.source;
+    if (receipt.kind === 'desktop-app') {
+      const { asset, digest } = receipt.recipe.source;
+      return `Install AppImage ${receipt.name} ${receipt.version} (${asset}) from ${githubUrl} and add a menu launcher.${digest ? '' : ' No source digest; the download will be unverified.'}`;
+    }
     if (receipt.recipe.backend === 'mise') {
       const { requirements } = receipt.recipe;
       return `Install ${receipt.name} ${receipt.version} via mise (${type}:${packageName}) from ${githubUrl}${requirements.length ? ` (${requirements.join(', ')} via Nix)` : ''}.`;
@@ -679,7 +684,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     const value = source(body);
     if (cardDetection) requirePinnedDetection(cardDetection);
     const commit = cardDetection?.commit;
-    const { detection: { badges, commit: version, error }, recipes, warnings } = await github.detect(value.githubUrl, {
+    const { detection: { badges, commit: version, error }, recipes, appImages, warnings } = await github.detect(value.githubUrl, {
       ref: commit ?? value.ref,
       // Inspect the pinned tree and release, not a newer HEAD or a different latest release.
       appImage: cardDetection?.badges.includes('AppImage'),
@@ -690,6 +695,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     });
     if (commit && version !== commit) throw new InstallerError('CONFLICT', 'Detector revision did not match the Card. Refresh detection and try again.');
     const candidates = value.subpath ? [] : recipes.map(recipe => ({ kind: 'cli', recipe, reason: `Compatible ${recipe.source.type} Recipe; prefer mise over Nix for this CLI.` }));
+    for (const recipe of appImages) candidates.push({ kind: 'desktop-app', recipe, reason: `GitHub release AppImage; launch with appimage-run on NixOS.${recipe.source.digest ? '' : ' No source digest.'}` });
     if (!error && referenceBadge(badges)) return { candidates, version, warnings };
     const candidate = (type, attribute, reason) => ({ kind: 'cli', recipe: { backend: 'nix', source: { ...value, type, attribute } }, reason });
     // ponytail: flake detection offers the default package; enumerate variants when selection is supported.
@@ -765,6 +771,11 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
   const miseId = recipe => componentId(recipe.source, `cli\nmise\n${recipe.source.type}\n${recipe.source.package}\n${recipe.binary}`);
   const miseStorePath = (id, version) => storeVersionPath('store/mise', id, version);
   const storeMarker = receipt => `${receipt.id}\n${receipt.version}\n`;
+  async function ownsMarkedStore(receipt, target, info) {
+    if (!info.isDirectory()) return false;
+    const marker = path.join(target, '.dotcode');
+    return (await optionalStat(marker))?.isFile() && await readFile(marker, 'utf8') === storeMarker(receipt);
+  }
   const mise = {
     validReceipt(receipt, value, ids) {
       const { recipe, version, id } = receipt;
@@ -844,11 +855,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
         throw error;
       }
     },
-    async ownsStore(receipt, target, info) {
-      if (!info.isDirectory()) return false;
-      const marker = path.join(target, '.dotcode');
-      return (await optionalStat(marker))?.isFile() && await readFile(marker, 'utf8') === storeMarker(receipt);
-    },
+    ownsStore: ownsMarkedStore,
     removeStore: target => rm(target, { recursive: true }),
   };
   const nix = {
@@ -907,7 +914,120 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     snapshotFields: receipt => ({ needsPath: !onPath(path.dirname(receipt.activations.cli.path)) }),
   };
 
-  const kinds = new Map([['skill', skill], ['cli', cli]]);
+  const appImageId = value => componentId(value, 'desktop-app\nappimage');
+  // A release tag is display data, not a filesystem segment.
+  const appImageStore = (id, version) => storeVersionPath('store/appimages', id, createHash('sha256').update(version).digest('hex'));
+  const launcherPath = (name, id) => path.join(home, '.local/share/applications', `dotcode-${name}-${id}.desktop`);
+  const imagePath = receipt => path.join(receipt.storePath, 'app.AppImage');
+  const appImageRequirement = receipt => path.join(requirementsDir(receipt), 'appimage-run');
+  const runtimePath = receipt => path.join(appImageRequirement(receipt), 'bin/appimage-run');
+  async function removeAppImageStore(target) {
+    const requirements = path.join(target, 'requirements');
+    for (const file of [path.join(requirements, 'appimage-run'), path.join(target, 'app.AppImage'), path.join(target, '.dotcode')]) {
+      await checkParents(file);
+      await unlink(file).catch(error => { if (error.code !== 'ENOENT') throw error; });
+    }
+    await rmdir(requirements).catch(error => { if (error.code !== 'ENOENT') throw error; });
+    await rmdir(target);
+  }
+  // Desktop Entry escaping applies to the whole Exec value, before Exec argument parsing.
+  const desktopArg = value => '"' + value.replace(/[\\`"$]/g, '\\$&').replaceAll('\\', '\\\\').replaceAll('%', '%%') + '"';
+  const launcher = receipt => `[Desktop Entry]\nType=Application\nName=${receipt.name}\nExec=${desktopArg(runtimePath(receipt))} ${desktopArg(imagePath(receipt))}\nX-DotCode-Component=${receipt.id}\n`;
+
+  async function downloadAppImage(recipe, target) {
+    const signal = AbortSignal.timeout(10 * 60_000);
+    let url = appImageUrl(recipe);
+    for (let redirects = 0; redirects <= 3; redirects++) {
+      const response = await fetchRemote(url, { redirect: 'manual', signal });
+      if ([301, 302, 303, 307, 308].includes(response.status)) {
+        await response.body?.cancel();
+        const location = response.headers.get('location');
+        const next = location && URL.parse(location, url);
+        if (!next || !['https://release-assets.githubusercontent.com', 'https://objects.githubusercontent.com', 'https://github-releases.githubusercontent.com'].includes(next.origin) || next.username || next.password) {
+          throw new InstallerError('SOURCE_ERROR', 'AppImage download redirected outside the GitHub asset CDN.');
+        }
+        url = next.href;
+        continue;
+      }
+      if (response.status !== 200 || !response.body) {
+        await response.body?.cancel();
+        throw new InstallerError('SOURCE_ERROR', `AppImage download failed (HTTP ${response.status}).`);
+      }
+      const hash = createHash('sha256');
+      let size = 0;
+      const file = await open(target, 'wx', 0o600);
+      try {
+        await pipeline(response.body, async function* (chunks) {
+          for await (const chunk of chunks) {
+            size += chunk.byteLength;
+            if (size > recipe.source.size) throw new InstallerError('INVALID_SOURCE', 'AppImage download size does not match the release asset.');
+            hash.update(chunk);
+            yield chunk;
+          }
+        }, file.createWriteStream(), { signal });
+      } finally { await file.close(); }
+      if (size !== recipe.source.size) throw new InstallerError('INVALID_SOURCE', 'AppImage download size does not match the release asset.');
+      return 'sha256:' + hash.digest('hex');
+    }
+    throw new InstallerError('SOURCE_ERROR', 'Too many AppImage download redirects.');
+  }
+
+  const appImage = {
+    activationKeys: ['launcher'],
+    activationKey: () => 'launcher',
+    validReceipt(receipt, value, ids) {
+      const { id, name, recipe, version, digest, unverified } = receipt;
+      const normalized = appImageRecipe(value, version, recipe.source.asset, recipe.source.size, recipe.source.digest);
+      return normalized && isDeepStrictEqual(recipe, normalized) && appImageDigest(digest)
+        && unverified === !recipe.source.digest && (unverified || digest === recipe.source.digest)
+        && id === appImageId(value) && !ids.has(id) && validName(name) && name === value.githubUrl.split('/').at(-1)
+        && receipt.storePath === appImageStore(id, version) && receipt.activations?.launcher?.path === launcherPath(name, id);
+    },
+    async planInstall({ value, recipe, receipts, detection, pinDetection, signal }) {
+      const { candidates } = await detect(value, pinDetection ? detection : undefined, signal);
+      const selected = candidates.find(candidate => candidate.kind === 'desktop-app' && isDeepStrictEqual(candidate.recipe, recipe))?.recipe;
+      if (!selected) throw new InstallerError('INVALID_INPUT', 'Choose a detected AppImage Recipe for this Card.');
+      const id = availableId(receipts, appImageId(value));
+      const name = value.githubUrl.split('/').at(-1);
+      const { version } = selected;
+      const storePath = appImageStore(id, version);
+      if (!validName(name) || /[\x00-\x1f\x7f]/.test(storePath)) throw new InstallerError('INVALID_INPUT', 'Invalid AppImage name or Store path.');
+      return { id, name, kind: 'desktop-app', recipe: selected, version, storePath, installedAt: new Date(now()).toISOString(),
+        activations: { launcher: { path: launcherPath(name, id) } } };
+    },
+    async installStore(receipt) {
+      const { storePath, recipe } = receipt;
+      await mkdir(path.dirname(storePath), { recursive: true, mode: 0o700 });
+      await mkdir(storePath, { mode: 0o700 });
+      try {
+        const digest = await downloadAppImage(recipe, imagePath(receipt));
+        if (recipe.source.digest && digest !== recipe.source.digest) throw new InstallerError('INVALID_SOURCE', 'AppImage digest does not match the release asset.');
+        await mkdir(requirementsDir(receipt));
+        await run('nix', ['build', `${nixpkgs}#appimage-run`, '--out-link', appImageRequirement(receipt)], { timeout: 10 * 60_000, maxBuffer: 4 * 1024 * 1024 });
+        if (!fromNix(await resolved(appImageRequirement(receipt))) || !isExecutable(await stat(runtimePath(receipt)).catch(() => null))) {
+          throw new InstallerError('INVALID_SOURCE', 'Nix did not provide an executable appimage-run Requirement.');
+        }
+        await writeFile(path.join(storePath, '.dotcode'), storeMarker(receipt), { flag: 'wx', mode: 0o600 });
+        Object.assign(receipt, { digest, unverified: !recipe.source.digest });
+      } catch (error) {
+        await removeAppImageStore(storePath);
+        throw error;
+      }
+    },
+    async ownsStore(receipt, target, info) {
+      if (!await ownsMarkedStore(receipt, target, info)) return false;
+      const requirements = path.join(target, 'requirements');
+      const link = path.join(requirements, 'appimage-run');
+      return (await readdir(target)).length === 3 && (await optionalStat(path.join(target, 'app.AppImage')))?.isFile()
+        && (await optionalStat(requirements))?.isDirectory() && (await readdir(requirements)).length === 1
+        && (await optionalStat(link))?.isSymbolicLink() && fromNix(await resolved(link));
+    },
+    removeStore: removeAppImageStore,
+    createActivation: (receipt, target) => writeFile(target, launcher(receipt), { flag: 'wx', mode: 0o644 }),
+    ownsActivation: async (receipt, target, info) => info.isFile() && await readFile(target, 'utf8') === launcher(receipt),
+  };
+
+  const kinds = new Map([['skill', skill], ['cli', cli], ['desktop-app', appImage]]);
   return { snapshot, plan, planStatus, listPlans, reject, execute, unmanaged, inventory, info: github.info, detect,
     search: async query => {
       const { results, warning } = await github.search(query);
