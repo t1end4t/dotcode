@@ -226,6 +226,8 @@ test('Nix update keeps one rollback version and rollback switches the wrapper wi
   assert.deepEqual((await readdir(path.dirname(third.storePath))).sort(), [commit, second.version, third.version]);
   assert.equal((await promisify(execFile)(alias, ['still working'])).stdout, 'still working\n');
   await rm(alias);
+  await installer.retryCleanup();
+  assert.deepEqual((await readdir(path.dirname(third.storePath))).sort(), [second.version, third.version]);
   assert.ok((await readFile(third.activations.cli.path, 'utf8')).includes(third.storePath.replaceAll("'", "'\\''")));
   calls.length = 0;
   await apply('rollback');

@@ -259,6 +259,20 @@ the Receipt's `componentId` without an `agent`. Disable removes only the
 wrapper; uninstall also removes the out-link and Receipt, leaving shared
 Nix store paths for Nix GC.
 
+### Updating skills and Nix CLIs
+
+On the Card, click **Check for updates** and review the target revision. For a
+skill, the Plan lists files that will disappear from the active version,
+including local additions. If the list changes, check again and approve the
+new Plan. A failed verification leaves the current version active.
+
+**Rollback** switches to the previous version without downloading or building
+it again. If a skill rollback would hide files, it asks for approval first.
+Per-agent skill switches and the CLI PATH switch keep their settings. **Pin**
+blocks updates until **Unpin**; a rollback moves the Pin to the restored version.
+DotCode keeps one rollback version and retries cleanup of older versions that
+are still in use.
+
 ### AppImage installation on NixOS
 
 Click **Install** on an AppImage Card, or **Install desktop app** on a mixed

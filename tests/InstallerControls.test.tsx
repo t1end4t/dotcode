@@ -57,7 +57,7 @@ test('the Card offers version controls and a Pin disables version changes', () =
   assert.match(html, /aria-label="Pin review"[^>]*>Pin/);
   const pinned = render({ ...receipt, previous, pinnedVersion: receipt.version });
   assert.match(pinned, /disabled=""[^>]*aria-label="Check for updates for review"/);
-  assert.match(pinned, /disabled=""[^>]*aria-label="Roll back review/);
+  assert.doesNotMatch(pinned, /disabled=""[^>]*aria-label="Roll back review/);
   assert.match(pinned, /aria-label="Unpin review"[^>]*>Unpin/);
 });
 
@@ -157,6 +157,14 @@ test('checking for a skill update shows every removed file without executing the
   assert.match(html, /notes\/obsolete\.md/);
   assert.match(html, />Approve update<\/button>/);
   assert.match(html, />Cancel<\/button>/);
+
+  const rollback = { ...plan, action: 'rollback' as const };
+  globalThis.fetch = async url => {
+    assert.ok(String(url).endsWith('/plan'), 'Rollback must not execute before file-removal approval.');
+    return Response.json(rollback);
+  };
+  assert.deepEqual((await executeInstallerAction({ action: 'rollback', componentId: 'review' })).approval, rollback);
+  assert.match(renderToStaticMarkup(<UpdateApproval plan={rollback} disabled={false} onApprove={() => {}} onCancel={() => {}} />), />Approve rollback<\/button>/);
 });
 
 test('explicit installer actions execute only the returned plan ID and surface typed conflicts', async t => {

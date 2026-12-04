@@ -63,7 +63,7 @@ export function installationState(item: ManageableItem) {
   return receipts.some(receipt => receipt.status === 'enabled') ? 'enabled' : 'disabled';
 }
 
-type UpdatePlan = { id: string; componentName: string; currentVersion: string; version: string; removedFiles?: string[] };
+type UpdatePlan = { id: string; action?: 'update' | 'rollback'; componentName: string; currentVersion: string; version: string; removedFiles?: string[] };
 type InstallerResult = { approval?: UpdatePlan; message?: string; warnings?: string[] };
 
 async function postInstaller(route: string, value: Record<string, unknown>) {
@@ -76,19 +76,21 @@ async function postInstaller(route: string, value: Record<string, unknown>) {
 export async function executeInstallerAction(body: Record<string, unknown>): Promise<InstallerResult> {
   const plan = await postInstaller('plan', body);
   if (body.action === 'update') return plan.componentName ? { approval: plan } : { message: 'Already up to date.' };
+  if (body.action === 'rollback' && plan.removedFiles?.length) return { approval: plan };
   return postInstaller('execute', { planId: plan.id });
 }
 
 export function UpdateApproval({ plan, disabled, onApprove, onCancel }: { plan: UpdatePlan; disabled: boolean; onApprove: () => void; onCancel: () => void }) {
-  return <section className="update-approval" aria-label={`Review update for ${plan.componentName}`}>
-    <strong>Update {plan.componentName}</strong>
+  const rollback = plan.action === 'rollback';
+  return <section className="update-approval" aria-label={`Review ${rollback ? 'rollback' : 'update'} for ${plan.componentName}`}>
+    <strong>{rollback ? 'Roll back' : 'Update'} {plan.componentName}</strong>
     <p><code>{displayVersion(plan.currentVersion)}</code> to <code>{displayVersion(plan.version)}</code></p>
     {Boolean(plan.removedFiles?.length) && <>
-      <p>Files that will no longer be available in the updated skill:</p>
+      <p>Files that will no longer be available in the active skill:</p>
       <ul aria-label="Files to remove">{plan.removedFiles?.map(file => <li key={file}><code>{file}</code></li>)}</ul>
     </>}
     <div className="flex flex-wrap gap-2">
-      <button type="button" disabled={disabled} className="rt-button rt-primary" onClick={onApprove}>Approve update</button>
+      <button type="button" disabled={disabled} className="rt-button rt-primary" onClick={onApprove}>Approve {rollback ? 'rollback' : 'update'}</button>
       <button type="button" disabled={disabled} className="rt-button" onClick={onCancel}>Cancel</button>
     </div>
   </section>;
@@ -137,7 +139,7 @@ export function InstallerControls({ item, onChanged, onInstall, installDisabled 
       {pinned && <span className="text-xs">Pinned</span>}
       <button type="button" className="rt-button" disabled={disabled || pinned}
         aria-label={`Check for updates for ${receipt.name}`} onClick={() => change('update')}>Check for updates</button>
-      {receipt.previous && <button type="button" className="rt-button" disabled={disabled || pinned}
+      {receipt.previous && <button type="button" className="rt-button" disabled={disabled}
         aria-label={`Roll back ${receipt.name} to ${displayVersion(receipt.previous.version)}`} onClick={() => change('rollback')}>Rollback</button>}
       <button type="button" className="rt-button" disabled={disabled}
         aria-label={`${pinned ? 'Unpin' : 'Pin'} ${receipt.name}`} onClick={() => change(pinned ? 'unpin' : 'pin')}>{pinned ? 'Unpin' : 'Pin'}</button>

@@ -532,5 +532,9 @@ export function attachApi(app, {
     catch (error) { res.status(500).json({ error: error.message }); }
     finally { initializingCatalog = false; }
   });
-  return async () => {};
+  const cleanup = exclusive(installer.retryCleanup);
+  const cleanupTimer = setInterval(() => {
+    if (!busy && !initializingCatalog) void cleanup().catch(error => console.error(`Store cleanup failed: ${error.message}`));
+  }, 60_000).unref();
+  return async () => { clearInterval(cleanupTimer); };
 }
