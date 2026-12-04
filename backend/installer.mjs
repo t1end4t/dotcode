@@ -117,12 +117,10 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
       const target = receipt.activations[agent].path;
       await checkParents(target);
       const info = await optionalStat(target);
+      if (installingReceipts?.some(item => kinds.get(item.kind).activationKeys.some(key => item.activations[key].path === target))) conflict(target);
       if (info && installingReceipts) {
-        if (!installingReceipts.some(item => kinds.get(item.kind).activationKeys.some(key => item.activations[key].path === target))) {
-          const label = fromNix(await resolved(target)) ? 'Nix-managed' : 'Unmanaged';
-          throw new InstallerError('CONFLICT', `${label} ${receipt.kind} ${receipt.name} at ${target} blocks this install. Resolve the conflict yourself first; DotCode will not change it.`);
-        }
-        conflict(target);
+        const label = fromNix(await resolved(target)) ? 'Nix-managed' : 'Unmanaged';
+        throw new InstallerError('CONFLICT', `${label} ${receipt.kind} ${receipt.name} at ${target} blocks this install. Resolve the conflict yourself first; DotCode will not change it.`);
       }
       if (info && !await kind.ownsActivation(receipt, target, info)) conflict(target);
       result[agent] = { path: target, enabled: Boolean(info) };
@@ -313,7 +311,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
   function planStatus(id) {
     const record = planRecord(id);
     if (!record) throw new InstallerError('NOT_FOUND', 'Plan not found.');
-    return { ...record.public };
+    return structuredClone(record.public);
   }
   function listPlans() {
     return [...plans.keys()].map(planStatus).filter(plan => plan.status === 'pending' && plan.source === 'mcp');
@@ -328,52 +326,88 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
   async function plan(body, detection, origin = 'ui', pinDetection = false, signal) {
     signal?.throwIfAborted();
     if (!body || !['install', 'enable', 'disable', 'uninstall'].includes(body.action)) throw new InstallerError('INVALID_INPUT', 'Invalid installer action.');
-    // MCP proposes either a skill directory or a detected CLI Recipe, never both.
-    if (origin === 'mcp' && (body.action !== 'install' || (body.recipe === undefined ? typeof body.subpath !== 'string'
-      : !['mise', 'nix'].includes(body.recipe?.backend) || body.subpath !== undefined))) {
-      throw new InstallerError('INVALID_INPUT', 'Choose a skill directory or a detected CLI Recipe for an install Plan.');
-    }
-    const saved = await state();
-    let receipt, kind, activationKey;
-    if (body.action === 'install') {
-      const value = source(body);
-      const backend = body.recipe ? body.recipe.backend : 'files';
-      kind = kinds.get(legacyInstallKinds.get(backend));
-      if (!kind) throw new InstallerError('INVALID_INPUT', 'Unsupported Backend.');
+    const { action, githubUrl, subpath, subpaths, recipe, ref } = body;
+    const installing = action === 'install';
+    let selections = [body];
+    if (origin === 'mcp') {
+      const paths = subpaths ?? (subpath === undefined ? [] : [subpath]);
+      // ponytail: bound one approval to 20 skills and one CLI; expand only when larger batches are needed.
+      if (!installing || (subpaths !== undefined && (subpath !== undefined || !Array.isArray(subpaths) || !subpaths.length)) ||
+          paths.length > 20 || paths.some(path => typeof path !== 'string') || new Set(paths).size !== paths.length ||
+          (recipe === undefined ? !paths.length : !['mise', 'nix'].includes(recipe?.backend) || subpath !== undefined)) {
+        throw new InstallerError('INVALID_INPUT', 'Choose distinct skill directories and/or a detected CLI Recipe for an install Plan.');
+      }
       if (pinDetection) {
         requirePinnedDetection(detection);
-        if (value.ref !== 'HEAD') throw new InstallerError('INVALID_INPUT', 'Use the selected Card’s detected commit.');
+        if (paths.some(path => !detection.skillPaths.includes(path))) {
+          throw new InstallerError('INVALID_INPUT', 'Select skill directories from the current Detector result.');
+        }
       }
-      receipt = await kind.planInstall({ value, recipe: body.recipe, detection, receipts: saved.receipts, pinDetection, signal });
-      signal?.throwIfAborted();
-      await checkUnmanagedInstall(value, receipt.kind, saved.receipts, receipt.id);
-    } else {
-      receipt = saved.receipts.find(receipt => receipt.id === body.componentId);
-      if (receipt) {
-        kind = kinds.get(receipt.kind);
-        if (body.action !== 'uninstall') activationKey = kind.activationKey(body.agent);
-      }
-      if (!receipt || (body.action !== 'uninstall' && !activationKey)) throw new InstallerError('INVALID_INPUT', 'Choose an installed Component and agent.');
+      selections = paths.map(subpath => ({ githubUrl, ref, subpath }));
+      if (recipe !== undefined) selections.push({ githubUrl, ref, recipe });
+    } else if (subpaths !== undefined) {
+      throw new InstallerError('INVALID_INPUT', 'Multiple skills require an MCP install Plan.');
     }
-    const current = await activations(receipt, kind, body.action === 'install' ? saved.receipts : undefined);
-    if (body.action === 'install' && receipt.kind === 'cli') await checkCliShadow(receipt, saved.receipts);
-    await checkStore(receipt, kind, body.action === 'install');
+    const saved = await state();
+    const entries = [];
+    const targets = new Set();
+    for (const selection of selections) {
+      signal?.throwIfAborted();
+      let receipt, kind, activationKey, current;
+      if (installing) {
+        const value = source(selection);
+        kind = kinds.get(legacyInstallKinds.get(selection.recipe ? selection.recipe.backend : 'files'));
+        if (!kind) throw new InstallerError('INVALID_INPUT', 'Unsupported Backend.');
+        if (pinDetection && value.ref !== 'HEAD') throw new InstallerError('INVALID_INPUT', 'Use the selected Card’s detected commit.');
+        receipt = await kind.planInstall({ value, recipe: selection.recipe, detection, receipts: saved.receipts, pinDetection, signal });
+        for (const { path: target } of Object.values(receipt.activations)) {
+          if (targets.has(target)) throw new InstallerError('CONFLICT', `Selected Components share an Activation path: ${target}`);
+          targets.add(target);
+        }
+        current = await checkInstall(receipt, kind, saved.receipts);
+      } else {
+        receipt = saved.receipts.find(receipt => receipt.id === body.componentId);
+        if (receipt) {
+          kind = kinds.get(receipt.kind);
+          if (action !== 'uninstall') activationKey = kind.activationKey(body.agent);
+        }
+        if (!receipt || (action !== 'uninstall' && !activationKey)) throw new InstallerError('INVALID_INPUT', 'Choose an installed Component and agent.');
+        current = await activations(receipt, kind);
+        await checkStore(receipt, kind);
+      }
+      entries.push({ receipt, activationKey, current });
+    }
     signal?.throwIfAborted();
+    const components = entries.map(({ receipt }) => ({ componentId: receipt.id, version: receipt.version,
+      description: origin === 'mcp' ? describeInstall(receipt) : `${action} ${receipt.name}` }));
     const id = randomUUID();
-    const { githubUrl, subpath, type, attribute } = receipt.recipe.source;
-    const description = origin !== 'mcp' ? `${body.action} ${receipt.name}`
-      : receipt.recipe.backend === 'mise'
-        ? `Install ${receipt.name} ${receipt.version} via mise (${type}:${receipt.recipe.source.package}) from ${githubUrl}${receipt.recipe.requirements.length ? ` (${receipt.recipe.requirements.join(', ')} via Nix)` : ''}.`
-      : receipt.kind === 'cli' ? `Install CLI ${receipt.name} from ${type === 'flake' ? `the ${githubUrl} flake` : `nixpkgs#${attribute}`} as ${receipt.activations.cli.path}.`
-      : `Install ${receipt.name} from ${githubUrl} (${subpath || 'repository root'}) for Codex and Claude.`;
-    const proposal = { id, link: `/#plan-${id}`, source: origin, status: 'pending', action: body.action, description,
-      componentId: receipt.id, version: receipt.version, expiresAt: now() + planLifetime[origin] };
+    const proposal = { id, link: `/#plan-${id}`, source: origin, status: 'pending', action,
+      ...(components.length === 1 ? components[0] : { components, description: components.map(component => component.description).join(' ') }),
+      expiresAt: now() + planLifetime[origin] };
     // ponytail: keep recent statuses in memory; add persistence only if Plans must survive restarts.
     for (const [key, record] of plans) {
       if (record.public.status !== 'running' && record.public.expiresAt + planLifetime.mcp < now()) plans.delete(key);
     }
-    plans.set(id, { public: proposal, receipt, activationKey, raw: saved.raw, current });
-    return { ...proposal };
+    plans.set(id, { public: proposal, entries, raw: saved.raw });
+    return planStatus(id);
+  }
+
+  function describeInstall(receipt) {
+    const { githubUrl, subpath, type, attribute, package: packageName } = receipt.recipe.source;
+    if (receipt.recipe.backend === 'mise') {
+      const { requirements } = receipt.recipe;
+      return `Install ${receipt.name} ${receipt.version} via mise (${type}:${packageName}) from ${githubUrl}${requirements.length ? ` (${requirements.join(', ')} via Nix)` : ''}.`;
+    }
+    if (receipt.kind === 'cli') return `Install CLI ${receipt.name} from ${type === 'flake' ? `the ${githubUrl} flake` : `nixpkgs#${attribute}`} as ${receipt.activations.cli.path}.`;
+    return `Install ${receipt.name} from ${githubUrl} (${subpath || 'repository root'}) for Codex and Claude.`;
+  }
+
+  async function checkInstall(receipt, kind, receipts) {
+    await checkUnmanagedInstall(receipt.recipe.source, receipt.kind, receipts, receipt.id);
+    const current = await activations(receipt, kind, receipts);
+    if (receipt.kind === 'cli') await checkCliShadow(receipt, receipts);
+    await checkStore(receipt, kind, true);
+    return current;
   }
 
   async function checkStore(receipt, kind, installing = false) {
@@ -413,72 +447,83 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
   }
 
   async function applyPlan(approved) {
-    const { receipt, activationKey } = approved;
+    const { entries, public: { action } } = approved;
+    const saved = await state();
+    if (saved.raw !== approved.raw) throw new InstallerError('CONFLICT', 'Receipts changed. Create a new plan.');
+    for (const { receipt, current } of entries) {
+      const kind = kinds.get(receipt.kind);
+      const latest = action === 'install' ? await checkInstall(receipt, kind, saved.receipts) : await activations(receipt, kind);
+      if (!isDeepStrictEqual(latest, current)) throw new InstallerError('CONFLICT', 'Activations changed. Create a new plan.');
+    }
+    if (action === 'install') await installComponents(entries, saved);
+    else await manageComponent(entries[0], action, saved.receipts);
+    return { ok: true };
+  }
+
+  async function manageComponent({ receipt, activationKey, current }, action, receipts) {
     const kind = kinds.get(receipt.kind);
-    const created = [];
-    let installed = false;
+    await checkStore(receipt, kind);
+    if (action === 'uninstall') {
+      const quarantine = receipt.storePath + '.remove-' + randomUUID();
+      await rename(receipt.storePath, quarantine);
+      const removed = [];
+      try {
+        for (const agent of kind.activationKeys) if (current[agent].enabled) {
+          await unlink(current[agent].path);
+          removed.push(current[agent].path);
+        }
+        await save(receipts.filter(item => item.id !== receipt.id));
+      } catch (error) {
+        await rename(quarantine, receipt.storePath);
+        for (const target of removed) await createActivation(receipt, kind, target);
+        throw error;
+      }
+      await removeStore(receipt, kind, quarantine);
+      return;
+    }
+    const target = current[activationKey].path;
+    const enabled = action === 'enable';
+    if (enabled === current[activationKey].enabled) return;
+    if (enabled) await createActivation(receipt, kind, target);
+    else await unlink(target);
     try {
-      const saved = await state();
-      if (saved.raw !== approved.raw) throw new InstallerError('CONFLICT', 'Receipts changed. Create a new plan.');
-      const current = await activations(receipt, kind, approved.public.action === 'install' ? saved.receipts : undefined);
-      if (JSON.stringify(current) !== JSON.stringify(approved.current)) throw new InstallerError('CONFLICT', 'Activations changed. Create a new plan.');
-      if (approved.public.action !== 'install') {
-        await checkStore(receipt, kind);
-        if (approved.public.action === 'uninstall') {
-          const quarantine = receipt.storePath + '.remove-' + randomUUID();
-          await rename(receipt.storePath, quarantine);
-          const removed = [];
-          try {
-            for (const agent of kind.activationKeys) if (current[agent].enabled) {
-              await unlink(current[agent].path);
-              removed.push(current[agent].path);
-            }
-            await save(saved.receipts.filter(item => item.id !== receipt.id));
-          } catch (error) {
-            await rename(quarantine, receipt.storePath);
-            for (const target of removed) await createActivation(receipt, kind, target);
-            throw error;
-          }
-          await removeStore(receipt, kind, quarantine);
-          return { ok: true };
-        }
-        const target = current[activationKey].path;
-        const enabled = approved.public.action === 'enable';
-        if (enabled !== current[activationKey].enabled) {
-          if (enabled) {
-            await createActivation(receipt, kind, target);
-          } else await unlink(target);
-          try {
-            receipt.activations = { ...current, [activationKey]: { path: target, enabled } };
-            await save(saved.receipts.map(item => item.id === receipt.id ? receipt : item));
-          } catch (error) {
-            if (enabled) await unlink(target);
-            else await createActivation(receipt, kind, target);
-            throw error;
-          }
-        }
-        return { ok: true };
-      }
-      await checkUnmanagedInstall(receipt.recipe.source, receipt.kind, saved.receipts, receipt.id);
-      if (receipt.kind === 'cli') await checkCliShadow(receipt, saved.receipts);
-      await checkStore(receipt, kind, true);
-      await kind.installStore(receipt);
-      installed = true;
-      await activations(receipt, kind, saved.receipts);
-      for (const agent of kind.activationKeys) {
-        const target = receipt.activations[agent].path;
-        await createActivation(receipt, kind, target);
-        created.push(target);
-        receipt.activations[agent].enabled = true;
-      }
-      await save([...saved.receipts, receipt]);
-      return { ok: true };
+      receipt.activations = { ...current, [activationKey]: { path: target, enabled } };
+      await save(receipts.map(item => item.id === receipt.id ? receipt : item));
     } catch (error) {
-      for (const target of created) {
-        const info = await optionalStat(target);
-        if (info && await kind.ownsActivation(receipt, target, info)) await unlink(target);
+      if (enabled) await unlink(target);
+      else await createActivation(receipt, kind, target);
+      throw error;
+    }
+  }
+
+  async function installComponents(entries, saved) {
+    const installed = [];
+    try {
+      for (const { receipt } of entries) {
+        const kind = kinds.get(receipt.kind);
+        await checkStore(receipt, kind, true);
+        await kind.installStore(receipt);
+        const created = [];
+        installed.push({ receipt, kind, created });
+        await activations(receipt, kind, saved.receipts);
+        for (const agent of kind.activationKeys) {
+          const target = receipt.activations[agent].path;
+          await createActivation(receipt, kind, target);
+          created.push(target);
+          receipt.activations[agent].enabled = true;
+        }
       }
-      if (installed) await removeStore(receipt, kind);
+      const { raw } = await state();
+      if (raw !== saved.raw) throw new InstallerError('CONFLICT', 'Receipts changed. Create a new plan.');
+      await save([...saved.receipts, ...entries.map(({ receipt }) => receipt)]);
+    } catch (error) {
+      for (const { receipt, kind, created } of installed.reverse()) {
+        for (const target of created) {
+          const info = await optionalStat(target);
+          if (info && await kind.ownsActivation(receipt, target, info)) await unlink(target);
+        }
+        await removeStore(receipt, kind);
+      }
       throw error;
     }
   }

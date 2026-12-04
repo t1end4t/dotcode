@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { createServer as createTcpServer } from 'node:net';
@@ -8,6 +8,7 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { promisify } from 'node:util';
 import { Codex } from '@openai/codex-sdk';
 import express from 'express';
 import { attachApi } from '../backend/api.mjs';
@@ -601,6 +602,116 @@ test('an unclear Install asks with choices, and the answer finalizes a Plan in t
   assert.equal(turns[1].message, 'Review');
   assert.equal(turns[1].history.at(-1).text, 'Which skill do you need?');
   await assert.rejects(stat(path.join(directory, 'store')), { code: 'ENOENT' });
+});
+
+test('a two-skill Card lets chat propose one or both skills in one Plan without Nix', async t => {
+  const demo = await mkdtemp(path.join(tmpdir(), 'dotcode-two-skills-'));
+  t.after(() => rm(demo, { recursive: true, force: true }));
+  const command = promisify(execFile);
+  const git = args => command('git', args, { cwd: demo });
+  const skillPaths = ['skills/review', 'skills/lint'];
+  await git(['init']);
+  for (const subpath of skillPaths) {
+    await mkdir(path.join(demo, subpath), { recursive: true });
+    await writeFile(path.join(demo, subpath, 'SKILL.md'), `# ${subpath}\n`);
+  }
+  await git(['add', '.']);
+  await git(['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-m', 'Two demo skills']);
+  const commit = (await git(['rev-parse', 'HEAD'])).stdout.trim();
+  const card = { id: 'example--tool', name: 'Tool', repo: 'example/tool', githubUrl, category: 'Skills', categoryLabel: 'Skills',
+    description: '', primaryLanguage: 'Markdown', tags: [], defaultInstallCommand: '', customCommand: '', customNotes: '',
+    detection: { source: 'github-detector', checkedAt: new Date().toISOString(), commit, badges: ['Skill'], skillPaths, nixpkgsCli: false } };
+  const choices = [{ label: 'Review only', description: 'Install Review.' }, { label: 'Lint only', description: 'Install Lint.' },
+    { label: 'Both skills', description: 'Install Review and Lint.' }];
+  let failLintCheckout = false;
+  const { directory, origin, post, assistantToken } = await serve(t, ({ config, env }) => ({ startThread: () => ({ run: async input => {
+    const { message } = JSON.parse(input);
+    if (message === 'Install Tool.') return { finalResponse: JSON.stringify({ reply: 'Which skills?', choices }) };
+    const selections = { 'Review only': ['skills/review'], 'Both skills': skillPaths,
+      'Duplicate review': ['skills/review', 'skills/review'], 'Unknown skill': ['skills/review', 'skills/missing'] };
+    const { result } = await (await fetch(config.mcp_servers.dotcode.url, { method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${env.DOTCODE_MCP_TOKEN}` },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'plan', arguments: {
+        action: 'install', githubUrl, subpaths: selections[message],
+      } } }),
+    })).json();
+    return { finalResponse: result.isError ? result.content[0].text : 'Plan ready for approval.' };
+  } }) }), '127.0.0.1', {
+    home: path.join(demo, 'user-home'),
+    run: (program, args, options) => {
+      assert.equal(program, 'git', 'Skill planning and installation do not need Nix');
+      if (failLintCheckout && args.includes('/skills/lint/')) throw new Error('Lint checkout failed');
+      return command(program, args.includes('remote') ? [...args.slice(0, -1), demo] : args, options);
+    },
+  });
+  await writeFile(path.join(directory, 'catalog.json'), JSON.stringify([card]));
+  const chat = async message => {
+    const response = await post({ message, installCardId: card.id });
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  const installer = `${origin}/api/installer`;
+  const send = async (route, body, status = 200) => {
+    const response = await fetch(`${installer}/${route}`, { method: 'POST', headers: {
+      'content-type': 'application/json', authorization: `Bearer ${await assistantToken()}`,
+    }, body: JSON.stringify(body) });
+    assert.equal(response.status, status, await response.clone().text());
+    return response.json();
+  };
+  const receipts = async () => (await (await fetch(installer)).json()).receipts;
+  assert.deepEqual(await chat('Install Tool.'), { reply: 'Which skills?', choices, plans: [] });
+  const single = await chat('Review only');
+  assert.equal(single.plans.length, 1, single.reply);
+  assert.match(single.plans[0].description, /skills\/review/);
+  assert.doesNotMatch(single.plans[0].description, /\blint\b/);
+  await send('approve', { planId: single.plans[0].id });
+  const onlyReview = await receipts();
+  assert.deepEqual(onlyReview.map(receipt => receipt.name), ['review']);
+  await send('execute', { planId: (await send('plan', { action: 'uninstall', componentId: onlyReview[0].id })).id });
+  for (const answer of ['Duplicate review', 'Unknown skill']) {
+    const rejected = await chat(answer);
+    assert.match(rejected.reply, /INVALID_INPUT/);
+    assert.deepEqual(rejected.plans, []);
+  }
+  const both = await chat('Both skills');
+  assert.equal(both.plans.length, 1, both.reply);
+  assert.match(both.plans[0].description, /skills\/review/);
+  assert.match(both.plans[0].description, /skills\/lint/);
+  assert.deepEqual(await receipts(), []);
+  failLintCheckout = true;
+  assert.match((await send('approve', { planId: both.plans[0].id }, 400)).error, /Lint checkout failed/);
+  assert.deepEqual(await receipts(), []);
+  await assert.rejects(stat(path.join(demo, 'user-home/.agents/skills/review')), { code: 'ENOENT' });
+  failLintCheckout = false;
+  // Retrying the same selection also proves no Store path or Activation was left behind.
+  const retry = await chat('Both skills');
+  assert.equal(retry.plans.length, 1, retry.reply);
+  await send('approve', { planId: retry.plans[0].id });
+  const installed = await receipts();
+  assert.deepEqual(installed.map(receipt => receipt.name).sort(), ['lint', 'review']);
+  const review = installed.find(receipt => receipt.name === 'review');
+  const lint = installed.find(receipt => receipt.name === 'lint');
+  assert.notEqual(review.id, lint.id);
+  assert.notEqual(review.storePath, lint.storePath);
+  for (const receipt of installed) {
+    assert.equal(receipt.version, commit);
+    assert.equal(receipt.status, 'enabled');
+    assert.equal(await readFile(path.join(receipt.activations.codex.path, 'SKILL.md'), 'utf8'), `# skills/${receipt.name}\n`);
+  }
+  const manageReview = async (action, agent) => {
+    const plan = await send('plan', { action, componentId: review.id, agent });
+    await send('execute', { planId: plan.id });
+    const current = await receipts();
+    assert.deepEqual(current.find(receipt => receipt.id === lint.id), lint);
+    return current.find(receipt => receipt.id === review.id);
+  };
+  const disabled = await manageReview('disable', 'codex');
+  assert.equal(disabled.activations.codex.enabled, false);
+  assert.equal(disabled.activations.claude.enabled, true);
+  assert.equal((await manageReview('enable', 'codex')).activations.codex.enabled, true);
+  assert.equal(await manageReview('uninstall'), undefined);
+  assert.deepEqual(await receipts(), [lint]);
+  assert.deepEqual((await (await fetch(origin + '/api/catalog')).json()).items, [card]);
 });
 
 test('an external MCP Plan saves the refreshed Detector result and links to the running UI', async t => {
