@@ -1,26 +1,26 @@
-# Mọi Component đều theo mô hình Store → Activation → Receipt
+# Every Component follows the Store, Activation, and Receipt model
 
-Mọi Kind (`cli`, `desktop-app`, `skill`, `mcp`, `plugin`, `subagent`, `service`) đều dùng chung một mô hình, học từ skills-manager (xem `docs/research/skills-manager.md`):
+All Kinds (`cli`, `desktop-app`, `skill`, `mcp`, `plugin`, `subagent`, `service`) share the same model, adapted from skills-manager (see `docs/research/skills-manager.md`):
 
-- Bản cài nằm trong Store, mỗi phiên bản ở một chỗ riêng.
-- dotcode tạo Activation để đưa bản cài ra chỗ dùng.
-- Receipt ghi lại cả hai.
+- Installations live in the Store, with a separate location for each version.
+- DotCode creates Activation to make an installation available for use.
+- The Receipt records both.
 
-Installer thực thi các thao tác trên Component bằng code cố định. AI chọn cách cài và đề xuất Plan (ADR 0003), nhưng không tự thực thi:
+The installer performs Component operations using predefined code. AI chooses how to install and proposes a Plan (ADR 0003), but does not execute it:
 
-| Thao tác | Cách làm |
+| Operation | How it works |
 |---|---|
-| Enable / disable | Tạo / gỡ Activation |
-| Update | Cài bản mới bên cạnh bản cũ, verify, rồi chuyển Activation; giữ 1 bản trước để rollback |
-| Uninstall | Gỡ Activation, xoá Store, xoá Receipt |
+| Enable / disable | Create / remove Activation |
+| Update | Install the new version alongside the old one, verify it, then switch Activation. Keep one previous version for rollback |
+| Uninstall | Remove Activation, delete the Store installation, and delete the Receipt |
 
-Không có trạng thái "trial" riêng: cài chính là thử. Vì vậy uninstall phải sạch.
+There is no separate “trial” state: installing is how the user tries a Component. Uninstall must therefore remove it cleanly.
 
-## Hệ quả
+## Consequences
 
-- **Ghi ra ngoài workspace.** Activation được ghi vào một số đích cố định ở mức user: `~/.local/bin` (hoặc `~/.dotcode/bin` nếu `~/.local/bin` không có trong PATH), `~/.local/share/applications`, thư mục skill của agent, và config MCP. Policy cũ chỉ cho ghi trong workspace, policy này mở rộng hơn. Vẫn không dùng sudo và không sửa cấu hình NixOS hay Home Manager.
-- **Chỉ gỡ thứ chắc chắn là của dotcode.** Kiểm tra bằng `lstat`: chỉ gỡ symlink trỏ vào Store, hoặc wrapper có dòng `# managed-by: dotcode`. Thư mục thật thì không bao giờ xoá đệ quy.
-- **CLI dùng wrapper thay vì symlink.** Wrapper thêm các Requirement vào PATH rồi gọi thẳng binary trong Store. Binary bị link động trên NixOS thì chạy qua `nix-alien`.
-- **Uninstall không xoá dữ liệu và config của app.** Chỉ xoá khi user tích chọn trên danh sách đường dẫn cụ thể.
-- **Khi update skill,** file nào có ở bản cũ mà bản mới không có thì phải liệt kê cho user duyệt trước khi thay.
-- **`service` cũng theo mô hình này** (ADR 0004): Activation là một unit `systemd --user`. Luồng Runtime cũ đã bị xoá.
+- **Writes outside the workspace.** Activation is written to a fixed set of user-level destinations: `~/.local/bin` (or `~/.dotcode/bin` if `~/.local/bin` is not on PATH), `~/.local/share/applications`, the agent’s skill directory, and MCP configuration. The old policy allowed writes only inside the workspace; this policy expands that scope. DotCode still does not use sudo or edit NixOS or Home Manager configuration.
+- **Remove only what is known to belong to DotCode.** Check with `lstat`: remove only symlinks pointing into the Store or wrappers containing `# managed-by: dotcode`. Never recursively delete an actual directory.
+- **CLIs use wrappers instead of symlinks.** The wrapper adds Requirements to PATH and calls the binary directly in the Store. On NixOS, dynamically linked binaries run through `nix-alien`.
+- **Uninstall preserves app data and configuration.** Delete them only when the user selects specific paths from a list.
+- **When updating a skill,** list any files present in the old version but absent from the new one so the user can approve the replacement.
+- **`service` follows the same model** (ADR 0004): Activation is a `systemd --user` unit. The old Runtime flow has been removed.

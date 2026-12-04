@@ -1,114 +1,114 @@
-# Bài học từ xingkongliang/skills-manager
+# Lessons from xingkongliang/skills-manager
 
-Nguồn: https://github.com/xingkongliang/skills-manager, commit `f374817` (2026-11-14).
-Đã đọc cả code Rust trong `src-tauri/src/core`, không chỉ README.
+Source: https://github.com/xingkongliang/skills-manager, commit `f374817` (2026-11-14).
+The Rust code in `src-tauri/src/core` was also reviewed, not just the README.
 
-Trạng thái: ghi chú nghiên cứu. Các quyết định đã chốt nằm ở ADR 0001–0003 và có hiệu lực cao hơn file này. Phần "Mở rộng cho dotcode" bên dưới đã bị ADR 0002 thay thế. File được giữ lại vì có các chi tiết triển khai mà ADR không ghi: quy tắc ownership, update an toàn, content hash.
+Status: research notes. Decisions are recorded in ADRs 0001–0003 and take precedence over this file. The "Extending this to DotCode" section below has been superseded by ADR 0002. This file is retained for implementation details not covered by the ADRs: ownership rules, safe updates, and content hashes.
 
-## Vì sao update, disable/enable, uninstall lại dễ
+## Why update, disable/enable, and uninstall are easy
 
-Họ tách việc **cài skill** khỏi việc **bật skill cho agent**:
+They separate **installing a skill** from **enabling a skill for an agent**:
 
 ```
-~/.skills-manager/skills/<name>/      ← library: mỗi skill chỉ có 1 bản thật
-~/.claude/skills/<name>  → symlink    ← deployment: link tới library
+~/.skills-manager/skills/<name>/      ← library: one actual copy of each skill
+~/.claude/skills/<name>  → symlink    ← deployment: link to the library
 ~/.codex/skills/<name>   → symlink
 ```
 
-Có 2 bảng ghi (`core/migrations.rs:72-106`):
+There are two record tables (`core/migrations.rs:72-106`):
 
-- **`skills`**: skill đến từ đâu và đang ở phiên bản nào. Gồm `source_type` (git, skillssh, local, zip), `source_ref`, `source_subpath`, `source_branch`, `source_revision` (commit đang cài), `remote_revision`, `content_hash`, `update_status`, `last_checked_at`, `last_check_error`.
-- **`skill_targets`**: skill đã được đặt vào đâu, cho agent nào. Gồm `tool`, `target_path`, `mode` (symlink hoặc copy), `source_hash`, `UNIQUE(skill_id, tool)`.
+- **`skills`**: where a skill comes from and which version is installed. Includes `source_type` (git, skillssh, local, zip), `source_ref`, `source_subpath`, `source_branch`, `source_revision` (installed commit), `remote_revision`, `content_hash`, `update_status`, `last_checked_at`, `last_check_error`.
+- **`skill_targets`**: where a skill has been placed and for which agent. Includes `tool`, `target_path`, `mode` (symlink or copy), `source_hash`, `UNIQUE(skill_id, tool)`.
 
-| Thao tác | Cách làm |
+| Operation | Approach |
 |---|---|
-| Enable cho agent | Tạo symlink và ghi 1 dòng vào `skill_targets` (`commands/sync.rs:300`) |
-| Disable | Xoá symlink. Bản trong library vẫn còn nên bật lại tức thì |
-| Update | Thay thư mục trong library. Mọi symlink tự thấy bản mới, chỉ các bản copy phải đồng bộ lại (`resync_copy_targets`) |
-| Uninstall | Gỡ các target đã ghi, xoá thư mục library, xoá record, ghi audit log (`commands/skills.rs:750`) |
-| Check update | Chỉ chạy `git ls-remote` rồi so commit với `source_revision`, không cần clone. Các skill cùng một repo lớn chỉ hỏi remote 1 lần (`check_all_skill_updates`) |
+| Enable for an agent | Create a symlink and add a row to `skill_targets` (`commands/sync.rs:300`) |
+| Disable | Delete the symlink. The copy in the library remains, so it can be enabled again immediately |
+| Update | Replace the directory in the library. All symlinks automatically see the new version; only copies need to be resynchronized (`resync_copy_targets`) |
+| Uninstall | Remove the recorded targets, delete the library directory and record, and write an audit log (`commands/skills.rs:750`) |
+| Check for updates | Run `git ls-remote` and compare the commit with `source_revision`; no clone is needed. Skills from the same large repo query the remote only once (`check_all_skill_updates`) |
 
-## Dotcode hiện tại (lúc ghi chú)
+## DotCode at the time of these notes
 
-- Skill được viết bằng form, rồi ghi thẳng file `workspace/.agents|.claude/skills/<name>/SKILL.md` (`runtime.mjs` `agentFiles`).
-- Disable nghĩa là **xoá file** và lưu một bản backup vào `runtime/backups/`. Bật lại thì phải viết lại nội dung.
-- Mỗi skill gắn với đúng một agent (id `agent:skill:name`). Muốn dùng cho cả Codex và Claude thì phải tạo 2 bản.
-- Skill bên thứ ba (`npx skills add …` trong `frontend/src/data/items.ts`) đi qua AI chat như một tool bình thường, với `install.sh`/`update.sh`. Cách này nặng và kết quả không ổn định cho thứ chỉ là một thư mục file.
-- Skill global (`~/.claude/skills`, `~/.agents/skills`, `~/.codex/skills`) chỉ hiển thị, không quản lý được (`installedSkills`).
+- A skill is written in a form, then saved directly to `workspace/.agents|.claude/skills/<name>/SKILL.md` (`runtime.mjs` `agentFiles`).
+- Disable means **deleting the file** and saving a backup in `runtime/backups/`. Enabling it again requires rewriting the content.
+- Each skill belongs to exactly one agent (ID `agent:skill:name`). Using it for both Codex and Claude requires two copies.
+- Third-party skills (`npx skills add …` in `frontend/src/data/items.ts`) go through AI chat like an ordinary tool, with `install.sh`/`update.sh`. This is heavyweight and produces inconsistent results for what is only a directory of files.
+- Global skills (`~/.claude/skills`, `~/.agents/skills`, `~/.codex/skills`) are displayed but cannot be managed (`installedSkills`).
 
-## Nên học gì, xếp theo giá trị
+## Lessons to adopt, ranked by value
 
-1. **Library + symlink deploy.** Đây là thay đổi cốt lõi. Lưu skill ở `DOTCODE_HOME/skills/<name>/` và symlink vào `workspace/.agents/skills/` hoặc `workspace/.claude/skills/`. Một skill dùng được cho cả hai agent, và disable chỉ là xoá link.
+1. **Library + symlink deployment.** This is the core change. Store skills in `DOTCODE_HOME/skills/<name>/` and symlink them into `workspace/.agents/skills/` or `workspace/.claude/skills/`. One skill can be used by both agents, and disabling it only removes the link.
 
-2. **Ghi lại nguồn gốc khi cài từ GitHub.** Lưu repo, subpath, branch, commit và content hash. Có mấy trường này thì update thành thao tác cố định do server chạy, không cần AI viết script. Cài skill cũng nên tách khỏi luồng lifecycle-scripts của tool.
+2. **Record provenance when installing from GitHub.** Save the repo, subpath, branch, commit, and content hash. With these fields, updating becomes a deterministic server operation, with no AI-generated script required. Skill installation should also be separated from the tool lifecycle-scripts flow.
 
-3. **Chỉ xoá thứ chắc chắn là của mình** (`core/sync_engine.rs:83-230`, `:475-530`).
-   - Kiểm tra loại target bằng `lstat` (không đi theo symlink). Các loại gồm: không có gì, link của mình, link lạ, thư mục thật, file thật.
-   - Quyền xoá được biểu diễn bằng `ReplacePolicy` (enum, không dùng bool), để mỗi chỗ gọi hàm phải nói rõ ý định.
-   - *"A row is a statement about the past, never proof that whatever is on disk is ours."* Record ghi `symlink` thì không được phép xoá một thư mục thật đã thay chỗ link đó.
-   - Hàm xoá phải đúng với loại đã kiểm tra: link thì `unlink`, không dùng `remove_dir_all`. Như vậy nếu đĩa thay đổi giữa lúc kiểm tra và lúc xoá thì thao tác báo lỗi chứ không xoá nhầm.
-   - Từ chối khi src và dst lồng nhau theo bất kỳ chiều nào.
-   - Với symlink: link trỏ vào library thì chắc chắn là của dotcode.
+3. **Delete only what is certainly ours** (`core/sync_engine.rs:83-230`, `:475-530`).
+   - Check the target type with `lstat` (without following symlinks). The possibilities are: absent, our link, an unknown link, a real directory, or a real file.
+   - Deletion permission is represented by `ReplacePolicy` (an enum, not a bool), so every caller must state its intent explicitly.
+   - *"A row is a statement about the past, never proof that whatever is on disk is ours."* A record saying `symlink` must not permit deletion of a real directory that has replaced that link.
+   - The deletion function must match the type checked: use `unlink` for a link, not `remove_dir_all`. If the disk changes between the check and deletion, the operation fails instead of deleting the wrong thing.
+   - Reject cases where src and dst are nested in either direction.
+   - For symlinks: a link pointing into the library is certainly DotCode's.
 
-4. **Update an toàn** (`core/removals.rs`, `update_git_skill_internal` trong `commands/skills.rs`).
-   - Giải nén bản mới vào một thư mục staging bên cạnh, rồi đổi chỗ bằng `rename`. Có guard dọn thư mục staging nếu thất bại.
-   - Trước khi đổi, liệt kê **những file đang có mà bản mới không có**. Đó có thể là file user hoặc chính skill đã ghi vào thư mục (issue #256: người dùng mất template). Thư mục bị bỏ hẳn được báo thành 1 dòng `dir/`.
-   - User phải duyệt đúng danh sách đó. Nếu danh sách đổi thì hỏi lại. Khi update hàng loạt thì skill đó được giữ lại (held back), không tự áp dụng.
-   - Cách này khớp với cơ chế plan/approve sẵn có của dotcode.
+4. **Safe updates** (`core/removals.rs`, `update_git_skill_internal` in `commands/skills.rs`).
+   - Extract the new version into a sibling staging directory, then swap it into place with `rename`. A guard cleans up the staging directory on failure.
+   - Before swapping, list **existing files that are absent from the new version**. These may be files written into the directory by the user or the skill itself (issue #256: a user lost a template). An entirely removed directory is reported as one `dir/` line.
+   - The user must approve that exact list. If the list changes, ask again. During bulk updates, that skill is held back rather than updated automatically.
+   - This fits DotCode's existing Plan/approval mechanism.
 
-5. **Các chi tiết nhỏ**
-   - Chỉ coi một thư mục là skill khi có `SKILL.md` (chấp nhận `skill.md` cho bản cũ), không dùng `README.md` hay `CLAUDE.md` (`docs/skill-format-detection-spec.md`).
-   - Khi tính content hash, bỏ qua `__pycache__`, `*.pyc`, `.DS_Store`, nếu không thì bản copy sẽ luôn bị coi là đã sửa (`core/content_hash.rs`).
-   - Giải nén zip an toàn, chống zip-slip. Archive phải chứa đúng 1 skill (`core/installer.rs`).
-   - Không giữ lock trong lúc gọi mạng: resolve remote trước, lấy lock sau.
+5. **Small details**
+   - Treat a directory as a skill only if it contains `SKILL.md` (accept `skill.md` for older versions), not `README.md` or `CLAUDE.md` (`docs/skill-format-detection-spec.md`).
+   - Ignore `__pycache__`, `*.pyc`, `.DS_Store` when calculating the content hash; otherwise copies will always be considered modified (`core/content_hash.rs`).
+   - Extract zip files safely, preventing zip-slip. An archive must contain exactly one skill (`core/installer.rs`).
+   - Do not hold a lock during network calls: resolve the remote first, then acquire the lock.
 
-6. **Adopt.** Họ có lệnh `skills adopt <dir> --dry-run`, chuyển skill đang có vào library rồi thay bằng symlink. Dotcode có thể dùng cách này cho skill global đang chỉ đọc được. Cần quyết định chính sách, vì dotcode hiện chỉ cho phép thay đổi trong workspace.
+6. **Adopt.** Their `skills adopt <dir> --dry-run` command moves an existing skill into the library and replaces it with a symlink. DotCode could use this approach for global skills that are currently read-only. A policy decision is needed, because DotCode currently allows changes only within the workspace.
 
-7. **Để AI gọi lệnh thay vì tự ghi file.** Skill `manage-skills` cho phép agent điều khiển app qua CLI (`--json`, `--dry-run`, lỗi có kiểu như `TARGET_CONFLICT`), không ghi thẳng vào thư mục của agent. Áp vào dotcode: assistant gọi các thao tác cố định như install-from-repo, enable, disable, update, remove.
+7. **Let AI call commands instead of writing files itself.** The `manage-skills` skill lets an agent control the app through the CLI (`--json`, `--dry-run`, typed errors such as `TARGET_CONFLICT`), rather than writing directly into an agent's directory. Applied to DotCode: the assistant calls deterministic operations such as install-from-repo, enable, disable, update, and remove.
 
-## Không cần học
+## What not to adopt
 
-SQLite (state JSON hiện tại đủ dùng), engine merge và backup bằng git, hỗ trợ 56 agent, junction trên Windows. Presets có thể để sau.
+SQLite (the current JSON state is sufficient), the merge and Git backup engine, support for 56 agents, and Windows junctions. Presets can wait.
 
-## Mở rộng cho dotcode: không chỉ có skill
+## Extending this to DotCode: more than skills
 
-Dotcode quản lý nhiều kiểu item: skill, MCP, instruction, CLI tool, desktop app, service, tài liệu học. Phần đáng học không nằm ở skill. Đó là cách tổ chức có thể áp cho mọi thứ: **bản cài có phiên bản → bước kích hoạt (link) → bản ghi nguồn gốc**. Package manager nào cũng đã có sẵn mô hình này:
+DotCode manages many kinds of items: skills, MCP, instructions, CLI tools, desktop apps, services, and learning materials. The lesson is not specific to skills. It is an organizational pattern that can apply to everything: **versioned installation → Activation (link) → provenance record**. Package managers already have this model:
 
-| | Nơi chứa bản cài | Kích hoạt | Gỡ / rollback |
+| | Installation location | Activation | Removal / rollback |
 |---|---|---|---|
-| skills-manager | `~/.skills-manager/skills/<name>` | symlink vào thư mục agent | xoá link |
-| Nix | `/nix/store/<hash>-pkg` | profile / gc-root | xoá root, rollback generation |
-| Scoop (Windows) | `apps/<name>/<version>` | junction `current` + shim | `scoop reset`, uninstall |
-| Homebrew (macOS) | `Cellar/<name>/<version>` | symlink vào prefix | `brew unlink` / `switch` |
+| skills-manager | `~/.skills-manager/skills/<name>` | symlink into the agent directory | delete the link |
+| Nix | `/nix/store/<hash>-pkg` | profile / gc-root | remove the root, roll back the generation |
+| Scoop (Windows) | `apps/<name>/<version>` | `current` junction + shim | `scoop reset`, uninstall |
+| Homebrew (macOS) | `Cellar/<name>/<version>` | symlink into the prefix | `brew unlink` / `switch` |
 
-Dotcode không cần tự làm lại phần này. Việc của dotcode là đặt một hợp đồng chung lên trên các backend: install, update, uninstall, verify, cùng bản ghi nguồn gốc.
+DotCode does not need to reinvent this. Its role is to provide a common contract over the backends: install, update, uninstall, verify, and a provenance record.
 
-### Theo kiểu item
+### By item kind
 
-| Kiểu | Cách làm |
+| Kind | Approach |
 |---|---|
-| Skill, MCP, instruction | Chỉ là file. Dotcode tự quản lý bằng code cố định (library + symlink), không cần AI hay Nix |
-| CLI tool, desktop app | Cài qua backend, ưu tiên Nix |
-| Service | Như trên, thêm phần runtime (hiện là systemd user) |
-| Tài liệu học | Không cài, chỉ là card (cùng lắm là clone vào workspace để đọc) |
+| Skill, MCP, instruction | Just files. DotCode manages them with deterministic code (library + symlink), without AI or Nix |
+| CLI tool, desktop app | Install through a backend, preferring Nix |
+| Service | As above, with runtime support added (currently systemd user) |
+| Learning materials | Not installed; only a Card (at most, clone into the workspace for reading) |
 
-### Nix là backend ưu tiên, không phải mô hình trung tâm
+### Nix is the preferred backend, not the central model
 
-Nix chạy được trên NixOS, các distro Linux khác và macOS. Windows chỉ dùng được qua WSL.
+Nix runs on NixOS, other Linux distributions, and macOS. On Windows it only works through WSL.
 
-Thứ tự ưu tiên đề xuất:
+Proposed order of preference:
 
-1. Repo có sẵn `flake.nix`
-2. Gói trong nixpkgs
-3. Release binary đã ghim checksum (bọc bằng `buildFHSEnv` / `steam-run` nếu cần)
-4. Package manager của ngôn ngữ (`uvx`, `npx`, `cargo`)
-5. Cuối cùng mới tới derivation tự viết (AI rất dễ sai hash và dependency)
+1. Repo with an existing `flake.nix`
+2. Package in nixpkgs
+3. Release binary with a pinned checksum (wrap with `buildFHSEnv` / `steam-run` if needed)
+4. Language package manager (`uvx`, `npx`, `cargo`)
+5. Finally, a custom derivation (AI easily gets hashes and dependencies wrong)
 
-Để update tự kiểm tra được mà không cần hỏi AI, nên ghim revision (flake ref hoặc nixpkgs rev) trong bản ghi nguồn gốc.
+To check for updates automatically without asking AI, pin the revision (flake ref or nixpkgs rev) in the provenance record.
 
-### Recipe dạng dữ liệu thay cho script tự do
+### Data-based Recipes instead of arbitrary scripts
 
-Hiện AI viết `install.sh` tuỳ ý cho mỗi app. Nên chuyển dần sang việc AI sinh ra một recipe dạng dữ liệu, server thực thi theo cách cố định:
+Currently AI writes an arbitrary `install.sh` for each app. Gradually move to AI generating a data-based Recipe that the server executes deterministically:
 
 ```json
 { "backend": "nix-flake", "ref": "github:owner/repo/<rev>", "attr": "default" }
@@ -116,20 +116,20 @@ Hiện AI viết `install.sh` tuỳ ý cho mỗi app. Nên chuyển dần sang v
 { "backend": "github-release", "repo": "owner/repo", "asset": "...", "sha256": "..." }
 ```
 
-Khi đó update, disable và uninstall trở thành thao tác cố định, và chỉ cần AI ở bước chọn recipe. Script tự do được giữ làm phương án cuối.
+Then update, disable, and uninstall become deterministic operations, with AI needed only to select a Recipe. Arbitrary scripts remain a last resort.
 
-## Đã chốt (2026-11-20)
+## Decided (2026-11-20)
 
-- **Không có trạng thái "trial" riêng.** Cài và dùng chính là thử; không ổn thì uninstall. Hệ quả: uninstall phải sạch và đáng tin cậy, vì đó là điều làm cho việc "cứ cài thử" trở nên an toàn.
-- **Đa nền tảng (Windows, macOS) để ngỏ, chưa nhắm tới.** Không làm phần tách backend bây giờ. Chỉ tránh ghi cứng những chỗ dễ tránh, ví dụ prompt nên ghi "chọn backend theo nền tảng đã phát hiện, ưu tiên Nix khi có" thay vì "luôn dùng .nix". Lưu ý: dotcode hiện đã gắn với Linux (script bash, systemd user, launcher `.desktop`), nên hỗ trợ Windows sau này là một dự án riêng.
-- **Luồng cài repo GitHub đã chốt**, xem các ADR và các thuật ngữ trong `GLOSSARY.md`:
-  - [0001](../adr/0001-store-activation-receipt.md): mô hình Store → Activation → Receipt cho mọi Kind.
-  - [0002](../adr/0002-recipes-on-nix-and-mise.md): Recipe chạy trên các Backend Nix và mise, v1 chỉ cho NixOS.
-  - [0003](../adr/0003-detector-first-ai-fallback.md): Detector chạy trước, AI chỉ dùng khi cần.
-  - So với các phần ở trên: mise thay cho phần "release binary" và "package manager của ngôn ngữ" trong thứ tự ưu tiên của Nix.
-  - App cũ đang dùng `install.sh` tạm thời để nguyên.
-  - Phần sắp xếp Library sẽ bàn ở một buổi riêng.
+- **No separate "trial" state.** Installing and using something is the trial; uninstall it if it does not work out. Consequently, uninstall must be clean and reliable, because that is what makes "just install and try it" safe.
+- **Cross-platform support (Windows, macOS) remains open, but is not a current target.** Do not separate backends now. Only avoid hard-coding where easy to do so; for example, prompts should say "choose a backend for the detected platform, preferring Nix when available" rather than "always use .nix". Note: DotCode is already tied to Linux (bash scripts, systemd user, `.desktop` launchers), so future Windows support is a separate project.
+- **The GitHub repo installation flow has been decided**; see the ADRs and terminology in `GLOSSARY.md`:
+  - [0001](../adr/0001-store-activation-receipt.md): the Store → Activation → Receipt model for every Kind.
+  - [0002](../adr/0002-recipes-on-nix-and-mise.md): Recipes run on Nix and mise Backends, with v1 limited to NixOS.
+  - [0003](../adr/0003-detector-first-ai-fallback.md): the Detector runs first; AI is used only when needed.
+  - Compared with the sections above, mise replaces "release binary" and "language package manager" in the Nix priority order.
+  - Existing apps using `install.sh` remain unchanged for now.
+  - Library organization will be discussed separately.
 
-## Lỗi nhỏ phát hiện được
+## Minor error found
 
-Card `skills-manager` trong `frontend/src/data/items.ts` ghi sai thông tin. Lệnh cài không phải `cargo install skills-manager` (app tải từ trang release, còn CLI tên là `skills-manager-cli`), và library nằm ở `~/.skills-manager`, không phải `~/.skills`.
+The `skills-manager` Card in `frontend/src/data/items.ts` contains incorrect information. The installation command is not `cargo install skills-manager` (the app is downloaded from the release page, and the CLI is named `skills-manager-cli`), and the library is at `~/.skills-manager`, not `~/.skills`.

@@ -1,23 +1,23 @@
-# Detector đưa ứng viên; AI chọn cách cài và chỉ hỏi khi cần
+# The Detector proposes candidates; AI chooses how to install and asks only when needed
 
-AI không cần tự khám phá repo và máy từ đầu mỗi lần cài. Detector làm phần này bằng code cố định:
+AI does not need to inspect the repository and machine from scratch for every installation. The Detector does that using predefined code:
 
-- Đọc file tree, release assets, các file manifest (`flake.nix`, `package.json`, `pyproject.toml`, `Cargo.toml`, `go.mod`, `SKILL.md`…) và phần Install trong README.
-- Đọc thông tin về máy: arch, libc, Nix, GPU, PATH.
-- Trả về các Recipe ứng viên, đã xếp hạng.
+- Inspect the file tree, release assets, manifests (`flake.nix`, `package.json`, `pyproject.toml`, `Cargo.toml`, `go.mod`, `SKILL.md`, and others), and the README’s installation section.
+- Read information about the machine: architecture, libc, Nix, GPU, and PATH.
+- Return ranked Recipe candidates.
 
-## Khi nào dùng gì
+## When to use each approach
 
-| Tình huống | Cách xử lý |
+| Situation | What happens |
 |---|---|
-| User bấm Install, đã đủ thông tin | AI dùng kết quả Detector và hướng dẫn cài của DotCode để chọn Component, Recipe và biến thể, rồi đưa Plan để duyệt |
-| Quyết định còn phụ thuộc ý user | AI hỏi trong chat với các phương án bấm được; vẫn nhận câu trả lời tự do. Trả lời không duyệt Plan |
-| Detector thiếu thông tin, hoặc repo chỉ có hướng dẫn trong README | AI bổ sung Recipe trong phạm vi installer hỗ trợ; nếu không làm được thì báo rõ lý do |
-| User hỏi hoặc so sánh repo | Đính kèm kết quả tìm kiếm/Card vào chat bằng kéo thả hoặc bàn phím. Hỏi đáp dùng công cụ chỉ đọc và không tự Add hay Install |
-| Bản cài đã có nhưng thiếu launcher | AI đề xuất Plan bổ sung Activation; không tải lại |
+| The user clicks Install and enough information is available | AI uses the Detector’s results and DotCode’s installation guidance to choose the Component, Recipe, and variant, then presents a Plan for approval |
+| The decision depends on the user’s preference | AI asks in chat and offers clickable options while still accepting free-form answers. Answering does not approve the Plan |
+| The Detector lacks information, or the README is the only source of instructions | AI supplies a Recipe within the installer’s supported capabilities. If it cannot, it explains why |
+| The user asks about or compares repositories | The user can attach search results or Cards to chat by dragging and dropping or using the keyboard. Q&A uses read-only tools and does not automatically Add or Install anything |
+| An installation exists but is missing a launcher | AI proposes a Plan to add Activation without downloading the installation again |
 
-## Hệ quả
+## Consequences
 
-- **AI không tự ghi file.** Chat gọi công cụ chỉ đọc hoặc đề xuất Plan qua `/mcp` (ADR 0005). Installer thực hiện Plan đã duyệt và cập nhật Receipt. Nếu chưa hỗ trợ cách sửa, AI báo giới hạn thay vì tự ghi file.
-- **Thêm repo không cần AI.** Có ô search GitHub ngay trong app, hoặc dán URL. Detector chạy khi Add và lưu kết quả vào Card. Khi Install, nếu kết quả đã cũ hơn 24 giờ thì Detector chạy lại.
-- **Token GitHub** lấy từ `GITHUB_TOKEN`, nếu không có thì từ `gh auth token`. Token không được ghi ra đĩa hay log. Không có token thì app vẫn chạy được, nhưng bị giới hạn: search 10 lượt/phút, các API khác 60 lượt/giờ.
+- **AI does not write files directly.** Chat calls read-only tools or proposes a Plan through `/mcp` (ADR 0005). The installer executes the approved Plan and updates the Receipt. If the installer does not support the fix, AI explains the limitation instead of writing the files itself.
+- **Adding a repository does not require AI.** Search GitHub directly in the app or paste a URL. The Detector runs on Add and saves the results to the Card. On Install, it runs again if the results are more than 24 hours old.
+- **The GitHub token** comes from `GITHUB_TOKEN`, falling back to `gh auth token`. The token is never written to disk or logs. The app still works without a token, but is limited to 10 searches per minute and 60 requests per hour for other APIs.

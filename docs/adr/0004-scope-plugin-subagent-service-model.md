@@ -1,47 +1,47 @@
-# dotcode quản lý phần AI/dev của máy, Nix giữ phần nền
+# DotCode manages AI and development tools; Nix manages the base system
 
-Máy được quản lý bằng hai nơi: `nixos-conf` (NixOS + Home Manager) và dotcode. Nix giữ phần nền: driver, Docker, nix-ld, network, font, desktop, `nodejs`. dotcode quản lý mọi thứ AI/dev thay đổi nhanh: CLI, skill, plugin, subagent, MCP, service, runtime LLM và Model. dotcode không bao giờ sửa `nixos-conf`; khi cần thứ gì ở tầng hệ thống (ví dụ CUDA toolkit), dotcode chỉ báo cho user.
+Two tools manage the machine: `nixos-conf` (NixOS and Home Manager) and DotCode. Nix manages the base system: drivers, Docker, nix-ld, networking, fonts, the desktop, and `nodejs`. DotCode manages AI and development tools that change frequently: CLIs, skills, plugins, subagents, MCP servers, services, LLM runtimes, and Models. DotCode never modifies `nixos-conf`. If something is needed at the system level, such as the CUDA toolkit, DotCode only notifies the user.
 
-## Kind mới
+## New Kinds
 
 | Kind | Store | Activation |
 |---|---|---|
-| `plugin` | Checkout ghim commit | Đăng ký qua CLI của agent: `claude plugin marketplace add <storePath>` + `install`/`enable`; `codex plugin marketplace add` + `add`. Codex không có lệnh bật/tắt, nên dotcode chỉ sửa key `[plugins."<name>@<mkt>"] enabled` trong `~/.codex/config.toml` |
-| `subagent` | Checkout ghim commit (Backend `files`) | File `.md` vào `~/.claude/agents/`, file `.toml` vào `~/.codex/agents/`. Không chuyển định dạng giữa hai agent |
-| `service` | Bản cài của một `cli` | Unit `systemd --user` có dòng `# managed-by: dotcode` |
+| `plugin` | Checkout at a pinned commit | Register through the agent’s CLI: `claude plugin marketplace add <storePath>` plus `install`/`enable`; `codex plugin marketplace add` plus `add`. Codex has no enable or disable command, so DotCode edits only the `[plugins."<name>@<mkt>"] enabled` setting in `~/.codex/config.toml` |
+| `subagent` | Checkout at a pinned commit (`files` backend) | Put `.md` files in `~/.claude/agents/` and `.toml` files in `~/.codex/agents/`. Do not convert between agent formats |
+| `service` | An installation of a `cli` Component | A `systemd --user` unit containing `# managed-by: dotcode` |
 
-- **Cả plugin là một Component.** Plugin tự quản skills, agents, hooks và MCP bên trong; dotcode không tách ra. Marketplace có nhiều plugin thì mỗi plugin là một Component.
-- **Plugin chỉ Activation cho agent khớp manifest:** `.claude-plugin/plugin.json` cho Claude, `.codex-plugin/plugin.json` cho Codex.
-- **Runtime LLM (llama.cpp, ollama, vllm) là `cli`** có biến thể, cộng thêm `service` khi chạy làm server.
-- **Service có ba điều khiển:** enable/disable tạo/gỡ unit; start/stop điều khiển tiến trình; autostart mặc định bật khi service được enable, áp dụng khi user đăng nhập mà không cần mở DotCode. Chạy từ lúc boot trước khi đăng nhập cần linger cấu hình bên ngoài DotCode. Trạng thái chạy, port và log độc lập với trạng thái Activation. Kiểm tra xung đột port trước khi chạy.
-- **Service tham chiếu một CLI:** không tắt hoặc gỡ CLI khi còn service dùng. Update/rollback CLI dừng các service đang chạy trước khi chuyển bản và chạy lại sau đó. Gỡ riêng service không gỡ bản cài CLI.
-- **Config agent:** ưu tiên CLI chính thức. Nếu phải sửa file, chỉ sửa mục do DotCode sở hữu và giữ nguyên nội dung khác, kể cả comment. Từ chối ghi config do Nix/Home Manager quản lý.
+- **A whole plugin is one Component.** The plugin manages its own skills, agents, hooks, and MCP servers; DotCode does not split them out. In a marketplace with multiple plugins, each plugin is a Component.
+- **Activate a plugin only for the agent that matches its manifest:** `.claude-plugin/plugin.json` for Claude, and `.codex-plugin/plugin.json` for Codex.
+- **An LLM runtime (llama.cpp, Ollama, vLLM) is a `cli`** with variants, plus a `service` when it runs as a server.
+- **A service has three controls:** enable/disable creates or removes the unit; start/stop controls the process; autostart is on by default when the service is enabled and starts it at login without opening DotCode. Starting at boot before login requires linger to be configured outside DotCode. Running state, port, and logs are independent of Activation state. Check for port conflicts before starting.
+- **A service references a CLI.** Do not disable or uninstall a CLI while any service depends on it. Updating or rolling back a CLI stops running services before switching versions and restarts them afterwards. Uninstalling only the service leaves the CLI installed.
+- **Agent configuration:** Prefer the official CLI. If a file must be edited, modify only entries owned by DotCode and preserve everything else, including comments. Refuse to write configuration managed by Nix or Home Manager.
 
-## Secret của service
+## Service secrets
 
-dotcode không lưu, không hiện và không gửi cho AI giá trị của secret. Recipe chỉ ghi tên các biến cần có. Khi install, dotcode tạo file `~/.config/dotcode/secrets/<service>.env` quyền `0600`, mỗi biến một dòng `KEY=`; user tự điền giá trị. dotcode chỉ đọc file để biết key nào còn thiếu, và chặn start khi còn thiếu. Unit đọc file qua `EnvironmentFile=`. Không ghi đè file đã có. Khi uninstall, giữ file trừ khi user chọn xoá dữ liệu.
+DotCode does not store or display secret values or send them to AI. A Recipe records only the names of required variables. On installation, DotCode creates `~/.config/dotcode/secrets/<service>.env` with mode `0600` and one `KEY=` line per variable. The user fills in the values. DotCode reads the file only to check which keys are still missing and blocks start if any are missing. The unit reads the file through `EnvironmentFile=`. DotCode never overwrites an existing file. On uninstall, it keeps the file unless the user opts to delete the data.
 
-Không mã hoá trong v1: máy chưa có sops hay agenix. `systemd-creds` và gnome-keyring bị bỏ vì service thường đọc secret từ biến môi trường, nên mỗi service cần thêm wrapper; keyring còn chỉ mở sau khi user đăng nhập. Khi `nixos-conf` có sops hoặc agenix, unit chỉ cần trỏ `EnvironmentFile=` sang file do Nix giải mã.
+There is no encryption in v1 because the machine does not have sops or agenix. `systemd-creds` and gnome-keyring were ruled out because services typically read secrets from environment variables, which would require a wrapper for each service. The keyring also unlocks only after login. Once `nixos-conf` has sops or agenix, the unit can point `EnvironmentFile=` at the file decrypted by Nix.
 
-## Không phải Kind
+## Not Kinds
 
-- **Hook.** Cả Claude Code lẫn Codex đều không có định dạng hook đứng riêng; plugin là cách đóng gói hook. Hook ghi thẳng vào `settings.json` sẽ hỏng khi đường dẫn đổi (anthropics/claude-code#18517), còn Codex bắt duyệt lại hook mỗi khi hash đổi. Repo chỉ có script hook thì chỉ có badge `Hook`.
-- **Library.** Package không có entry point chạy được (`bin`, `[project.scripts]`) được cài vào một project, không có đích Activation ở mức user. Chỉ có badge `Library`.
+- **Hook.** Neither Claude Code nor Codex has a standalone hook format; plugins are how hooks are packaged. A hook written directly into `settings.json` breaks when its path changes (anthropics/claude-code#18517). Codex requires hook approval again whenever the hash changes. A repository that only contains hook scripts gets just the `Hook` badge.
+- **Library.** A package with no executable entry point (`bin`, `[project.scripts]`) is installed into a project and has no user-level Activation destination. It gets just the `Library` badge.
 
 ## Model
 
-Model được đăng ký tại chỗ trong `DOTCODE_MODELS` (mặc định `~/LOCAL-AI-MODELS`), không chuyển vào Store. File hàng chục GB không nên nhân đôi, và user vẫn quản lý thư mục đó. Service tham chiếu tới Model; không xoá được Model khi còn service đang dùng. v1 chưa tải Model từ Hugging Face.
+A Model is registered in place in `DOTCODE_MODELS` (default: `~/LOCAL-AI-MODELS`), not moved into the Store. Files tens of gigabytes in size should not be duplicated, and the user still manages that directory. A service references a Model; a Model cannot be removed while any service uses it. v1 does not download Models from Hugging Face.
 
 ## Unmanaged
 
-dotcode quét chỉ đọc: PATH, unit trong `~/.config/systemd/user/`, thư mục skill và agent, plugin đã cài. Mọi thứ trỏ vào `/nix/store` thuộc Nix và bị loại. Phần còn lại không có Receipt là Unmanaged. Nếu bản cũ xung đột với bản mới, DotCode báo để user tự xử lý trước khi cài lại. DotCode không nhận quản lý thứ không có Receipt và không chạy lifecycle script cũ. Unit `dotcode-9router.service` do luồng Runtime cũ tạo cũng là Unmanaged.
+DotCode makes a read-only inventory of PATH, units in `~/.config/systemd/user/`, skill and agent directories, and installed plugins. Anything pointing into `/nix/store` belongs to Nix and is excluded. Everything else without a Receipt is Unmanaged. If an existing installation conflicts with a new one, DotCode tells the user to resolve it before retrying. DotCode does not take over anything without a Receipt or run old lifecycle scripts. The `dotcode-9router.service` unit created by the old Runtime flow is also Unmanaged.
 
-## Các phương án đã cân nhắc
+## Alternatives considered
 
-- **Plugin bằng symlink vào `~/.claude/skills/`.** Claude tự load thư mục skill có `.claude-plugin/plugin.json`, nhưng tài liệu không nói gì về symlink. Bị bỏ vì không được hỗ trợ chính thức.
-- **Quản lý toàn bộ config của agent và secret.** Đó là việc của Home Manager; máy chưa có sops hay agenix để mã hoá secret.
+- **Install a plugin by symlinking it into `~/.claude/skills/`.** Claude automatically loads a skill directory containing `.claude-plugin/plugin.json`, but the documentation does not mention symlinks. This was dropped because it is not officially supported.
+- **Manage all agent configuration and secrets.** This is Home Manager’s responsibility, and the machine does not yet have sops or agenix to encrypt secrets.
 
-## Hệ quả
+## Consequences
 
-- Chưa biết Claude và Codex có nhận file subagent dạng symlink không. Nếu không, Activation là bản copy có dòng đánh dấu `managed-by: dotcode`.
-- Chưa làm trong v1: Docker container, dataset Hugging Face, instruction file toàn cục.
+- It is not yet known whether Claude and Codex accept symlinked subagent files. If they do not, Activation is a copy marked with `managed-by: dotcode`.
+- Out of scope for v1: Docker containers, Hugging Face datasets, and global instruction files.

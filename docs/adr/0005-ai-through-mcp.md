@@ -1,23 +1,23 @@
-# AI điều khiển dotcode qua endpoint `/mcp` của server
+# AI controls DotCode through the server’s `/mcp` endpoint
 
-AI không chạy shell và không tự ghi file. AI chỉ gọi các thao tác cố định của dotcode (`search`, `add`, `detect`, `install`, `enable`, `disable`, `update`, `rollback`, `pin`, `uninstall`, thao tác cho service và Model), dùng đúng code mà nút bấm trên UI dùng. Các thao tác này là tool MCP trên endpoint `/mcp` của server Express sẵn có.
+AI does not run shell commands or write files itself. It calls only DotCode’s predefined operations (`search`, `add`, `detect`, `install`, `enable`, `disable`, `update`, `rollback`, `pin`, `uninstall`, and operations for services and Models), using the same code as the UI buttons. The existing Express server exposes these operations as MCP tools through `/mcp`.
 
-- **Chat trong app dùng Codex SDK ngay trong v1.** SDK chạy chat; `/mcp` là giao diện chung cho chat trong app, Codex CLI và Claude Code.
-- **Trong server, không phải process riêng.** Installer trong server là nơi ghi Store, Activation và Receipt, và giữ các Plan đang chờ.
-- **Thao tác có thay đổi chỉ tạo Plan.** AI có thể bổ sung Recipe hoặc đề xuất sửa Activation. Tool trả `planId` kèm link tới UI; user duyệt trên UI; AI theo dõi bằng `plan_status`. Không có tool nào duyệt Plan. Hỏi đáp về repo dùng công cụ chỉ đọc, không cần duyệt.
-- Chat không tự ghi file hoặc chạy shell để lách Plan. Wrapper sinh bởi installer và các bước build/chuẩn bị trong Recipe không đồng nghĩa với cấp quyền shell tùy ý cho AI; quyền đó chưa được quyết định.
+- **In-app chat uses the Codex SDK in v1.** The SDK runs chat; `/mcp` is the common interface for in-app chat, Codex CLI, and Claude Code.
+- **The installer runs in the server, not in a separate process.** It writes Store contents, Activation, and Receipts, and holds pending Plans.
+- **Operations that change state only create Plans.** AI can supply a Recipe or propose a fix to Activation. The tool returns a `planId` and a link to the UI. The user approves the Plan in the UI, and AI tracks it with `plan_status`. No tool can approve a Plan. Repository Q&A uses read-only tools and does not require approval.
+- Chat does not bypass Plans by writing files or running shell commands itself. Installer-generated wrappers and Recipe build or preparation steps do not grant AI arbitrary shell access; that permission remains undecided.
 
-## Bảo mật
+## Security
 
-Installer có thể chạy code trên máy, nên `/mcp` là ranh giới tin cậy. Nội dung repo và đầu ra công cụ là dữ liệu, không cấp quyền thực thi:
+The installer can run code on the machine, so `/mcp` is a trust boundary. Repository content and tool output are data, not authorization to execute code:
 
-- `/mcp` dùng cùng kiểm tra request local như API của installer: IP loopback, `Host` là localhost, `Origin` cùng origin. Kiểm tra này chặn máy khác trong mạng và DNS rebinding từ trình duyệt.
-- Thêm bearer token, sinh ngẫu nhiên và lưu ở `DOTCODE_HOME/mcp-token` với quyền `0600`, vì client MCP không gửi `Origin` nên kiểm tra origin không phân biệt được client hợp lệ. Token chặn user khác trên cùng máy, những người không đọc được file đó.
-- Chat trong app cần token ghép trang riêng ở `DOTCODE_HOME/assistant-token` (`0600`), vì kiểm tra loopback không phân biệt các user local. Codex nhận một bearer MCP khác, chỉ nằm trong bộ nhớ, đổi mỗi lần server khởi động, và server chỉ cho gọi các tool chỉ đọc trong allowlist.
-- `HOST` mặc định là `127.0.0.1`. Mọi route ghi, kể cả ghi Library, kiểm tra request local ngay cả khi user đổi `HOST`.
+- `/mcp` uses the same local-request checks as the installer API: a loopback IP, a localhost `Host`, and a same-origin `Origin`. These checks block requests from other machines on the network and DNS rebinding from the browser.
+- Use a randomly generated bearer token stored in `DOTCODE_HOME/mcp-token` with mode `0600`. MCP clients do not send `Origin`, so the origin check cannot establish which clients are authorized. The token blocks other users on the same machine who cannot read the file.
+- In-app chat needs a separate Assistant pairing token in `DOTCODE_HOME/assistant-token` (`0600`) because loopback checks cannot distinguish local users. Codex gets a different MCP bearer token that is kept only in memory and changes every time the server starts. The server limits that token to allowlisted read-only tools.
+- `HOST` defaults to `127.0.0.1`. All write routes, including Library writes, check that requests are local even if the user changes `HOST`.
 
-## Các phương án đã cân nhắc
+## Alternatives considered
 
-- **Structured output `installerActions`** (bản cũ của issue #13). Bị bỏ vì chỉ chạy được trong chat của app và gắn với một SDK.
-- **Lệnh `dotcode mcp` dạng stdio** chuyển tiếp sang HTTP API. Không thêm endpoint mạng, nhưng thêm một process và vẫn cần token. Không bớt được việc gì.
-- **Trợ lý Codex cũ** (xoá ở commit `f1ad5fe`) cho AI tự viết lifecycle script. Kết quả không ổn định; xem ADR 0002 và 0003.
+- **Structured output with `installerActions`** (the old version of issue #13). This was dropped because it only worked in in-app chat and was tied to one SDK.
+- **A stdio `dotcode mcp` command** that forwards to the HTTP API. It would not add a network endpoint, but would add a process and still need a token. It would not simplify the design.
+- **The old Codex assistant** (removed in commit `f1ad5fe`) let AI write lifecycle scripts itself. Results were inconsistent; see ADRs 0002 and 0003.

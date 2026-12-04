@@ -1,77 +1,77 @@
 # DotCode
 
-Dashboard chạy trên máy local, dùng để tìm, cài và quản lý các repo GitHub: CLI, desktop app, skill, plugin, subagent, MCP server cho coding agent, cùng service và Model của LLM local. Phần nền của máy do Nix quản lý, không thuộc dotcode.
+A local dashboard for finding, installing, and managing GitHub repositories that provide CLIs, desktop apps, skills, plugins, subagents, and MCP servers for coding agents. It also manages services and Models for local LLMs. Nix manages the base system; that is outside DotCode’s scope.
 
-## Thư viện
+## Library
 
 **Library**:
-Tập hợp các Card mà user đã thêm.
-_Avoid_: catalog (chỉ dùng khi nói về file lưu trữ), collection
+The set of Cards the user has added.
+_Avoid_: catalog (use only for the storage file), collection
 
 **Badge Library**:
-Nhãn cho repo chứa package dùng trong dự án khác và không có điểm chạy độc lập. Badge Library không phải là Kind; Card mang nhãn này vẫn lưu được trong Library.
+A label for a repository that contains a package intended for use in other projects and has no standalone entry point. Badge Library is not a Kind; a Card with this badge can still be saved in the Library.
 
 **Hook**:
-Nhãn cho repo chỉ chứa hook đứng riêng (Git hook hoặc hook của coding agent) cùng script hỗ trợ và tài liệu. Hook không phải là Kind; DotCode không đề xuất Recipe hay Install cho Card mang nhãn này.
+A label for a repository that contains only standalone hooks (Git hooks or coding agent hooks), supporting scripts, and documentation. Hook is not a Kind; DotCode does not suggest a Recipe or an Install for a Card with this label.
 
 **Card**:
-Một repo GitHub có trong Library, gồm cả metadata và ghi chú của user. Card không phải là bản cài: thêm hay xoá Card không cài hay gỡ gì cả.
+A GitHub repository in the Library, including its metadata and the user’s notes. A Card is not an installation: adding or removing a Card does not install or uninstall anything.
 _Avoid_: item, tool entry
 
 **Component**:
-Một phần cài được của repo mà Card trỏ tới, có đúng một Kind. Một repo có thể có nhiều Component, ví dụ vừa có desktop app vừa có CLI.
+An installable part of the repository a Card points to, with exactly one Kind. A repository can have multiple Components, such as a desktop app and a CLI.
 _Avoid_: part, module, package
 
 **Kind**:
-Loại của một Component: `cli`, `desktop-app`, `skill`, `mcp`, `plugin`, `subagent` hoặc `service`. Hook và library không phải Kind: dotcode chỉ nhận ra chúng, không cài.
-_Avoid_: type, category (category dùng để sắp xếp Card)
+The classification of a Component: `cli`, `desktop-app`, `skill`, `mcp`, `plugin`, `subagent`, or `service`. Hook and library are not Kinds: DotCode recognizes them but does not install them.
+_Avoid_: type, category (categories are used to organize Cards)
 
-## Cài đặt
+## Installation
 
 **Recipe**:
-Mô tả bằng dữ liệu cách lấy, chuẩn bị và đưa một Component vào sử dụng, gồm nguồn, Requirement và thông tin cần để tạo Activation.
+A description, expressed as data, of how to obtain, prepare, and make a Component available for use. It includes the source, Requirements, and the information needed to create Activation.
 _Avoid_: install plan, install script
 
 **Detector**:
-Phần của dotcode đọc một repo và thông tin về máy, rồi đưa ra các Recipe ứng viên đã được xếp hạng.
+The part of DotCode that examines a repository and information about the machine, then returns ranked Recipe candidates.
 _Avoid_: analyzer, scanner
 
 **Requirement**:
-Một chương trình mà Component cần để cài hoặc để chạy, ví dụ node hoặc python. dotcode cung cấp nó riêng cho Component, không đưa lên PATH chung của user.
+A program needed to install or run a Component, such as Node.js or Python. DotCode provides it for that Component without adding it to the user’s PATH.
 _Avoid_: runtime, dependency
 
 **Store**:
-Nơi chứa các bản cài, mỗi phiên bản của một Component nằm ở một chỗ riêng và không bị sửa sau khi cài.
-_Avoid_: install dir, library (Library là tập Card)
+The location that holds installations. Each version of a Component has its own location and is not modified after installation.
+_Avoid_: install dir, library (the Library is the set of Cards)
 
 **Activation**:
-Những thứ dotcode đặt ra ngoài Store để một bản cài dùng được: wrapper trên PATH, launcher, link skill hoặc subagent, entry trong config MCP, plugin đã đăng ký với agent, unit systemd của service. Component **enabled** nghĩa là đang có Activation.
-_Avoid_: deployment, link (link chỉ là một dạng Activation)
+What DotCode puts in place outside the Store to make an installation usable: a wrapper on PATH, a launcher, a link to a skill or subagent, an MCP configuration entry, a plugin registered with an agent, or a systemd unit for a service. A Component is **enabled** when it has Activation.
+_Avoid_: deployment, link (a link is only one form of Activation)
 
 **Receipt**:
-Bản ghi của dotcode về một Component đã cài: Recipe đã dùng, đúng phiên bản đã cài, vị trí trong Store, và các Activation đã tạo. Receipt ghi lại quá khứ, nó không chứng minh rằng thứ đang có trên đĩa là của dotcode.
+DotCode’s record of an installed Component: the Recipe used, the exact version installed, its location in the Store, and the Activations created. A Receipt records what happened; it does not prove that what is currently on disk belongs to DotCode.
 _Avoid_: install record, inventory entry
 
 **Plan**:
-Một thao tác thay đổi đã được dotcode chuẩn bị. Plan do AI đề xuất phải được user duyệt; AI không duyệt được Plan.
+A change that DotCode has prepared. The user must approve any Plan proposed by AI; AI cannot approve Plans.
 _Avoid_: proposal, pending action
 
 **Pin**:
-Khoá Recipe vào một phiên bản cụ thể để dotcode không update Component đó.
+Locks a Recipe to a specific version so DotCode does not update that Component.
 _Avoid_: lock, freeze
 
-## Máy
+## Local Machine
 
 **Model**:
-Một file weights của LLM local, cùng các file đi kèm như `mmproj`. Model được đăng ký tại chỗ, không nằm trong Store, và không phải Card.
+A local LLM weights file and any companion files, such as `mmproj`. A Model is registered in place, is not kept in the Store, and is not a Card.
 _Avoid_: weights, checkpoint
 
 **Unmanaged**:
-Một thứ có trên máy, cùng loại với Component, nhưng không do dotcode cài nên không có Receipt. dotcode chỉ hiển thị nó.
+Something on the machine of the same kind as a Component that DotCode did not install and that therefore has no Receipt. DotCode only displays it.
 _Avoid_: external, foreign, legacy
 
 ## Assistant
 
 **Assistant pairing token**:
-Token bí mật trong `DOTCODE_HOME/assistant-token` (`0600`) mà user dán vào trang để được dùng chat của Assistant. Token chỉ nằm trong bộ nhớ của trang, không dùng được cho `/mcp`; Codex nhận một bearer MCP riêng.
-_Avoid_: API key, MCP token (`mcp-token` là token cho client MCP bên ngoài)
+A secret token stored in `DOTCODE_HOME/assistant-token` (`0600`) that the user pastes into the page to access Assistant chat. The token is kept only in the page’s memory and cannot be used with `/mcp`; Codex receives a separate MCP bearer token.
+_Avoid_: API key, MCP token (`mcp-token` is the token for external MCP clients)
