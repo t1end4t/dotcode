@@ -19,6 +19,27 @@ const repoTopics = metadata => Array.isArray(metadata?.topics) ? metadata.topics
 const base64Text = content => Buffer.from(content, 'base64').toString('utf8');
 const repoSummary = (repo, metadata) => ({ repo, githubUrl: `https://github.com/${repo}`, description: typeof metadata?.description === 'string' ? metadata.description : '', stars: metadata?.stargazers_count ?? 0 });
 const releaseDate = release => release === undefined ? undefined : release?.published_at ?? null;
+const releaseTagValid = tag => typeof tag === 'string' && tag.length > 0 && tag.length <= 200 && !['.', '..'].includes(tag) && !/[\s\x00-\x1f\x7f]/.test(tag);
+const assetNameValid = name => typeof name === 'string' && /^[\w.+-]{1,200}\.appimage$/i.test(name);
+export const appImageDigest = digest => typeof digest === 'string' && /^sha256:[\da-f]{64}$/i.test(digest);
+export function appImageRecipe(source, version, asset, size, digest) {
+  if (source.subpath || !releaseTagValid(version) || !assetNameValid(asset) || !Number.isSafeInteger(size) || size < 1 ||
+      (digest !== undefined && !appImageDigest(digest))) return null;
+  return { backend: 'appimage', source: { ...source, asset, size, ...(digest !== undefined && { digest: digest.toLowerCase() }) }, version };
+}
+
+export const appImageUrl = ({ source, version }) => `${source.githubUrl}/releases/download/${encodeURIComponent(version)}/${encodeURIComponent(source.asset)}`;
+const appImageArch = /(?:^|[-_.])(x86_64|amd64|x64|aarch64|arm64|armhf|armv[5-8]l?|aarch64_be|i[3-6]86|x86|ia32|ppc64le|riscv64|s390x)(?=[-_.]|$)/i;
+const hostAppImageArch = { x64: /^(x86_64|amd64|x64)$/i, arm64: /^(aarch64|arm64)$/i }[process.arch];
+function releaseAppImages(release, source) {
+  if (process.platform !== 'linux' || !hostAppImageArch || release?.draft || release?.prerelease || !Array.isArray(release?.assets)) return [];
+  // ponytail: rank conventional filename architecture hints first; unlabeled assets are fallback candidates.
+  return release.assets.filter(asset => assetNameValid(asset?.name))
+    .map(asset => ({ asset, arch: appImageArch.exec(asset.name)?.[1] }))
+    .filter(({ arch }) => !arch || hostAppImageArch.test(arch))
+    .sort((a, b) => Number(Boolean(b.arch)) - Number(Boolean(a.arch)))
+    .map(({ asset }) => appImageRecipe(source, release.tag_name, asset.name, asset.size, asset.digest ?? undefined)).filter(Boolean);
+}
 const releaseLabel = 'the latest GitHub release';
 const isRateLimit = status => status === 403 || status === 429;
 const rateLimitWarning = 'GitHub rate limit or access restriction. Wait and retry, or configure GITHUB_TOKEN.';
@@ -269,9 +290,8 @@ export function createGithub({ fetchRemote = globalThis.fetch, run = promisify(e
     signal?.throwIfAborted();
     const error = warnings.join(' ');
     return { detection: { source: detectorSource, checkedAt: new Date(now()).toISOString(), commit: version, badges: badges.length ? badges : ['Unknown'], skillPaths,
-      ...(releaseNames.size && typeof release?.tag_name === 'string' && release.tag_name.length <= 200 &&
-        release.tag_name && !['.', '..'].includes(release.tag_name) && { releaseTag: release.tag_name }), ...(error && { error }) },
-    recipes, latestReleaseAt: releaseDate(release), warnings };
+      ...((releaseNames.size || badges.includes('AppImage')) && releaseTagValid(release?.tag_name) && { releaseTag: release.tag_name }), ...(error && { error }) },
+    recipes, appImages: includeRecipes ? releaseAppImages(release, source) : [], latestReleaseAt: releaseDate(release), warnings };
   }
   async function inspectRepo(repo, credential, onRateLimit) {
     const metadata = await request(`/repos/${repo}`, credential);

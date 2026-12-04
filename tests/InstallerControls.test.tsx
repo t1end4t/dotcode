@@ -5,6 +5,21 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { InstallerControls, installationState, mergeInstallerReceipts, executeInstallerAction, type CliReceipt, type SkillReceipt } from '../frontend/src/installer';
 import { INITIAL_ITEMS } from '../frontend/src/data/items';
 
+test('AppImage Receipts show an unverified badge and a menu launcher switch', () => {
+  const original = { ...INITIAL_ITEMS[0], installed: false };
+  const saved = {
+    id: 'viewer', name: 'viewer', kind: 'desktop-app' as const, version: 'v1.2.3', storePath: '/data/store/appimages/viewer', status: 'enabled' as const,
+    recipe: { backend: 'appimage' as const, version: 'v1.2.3', source: { githubUrl: original.githubUrl, subpath: '', ref: 'HEAD', asset: 'Viewer.AppImage', size: 3 } },
+    digest: `sha256:${'a'.repeat(64)}`, unverified: true,
+    activations: { launcher: { path: '/home/.local/share/applications/dotcode-viewer.desktop', enabled: true } },
+  };
+  const render = (unverified: boolean) => renderToStaticMarkup(<InstallerControls item={mergeInstallerReceipts([original], [{ ...saved, unverified }])[0]} onChanged={async () => {}} onInstall={() => {}} />);
+  assert.match(render(true), /AppImage viewer · v1\.2\.3 · enabled/);
+  assert.match(render(true), />Unverified</);
+  assert.match(render(true), /role="switch" aria-label="Enable viewer in the application menu" aria-checked="true"/);
+  assert.doesNotMatch(render(false), /Unverified/);
+});
+
 const receipt: SkillReceipt = {
   id: 'review', name: 'review', kind: 'skill', version: 'a'.repeat(40), storePath: '/data/store/skills/review', status: 'enabled',
   recipe: { backend: 'files', source: { githubUrl: INITIAL_ITEMS[0].githubUrl, subpath: 'skills/review', ref: 'HEAD' } },
@@ -71,7 +86,10 @@ test('a Nix CLI Receipt shows its source, version, status and PATH switch, even 
   assert.doesNotMatch(render({ ...skillFirst, detection: skillOnlyBadge }), />Install CLI<\/button>/);
   assert.match(render({ ...skillFirst, detection: { ...skillOnlyBadge, nixpkgsCli: true } }), />Install CLI<\/button>/);
   assert.doesNotMatch(render({ ...skillFirst, detection: { ...skillOnlyBadge, source: undefined, nixpkgsCli: true } }), />Install CLI<\/button>/);
-  for (const badge of ['CLI', 'Nix flake', 'npm CLI', 'AppImage']) {
+  const appImageOnly = { ...skillOnlyBadge, badges: ['Skill', 'AppImage'] };
+  assert.match(render({ ...skillFirst, detection: appImageOnly }), />Install desktop app<\/button>/);
+  assert.doesNotMatch(render({ ...skillFirst, detection: appImageOnly }), />Install CLI<\/button>/);
+  for (const badge of ['CLI', 'Nix flake', 'npm CLI']) {
     const legacy = { ...detection, badges: ['Skill', badge] };
     assert.doesNotMatch(render({ ...skillFirst, detection: legacy }), />Install CLI<\/button>/);
     const verified = { ...legacy, source: 'github-detector' as const };

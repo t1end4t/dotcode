@@ -121,7 +121,7 @@ DotCode serves an MCP endpoint at `http://127.0.0.1:3000/mcp`
 | `detect` | Ranked candidate Recipes from the Detector. |
 | `list_components` | Installed Components from Receipts, with Activation status. |
 | `list_unmanaged` | The read-only Unmanaged inventory and its conflict warnings. |
-| `plan` | An install Plan for a detected skill or CLI, with a link for approval in DotCode. |
+| `plan` | An install Plan for a detected skill, CLI, or AppImage, with a link for approval in DotCode. |
 | `plan_status` | The status of an existing Plan. |
 
 No tool adds Cards, writes Receipts, or installs anything. `search` and `detect`
@@ -250,3 +250,18 @@ otherwise it goes in `~/.dotcode/bin`, independent of `DOTCODE_HOME`.
 the Receipt's `componentId` without an `agent`. Disable removes only the
 wrapper; uninstall also removes the out-link and Receipt, leaving shared
 Nix store paths for Nix GC.
+
+### AppImage installation on NixOS
+
+Click **Install** on an AppImage Card, or **Install desktop app** on a mixed
+Card. Review the release and asset in **Pending Plans**. Only after approval
+does DotCode download the AppImage, obtain pinned `appimage-run` through Nix,
+and create a launcher in `~/.local/share/applications`.
+
+DotCode rejects a mismatched release digest. If GitHub supplies no digest,
+DotCode records the download's SHA-256 in the Receipt and labels it **Unverified**.
+This badge describes digest verification, not whether the app is safe to run.
+
+The Launcher switch only adds or removes DotCode's own desktop entry. Uninstall
+also removes the Store installation and Receipt, leaving the Card, app data,
+other launchers, and NixOS and Home Manager configuration unchanged.

@@ -232,8 +232,8 @@ export function attachApi(app, {
     signal.throwIfAborted();
     const card = cards.find(card => card.id === id);
     if (!card) throw new InstallerError('NOT_FOUND', 'Choose a Card from the Library.');
-    // Refresh mise-capable Cards at the start of an Install turn, then pin the resulting evidence.
-    const force = card.detection?.badges.some(badge => badge === 'CLI' || badge === 'npm CLI');
+    // Refresh mise-capable Cards and older AppImage evidence that lacks a release tag.
+    const force = card.detection?.badges.some(badge => badge === 'CLI' || badge === 'npm CLI' || badge === 'AppImage' && !card.detection.releaseTag);
     return refreshCard(cards, card, { signal, force });
   });
   // The busy lock keeps Library writes out while a scoped tool uses the current Card.
@@ -277,18 +277,18 @@ export function attachApi(app, {
     { name: 'list_unmanaged', description: 'List Unmanaged CLIs, skills, subagents, plugins, user units and older apps with name and port conflict warnings. Display only.',
       inputSchema: { type: 'object', properties: {} },
       call: whenIdle(() => installer.unmanaged()) },
-    { name: 'plan', readOnlyHint: false, description: 'Propose installing a detected skill or CLI from a Library Card. Returns a Plan for the user to approve; does not install anything.',
+    { name: 'plan', readOnlyHint: false, description: 'Propose installing a detected skill, CLI or AppImage from a Library Card. Returns a Plan for the user to approve; does not install anything.',
       inputSchema: { type: 'object', additionalProperties: false, properties: {
         action: { type: 'string', enum: ['install'] }, githubUrl: githubUrlSchema,
         subpath: { type: 'string', description: 'Skill directory from Detector skillPaths. Use an empty string for a root skill.' },
-        recipe: { type: 'object', description: 'A CLI Recipe exactly as returned in detect candidates[].recipe. Omit subpath.' },
+        recipe: { type: 'object', description: 'A CLI or AppImage Recipe exactly as returned in detect candidates[].recipe. Omit subpath.' },
       }, required: ['action', 'githubUrl'] },
       call: exclusive(async (args, scope, req) => {
         const { action, githubUrl, subpath, recipe } = args;
         const skill = recipe === undefined;
-        if (action !== 'install' || (skill ? typeof subpath !== 'string' : subpath !== undefined || !['mise', 'nix'].includes(recipe?.backend)) ||
+        if (action !== 'install' || (skill ? typeof subpath !== 'string' : subpath !== undefined || !['mise', 'nix', 'appimage'].includes(recipe?.backend)) ||
             Object.keys(args).some(key => !['action', 'githubUrl', 'subpath', 'recipe'].includes(key))) {
-          throw new InstallerError('INVALID_INPUT', 'Select a detected skill directory or CLI Recipe for an install Plan.');
+          throw new InstallerError('INVALID_INPUT', 'Select a detected skill directory, CLI Recipe or AppImage Recipe for an install Plan.');
         }
         const key = `https://github.com/${githubRepo(githubUrl)}`;
         if (scope && catalogKey(scope.card.githubUrl) !== key) throw new InstallerError('INVALID_INPUT', 'Choose the selected Card from the Library.');

@@ -25,7 +25,15 @@ export type CliReceipt = ReceiptFields & {
   needsPath?: boolean;
 };
 
-export type Receipt = SkillReceipt | CliReceipt;
+export type DesktopAppReceipt = ReceiptFields & {
+  kind: 'desktop-app';
+  recipe: { backend: 'appimage'; version: string; source: Source & { asset: string; size: number; digest?: string } };
+  digest: string;
+  unverified: boolean;
+  activations: { launcher: Activation };
+};
+export type Receipt = SkillReceipt | CliReceipt | DesktopAppReceipt;
+export type InstallKind = Receipt['kind'];
 
 export const displayVersion = (version: string) => /^[a-f\d]{40}$/.test(version) ? version.slice(0, 12) : version;
 
@@ -48,7 +56,7 @@ export function installationState(item: ManageableItem) {
   const receipts = item.installedComponents ?? [];
   if (!receipts.length) return 'unmanaged';
   const primary = primaryReceipt(receipts);
-  if (primary?.kind === 'cli') return primary.status;
+  if (primary && primary.kind !== 'skill') return primary.status;
   if (receipts.some(receipt => receipt.status === 'conflict')) return 'conflict';
   return receipts.some(receipt => receipt.status === 'enabled') ? 'enabled' : 'disabled';
 }
@@ -64,18 +72,20 @@ export async function executeInstallerAction(body: Record<string, unknown>) {
   return post('execute', { planId: plan.id });
 }
 
-export function InstallerControls({ item, onChanged, onInstall, installDisabled }: { item: ManageableItem; onChanged: () => Promise<void>; onInstall: (kind?: 'skill' | 'cli') => void; installDisabled?: boolean }) {
+export function InstallerControls({ item, onChanged, onInstall, installDisabled }: { item: ManageableItem; onChanged: () => Promise<void>; onInstall: (kind?: InstallKind) => void; installDisabled?: boolean }) {
   const [working, setWorking] = useState(false);
   const [error, setError] = useState('');
   const receipts = item.installedComponents ?? [];
   const hasCli = receipts.some(receipt => receipt.kind === 'cli');
+  const hasDesktopApp = receipts.some(receipt => receipt.kind === 'desktop-app');
   // Card evidence is advisory; the installer verifies the selected Recipe again before planning.
   const detection = item.detection;
-  const mayHaveCli = detection?.source === 'github-detector' && !detection.error &&
-    (detection.nixpkgsCli === true || detection.badges.some(badge => ['CLI', 'Nix flake', 'npm CLI', 'AppImage'].includes(badge)));
+  const usable = detection?.source === 'github-detector' && !detection.error;
+  const mayHaveCli = usable && (detection.nixpkgsCli === true || detection.badges.some(badge => ['CLI', 'Nix flake', 'npm CLI'].includes(badge)));
+  const mayHaveDesktopApp = usable && detection.badges.includes('AppImage');
   const hasRemainingSkill = detection?.skillPaths.some(subpath =>
     !receipts.some(receipt => receipt.kind === 'skill' && receipt.recipe.source.subpath === subpath));
-  const installButton = (label: string, kind?: 'skill' | 'cli') => <button type="button" disabled={working || installDisabled}
+  const installButton = (label: string, kind?: InstallKind) => <button type="button" disabled={working || installDisabled}
     className="rt-button rt-primary" onClick={() => onInstall(kind)}>{label}</button>;
   const apply = async (body: Record<string, unknown>) => {
     if (working) return;
@@ -100,6 +110,16 @@ export function InstallerControls({ item, onChanged, onInstall, installDisabled 
       <button type="button" disabled={working} className="rt-button" onClick={() => void apply({ action: 'uninstall', componentId: receipt.id })}>Uninstall</button>
       {receipt.needsPath && <p className="text-xs">Add {receipt.activations.cli.path.slice(0, receipt.activations.cli.path.lastIndexOf('/'))} to PATH to run {receipt.name}.</p>}
       {receipt.error && <p role="alert" className="text-xs text-(--ctp-red)">{receipt.error}</p>}
+    </div> : receipt.kind === 'desktop-app' ? <div key={receipt.id} className="flex flex-wrap items-center gap-2">
+      <span className="text-xs">AppImage {receipt.name} · {receipt.version} · {receipt.status}</span>
+      {receipt.unverified && <span className="text-xs" title="The release did not provide a digest">Unverified</span>}
+      <code className="text-xs">{receipt.activations.launcher.path}</code>
+      <button type="button" role="switch" aria-label={`Enable ${receipt.name} in the application menu`} aria-checked={receipt.activations.launcher.enabled}
+        disabled={working || receipt.status === 'conflict'} className="rt-button" onClick={() => void apply({ action: receipt.activations.launcher.enabled ? 'disable' : 'enable', componentId: receipt.id })}>
+        Launcher: {receipt.activations.launcher.enabled ? 'On' : 'Off'}
+      </button>
+      <button type="button" disabled={working || receipt.status === 'conflict'} className="rt-button" onClick={() => void apply({ action: 'uninstall', componentId: receipt.id })}>Uninstall</button>
+      {receipt.error && <p role="alert" className="text-xs text-(--ctp-red)">{receipt.error}</p>}
     </div> : <div key={receipt.id} className="flex flex-wrap items-center gap-2">
       <span className="text-xs">{receipt.name}</span>
       {(['codex', 'claude'] as const).map(agent => {
@@ -119,6 +139,7 @@ export function InstallerControls({ item, onChanged, onInstall, installDisabled 
       ? <span className="text-xs" title="Installed without DotCode. Manage it with the tool that installed it.">Unmanaged · display only</span>
       : !receipts.length ? installButton('Install') : <>
         {!hasCli && mayHaveCli && installButton('Install CLI', 'cli')}
+        {!hasDesktopApp && mayHaveDesktopApp && installButton('Install desktop app', 'desktop-app')}
         {hasRemainingSkill && installButton('Install skill', 'skill')}
       </>}
     {error && <p role="alert" className="text-xs text-(--ctp-red)">{error}</p>}

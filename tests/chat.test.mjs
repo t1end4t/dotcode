@@ -496,10 +496,11 @@ test('an in-flight Card Install cannot plan after the Library refreshes its Dete
   assert.deepEqual(await (await fetch(origin + '/api/installer/plans')).json(), { plans: [] });
 });
 
-test('Card Install retains AppImage evidence when detecting and planning a matching nixpkgs CLI', async t => {
+test('Card Install offers an AppImage and a matching nixpkgs CLI without confusing their Recipes', async t => {
   const commit = 'c'.repeat(40), nixpkgsCommit = 'e'.repeat(40);
   const requests = [];
   let detected;
+  let kind = 'cli';
   const { origin, post } = await serve(t, ({ config, env }) => ({ startThread: () => ({ run: async () => {
     const { url } = config.mcp_servers.dotcode;
     const call = async (name, args) => {
@@ -510,7 +511,7 @@ test('Card Install retains AppImage evidence when detecting and planning a match
       return JSON.parse(result.content[0].text);
     };
     detected = await call('detect', { githubUrl });
-    if (detected.candidates[0]) await call('plan', { action: 'install', githubUrl, recipe: detected.candidates[0].recipe });
+    await call('plan', { action: 'install', githubUrl, recipe: detected.candidates.find(candidate => candidate.kind === kind).recipe });
     return { finalResponse: 'Plan ready for approval.' };
   } }) }), '127.0.0.1', {
     home: '/unused', searchPath: '',
@@ -528,7 +529,7 @@ test('Card Install retains AppImage evidence when detecting and planning a match
       if (pathname.includes('/commits/')) return Response.json({ sha: commit });
       if (pathname.includes('/git/trees/')) return Response.json({ tree: [{ path: 'package.json', type: 'blob', mode: '100644' }] });
       if (pathname.endsWith('/package.json')) return Response.json({ content: Buffer.from(JSON.stringify({ name: 'tool', exports: './index.js' })).toString('base64') });
-      if (pathname.endsWith('/releases/latest')) return Response.json({ assets: [{ name: 'tool.AppImage' }] });
+      if (pathname.endsWith('/releases/latest') || pathname.endsWith('/releases/tags/v1.0.0')) return Response.json({ tag_name: 'v1.0.0', assets: [{ name: 'tool.AppImage', size: 3 }] });
       return Response.json({ full_name: 'example/tool', name: 'Tool' });
     },
   });
@@ -540,14 +541,22 @@ test('Card Install retains AppImage evidence when detecting and planning a match
   const response = await post({ message: 'Install the Tool CLI from nixpkgs.', installCardId: card.id });
   const result = await response.json();
   assert.equal(detected?.version, commit);
-  assert.deepEqual(detected.candidates.map(candidate => candidate.recipe.source.type), ['nixpkgs']);
+  assert.deepEqual(detected.candidates.map(candidate => candidate.kind), ['desktop-app', 'cli']);
   assert.equal(response.status, 200, JSON.stringify(result));
   const [plan] = result.plans;
   assert.equal(plan.status, 'pending');
   assert.equal(plan.version, nixpkgsCommit);
   assert.match(plan.description, /nixpkgs#tool/);
   assert.deepEqual(requests.filter(url => url.includes('/commits/')), Array(2).fill(`/repos/example/tool/commits/${commit}`));
-  assert.ok(!requests.some(url => url.includes('/releases/')), 'Use the Card’s saved release evidence');
+  assert.deepEqual(requests.filter(url => url.includes('/releases/')), Array(2).fill('/repos/example/tool/releases/tags/v1.0.0'));
+
+  kind = 'desktop-app';
+  const desktop = await post({ message: 'Install the Tool AppImage.', installCardId: card.id });
+  const desktopResult = await desktop.json();
+  assert.equal(desktop.status, 200, JSON.stringify(desktopResult));
+  assert.match(desktopResult.plans[0].description, /AppImage.*unverified/);
+  assert.ok(!requests.some(url => url.includes('/releases/download/')));
+  assert.deepEqual(await (await fetch(origin + '/api/installer')).json(), { receipts: [] });
 });
 
 test('Install guidance makes the user’s selected CLI Recipe override Detector rank', async () => {

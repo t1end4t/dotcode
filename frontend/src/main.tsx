@@ -5,7 +5,7 @@ import { createRoot } from "react-dom/client";
 import { ArrowRight, ArrowUpRight, BookOpen, Check, ChevronDown, Download, Github, Library, MessageSquare, Monitor, PanelRightClose, PanelRightOpen, Plus, Search, Star, Loader2, Terminal, X, Zap } from "lucide-react";
 import "./index.css";
 import { readApiJson, useCatalog } from "./useCatalog";
-import { InstallerControls, displayVersion, installationState, primaryReceipt } from "./installer";
+import { InstallerControls, displayVersion, installationState, primaryReceipt, type InstallKind } from "./installer";
 import { AttachRepoButton, GitHubSearch, RepoDropTarget, repoDrag, repoDrop, repoKey } from "./components/GitHubSearch";
 import { attachToChat, chatScope, updateChatScope } from "./chatScope";
 import type { ManageableItem } from "./data/items";
@@ -127,7 +127,7 @@ function Prototype({ catalog }: { catalog?: ReturnType<typeof useCatalog> }) {
   const [chatPending, setChatPending] = useState(false);
   const [chatError, setChatError] = useState("");
   // Install waits here while the page is not paired.
-  const [pendingInstall, setPendingInstall] = useState<{ card: Card; kind?: 'skill' | 'cli' } | null>(null);
+  const [pendingInstall, setPendingInstall] = useState<{ card: Card; kind?: InstallKind } | null>(null);
   // Follow-up answers after Install stay in that Card's context so the Assistant can finalize the Plan.
   const setInstallCardId = (id: string | null) => setScope(previous => updateChatScope(previous, { installCardId: id }));
   const [plans, setPlans] = useState<Plan[]>([]);
@@ -272,11 +272,12 @@ function Prototype({ catalog }: { catalog?: ReturnType<typeof useCatalog> }) {
     } finally { setChatPending(false); }
   };
   // Install only opens chat with the Card; the server attaches the saved Card and a fresh Detector result.
-  const startInstall = (card: Card, kind?: 'skill' | 'cli', token = pairingToken) => {
+  const startInstall = (card: Card, kind?: InstallKind, token = pairingToken) => {
     setContextRepo(card.repo); setChatOpen(true);
     if (!token || !card.source) { setInstallCardId(null); setPendingInstall({ card, kind }); requestAnimationFrame(() => pairingInput.current?.focus()); return; }
     setPendingInstall(null); setInstallCardId(card.source.id);
-    const message = kind === 'skill' ? `Install a remaining skill from ${card.name}.` : kind === 'cli' ? `Install a CLI from ${card.name}.` : `Install ${card.name}.`;
+    const message = kind === 'skill' ? `Install a remaining skill from ${card.name}.` : kind === 'cli' ? `Install a CLI from ${card.name}.`
+      : kind === 'desktop-app' ? `Install the AppImage desktop app from ${card.name}.` : `Install ${card.name}.`;
     const choiceGeneration = updateChatScope(scope, { installCardId: card.source.id }).choiceGeneration;
     void sendChat({ role: "user", text: `[${card.repo}] ${message}` }, { message, installCardId: card.source.id }, token, choiceGeneration);
   };
