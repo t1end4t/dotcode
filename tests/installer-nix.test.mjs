@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { watch } from 'node:fs';
+import { once } from 'node:events';
+import { createServer } from 'node:net';
 import { mkdtemp, mkdir, readFile, readdir, readlink, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -23,6 +25,7 @@ async function fixture(t, options = {}) {
   const run = async (program, args, { cwd }) => {
     calls.push([program, args]);
     if (program === 'gh') return { stdout: '' };
+    if (program === 'systemctl' || program === 'journalctl') return options.serviceCommand(program, args, home);
     if (options.skill && program === 'git') {
       if (args.includes('checkout')) await writeFile(path.join(cwd, 'SKILL.md'), '# Hello');
       return { stdout: args.includes('rev-parse') ? `${commit}\n` : '' };
@@ -64,6 +67,127 @@ async function fixture(t, options = {}) {
   };
   return { root, home, directory, output: initialOutput, calls, installer, install };
 }
+
+function userManager({ onStart, onStop } = {}) {
+  let active = false;
+  return async (program, args, home) => {
+    assert.equal(args[0], '--user');
+    if (program === 'journalctl') {
+      assert.ok(args.includes('--lines=50'));
+      return { stdout: 'Server ready\n' };
+    }
+    const unit = args.at(-1);
+    const target = path.join(home, '.config/systemd/user', unit);
+    const contents = await readFile(target, 'utf8').catch(error => { if (error.code !== 'ENOENT') throw error; });
+    switch (args[1]) {
+      case 'show': return { stdout: `LoadState=${contents ? 'loaded' : 'not-found'}\nFragmentPath=${contents ? target : ''}\nDropInPaths=\nActiveState=${active ? 'active' : 'inactive'}\n` };
+      case 'daemon-reload': break;
+      case 'start': {
+        assert.match(contents, /# managed-by: dotcode/);
+        const [, bin, arg] = /^ExecStart=:"([^"]+)" "([^"]*)"/m.exec(contents);
+        const { stdout } = await promisify(execFile)(bin, [arg]);
+        assert.equal(stdout, `${arg}\n`);
+        await onStart?.(bin);
+        active = true;
+        break;
+      }
+      case 'stop': await onStop?.(); active = false; break;
+      default: assert.fail(`Unexpected systemctl command: ${args.join(' ')}`);
+    }
+    return { stdout: '' };
+  };
+}
+
+async function act(installer, body) {
+  return installer.execute((await installer.plan(body)).id);
+}
+
+test('a service of a Nix CLI autostarts by default, starts and stops separately, and leaves its CLI installed', async t => {
+  const { installer, install } = await fixture(t, { serviceCommand: userManager() });
+  await install();
+  const [cli] = (await installer.snapshot()).receipts;
+  await act(installer, { action: 'create-service', componentId: cli.id, args: ['serve'] });
+  const service = (await installer.snapshot()).receipts.find(receipt => receipt.kind === 'service');
+  assert.equal(service.status, 'enabled');
+  const status = () => installer.serviceStatus(service.id, { logs: true });
+  assert.equal((await status()).autostart, true);
+  assert.equal((await status()).state, 'inactive');
+  for (const action of ['disable', 'uninstall']) {
+    await assert.rejects(installer.plan({ action, componentId: cli.id }), { code: 'CONFLICT' });
+  }
+  await act(installer, { action: 'start', componentId: service.id });
+  assert.equal((await status()).state, 'active');
+  assert.deepEqual((await status()).logs, ['Server ready']);
+  await act(installer, { action: 'stop', componentId: service.id });
+  assert.equal((await status()).state, 'inactive');
+  assert.equal((await status()).autostart, true);
+  await act(installer, { action: 'autostart', componentId: service.id, autostart: false });
+  assert.equal((await status()).autostart, false);
+  await act(installer, { action: 'disable', componentId: service.id });
+  await assert.rejects(readFile(service.activations.unit.path), { code: 'ENOENT' });
+  await assert.rejects(installer.plan({ action: 'uninstall', componentId: cli.id }), { code: 'CONFLICT' });
+  await act(installer, { action: 'enable', componentId: service.id });
+  assert.equal((await status()).autostart, true);
+  await act(installer, { action: 'start', componentId: service.id });
+  await act(installer, { action: 'uninstall', componentId: service.id });
+  assert.deepEqual((await installer.snapshot()).receipts.map(receipt => receipt.id), [cli.id]);
+  await assert.rejects(readFile(service.activations.unit.path), { code: 'ENOENT' });
+  assert.equal((await promisify(execFile)(cli.activations.cli.path, ['still installed'])).stdout, 'still installed\n');
+});
+
+test('Nix update and rollback stop the service on the old wrapper and start it on the new wrapper', async t => {
+  let revision = commit;
+  const newer = 'c'.repeat(40);
+  const seen = [];
+  let wrapper;
+  const record = async action => {
+    const text = await readFile(wrapper, 'utf8');
+    seen.push([action, /store\/nix\/[^/]+\/([a-f0-9]{40})\/bin\/hello/.exec(text)[1]]);
+  };
+  const { installer, install } = await fixture(t, {
+    revision: () => revision,
+    outputFor: (args, root) => path.join(root, 'nix-store', args.some(arg => arg.includes(newer)) ? 'hello-2' : 'hello-1'),
+    serviceCommand: userManager({ onStart: () => record('start'), onStop: () => record('stop') }),
+  });
+  await install();
+  const [cli] = (await installer.snapshot()).receipts;
+  wrapper = cli.activations.cli.path;
+  await act(installer, { action: 'create-service', componentId: cli.id, args: ['serve'] });
+  const { id } = (await installer.snapshot()).receipts.find(item => item.kind === 'service');
+  await act(installer, { action: 'start', componentId: id });
+  revision = newer;
+  await act(installer, { action: 'update', componentId: cli.id });
+  assert.equal((await installer.serviceStatus(id)).state, 'active');
+  await act(installer, { action: 'rollback', componentId: cli.id });
+  assert.equal((await installer.serviceStatus(id)).state, 'active');
+  assert.deepEqual(seen, [['start', commit], ['stop', commit], ['start', newer], ['stop', newer], ['start', commit]]);
+});
+
+test('service setup preserves a competing unit and start reports an occupied TCP port', async t => {
+  const { installer, install, home } = await fixture(t, { serviceCommand: userManager() });
+  await install();
+  const [cli] = (await installer.snapshot()).receipts;
+  const server = createServer().listen(0, '127.0.0.1');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  await once(server, 'listening');
+  const { port } = server.address();
+  const body = { action: 'create-service', componentId: cli.id, args: ['serve'], port };
+  const plan = await installer.plan(body);
+  const file = path.join(home, '.config/systemd/user/dotcode-hello.service');
+  await mkdir(path.dirname(file), { recursive: true });
+  await writeFile(file, '# managed-by: dotcode\n[Service]\nExecStart=/bin/false\n');
+  await assert.rejects(installer.execute(plan.id), { code: 'CONFLICT' });
+  await assert.rejects(installer.plan(body), { code: 'CONFLICT' });
+  assert.match(await readFile(file, 'utf8'), /ExecStart=\/bin\/false/);
+  await rm(file);
+  await act(installer, body);
+  const { id } = (await installer.snapshot()).receipts.find(item => item.kind === 'service');
+  await assert.rejects(act(installer, { action: 'start', componentId: id }), { code: 'CONFLICT', message: new RegExp(`TCP port ${port} is already listening`) });
+  const status = await installer.serviceStatus(id);
+  assert.equal(status.listening, true);
+  assert.equal(status.port, port);
+  assert.equal(status.state, 'inactive');
+});
 
 test('Cancelling a Nix probe waits for a SIGTERM-resistant child to exit', { timeout: 5000 }, async t => {
   const { installer, root } = await fixture(t, { run: undefined, skill: true });
