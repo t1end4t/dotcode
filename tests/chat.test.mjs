@@ -82,6 +82,77 @@ test('chat requires the owner-only pairing token before starting Codex', async t
   assert.ok(result.tools.some(tool => tool.name === 'list_unmanaged'));
 });
 
+test('ordinary chat reads service status without journal output and only proposes service changes', async t => {
+  const home = await mkdtemp(path.join(tmpdir(), 'dotcode-service-chat-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const output = path.join(home, 'nix-store/tool');
+  let service, proposal, starts = 0;
+  const send = (route, body, token) => fetch(`${origin}/api/installer/${route}`, { method: 'POST',
+    headers: { 'content-type': 'application/json', ...(token && { authorization: `Bearer ${token}` }) }, body: JSON.stringify(body) });
+  const { origin, directory, post, assistantToken } = await serve(t, ({ config, env }) => ({ startThread: () => ({ run: async () => {
+    const token = env.DOTCODE_MCP_TOKEN;
+    const { url, enabled_tools } = config.mcp_servers.dotcode;
+    assert.ok(enabled_tools.includes('service_status') && enabled_tools.includes('plan'));
+    const call = async (name, args) => (await (await fetch(url, { method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }) })).json());
+    const value = result => JSON.parse(result.result.content[0].text);
+    const status = value(await call('service_status', { componentId: service.id }));
+    assert.equal(status.state, 'inactive');
+    assert.equal(status.autostart, true);
+    assert.ok(!('logs' in status));
+    assert.equal(value(await call('plan', { action: 'install', githubUrl, subpath: '' })).code, 'INVALID_INPUT');
+    proposal = value(await call('plan', { action: 'start', componentId: service.id }));
+    assert.equal(proposal.status, 'pending');
+    assert.equal((await call('approve', { planId: proposal.planId })).error.code, -32602);
+    assert.equal((await send('approve', { planId: proposal.planId }, token)).status, 401);
+    assert.equal((await send('execute', { planId: proposal.planId })).status, 400);
+    assert.equal(starts, 0);
+    return { finalResponse: 'Review the service Plan.' };
+  } }) }), '127.0.0.1', {
+    home, nixRoots: [path.dirname(output)],
+    fetchRemote: async url => Response.json(url.includes('/commits/') ? { sha: 'e'.repeat(40) } :
+      { tree: [{ path: 'flake.nix', type: 'blob', mode: '100644' }] }),
+    run: async (program, args) => {
+      if (program === 'gh') return { stdout: '' };
+      if (program === 'nix') {
+        if (args[0] === 'search') return { stdout: '{}' };
+        if (args[0] === 'eval') return { stdout: JSON.stringify({ mainProgram: 'tool', outputName: 'out', outputPath: output }) };
+        assert.equal(args[0], 'build');
+        await mkdir(path.join(output, 'bin'), { recursive: true });
+        await writeFile(path.join(output, 'bin/tool'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+        await symlink(output, args[args.indexOf('--out-link') + 1]);
+        return { stdout: '' };
+      }
+      assert.equal(program, 'systemctl', 'chat must not read service logs');
+      if (args[1] === 'start') starts++;
+      if (args[1] !== 'show') return { stdout: '' };
+      const file = path.join(home, '.config/systemd/user', args.at(-1));
+      const exists = await stat(file).then(() => true, () => false);
+      return { stdout: `LoadState=${exists ? 'loaded' : 'not-found'}\nFragmentPath=${exists ? file : ''}\nDropInPaths=\nActiveState=${starts ? 'active' : 'inactive'}\n` };
+    },
+  });
+  await writeFile(path.join(directory, 'catalog.json'), JSON.stringify([{ id: 'example--tool', name: 'Tool', repo: 'example/tool', githubUrl,
+    category: 'CLI', categoryLabel: 'CLI', primaryLanguage: '', description: '', tags: [], defaultInstallCommand: '', customCommand: '', customNotes: '' }]));
+  const act = async body => {
+    const plan = await (await send('plan', body)).json();
+    assert.ok(plan.id, JSON.stringify(plan));
+    const result = await send('execute', { planId: plan.id });
+    assert.equal(result.status, 200, await result.text());
+  };
+  const { candidates } = await (await send('detect', { githubUrl })).json();
+  await act({ action: 'install', githubUrl, recipe: candidates[0].recipe });
+  const receipts = async () => (await (await fetch(`${origin}/api/installer`)).json()).receipts;
+  const [cli] = await receipts();
+  await act({ action: 'create-service', componentId: cli.id, args: [] });
+  service = (await receipts()).find(item => item.kind === 'service');
+  const response = await post({ message: 'Start the service.' });
+  assert.equal(response.status, 200);
+  assert.equal((await response.json()).plans[0].id, proposal.planId);
+  assert.equal((await send('approve', { planId: proposal.planId }, await assistantToken())).status, 200);
+  assert.equal(starts, 1);
+});
+
 test('Card Install hands fresh server-owned context to Codex and only proposes a skill Plan', async t => {
   let clock = Date.parse('2026-11-21T12:00:00Z');
   const card = { id: 'example--tool', name: 'Tool', repo: 'example/tool', githubUrl, category: 'Skills', categoryLabel: 'Skills',
@@ -937,7 +1008,7 @@ test('chat answers using allowlisted DotCode MCP tools, with server-owned creden
     };
     const { result: { tools } } = await rpc('tools/list');
     assert.deepEqual(tools.map(tool => tool.name), mcp.enabled_tools);
-    assert.ok(tools.every(tool => tool.annotations.readOnlyHint));
+    assert.ok(tools.every(tool => tool.annotations.readOnlyHint === (tool.name !== 'plan')));
     for (const name of ['execute', 'list_unmanaged']) {
       assert.equal((await rpc('tools/call', { name })).error?.code, -32602);
     }

@@ -92,7 +92,7 @@ const icons = { cli: Terminal, "desktop-app": Monitor, skill: BookOpen, mcp: Mes
 const actionLabels = { install: "Install", enable: "Enable", disable: "Disable", uninstall: "Uninstall" };
 const repoLabel = (url: string) => url.slice("https://github.com/".length).replace(/\/$/, "").replace(/\.git$/i, "");
 type PlanComponent = { componentId: string; description: string; version: string };
-type Plan = { id: string; expiresAt: number } & (PlanComponent | { description: string; components: PlanComponent[] });
+type Plan = { id: string; action: string; expiresAt: number } & (PlanComponent | { description: string; components: PlanComponent[] });
 type Choice = { label: string; description: string };
 type ChatRequest = { message: string; githubUrls?: string[]; installCardId?: string };
 type Message = { role: "user" | "assistant"; text: string; planIds?: string[]; choices?: Choice[]; scope?: string; choiceGeneration?: number };
@@ -291,7 +291,7 @@ function Prototype({ catalog }: { catalog?: ReturnType<typeof useCatalog> }) {
       });
       if (response.status === 401) setPairingToken("");
       await readApiJson(response);
-      setPlanNotice(decision === "approve" ? "Installed. See the Card for its status." : "Plan rejected.");
+      setPlanNotice(decision === "approve" ? "Plan applied. See the Card for its status." : "Plan rejected.");
       if (decision === "approve") await catalog?.refreshCatalog();
     } catch (error) {
       setPlanError(error instanceof Error && !(error instanceof TypeError) ? error.message : "Could not reach DotCode. Check the connection and try again.");
@@ -384,14 +384,14 @@ function Prototype({ catalog }: { catalog?: ReturnType<typeof useCatalog> }) {
         </article>; })}</div> : <div className="empty"><Search size={24} /><h2>{cards.length ? "No matching repositories" : "Your Library is empty"}</h2><p>{cards.length ? "Try another search or clear your filters." : "Use Add repository to search GitHub and save your first Card."}</p>{cards.length > 0 && <button className="button" onClick={() => { setQuery(""); setKind("all"); setStatus("all"); }}>Clear filters</button>}</div>}
         {catalog && <section className="unmanaged-inventory pending-plans" aria-labelledby="plans-heading">
           <h2 id="plans-heading" ref={plansHeading} tabIndex={-1}>Pending Plans</h2>
-          <p>Proposed by the Assistant or another MCP client. Nothing installs until you approve.</p>
+          <p>Proposed by the Assistant or another MCP client. Nothing changes until you approve.</p>
           {planNotice && <p role="status">{planNotice}</p>}
           {planError && <p role="alert" className="library-error">{planError}</p>}
           {!pairingToken && plans.length > 0 && <p>Pair this page in the Assistant to approve or reject.</p>}
           {plans.length ? <ul aria-label="Pending Plans">{plans.map(plan => <li key={plan.id} id={`plan-${plan.id}`}>
             {'components' in plan ? <><strong>Install {plan.components.length} Components</strong>
               <ul>{plan.components.map(component => <li key={component.componentId}>{component.description} Version <code>{displayVersion(component.version)}</code></li>)}</ul></>
-              : <><strong>{plan.description}</strong><br />Version <code>{displayVersion(plan.version)}</code> · </>}
+              : <><strong>{plan.description}</strong><br />{plan.action === "install" && <>Version <code>{displayVersion(plan.version)}</code> · </>}</>}
             Expires <time dateTime={new Date(plan.expiresAt).toISOString()}>{new Date(plan.expiresAt).toLocaleTimeString()}</time>
             <div className="plan-actions"><button className="button primary" disabled={decidingPlan || !pairingToken} onClick={() => void decidePlan(plan, "approve")}>Approve</button><button className="button" disabled={decidingPlan || !pairingToken} onClick={() => void decidePlan(plan, "reject")}>Reject</button></div>
           </li>)}</ul> : <p>No pending Plans.</p>}

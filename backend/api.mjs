@@ -248,7 +248,8 @@ export function attachApi(app, {
   const mcpPlan = ({ id, link, ...plan }, req) => ({ planId: id, ...plan, link: (localOrigin(req) || '') + link });
   // Opt in by name on both sides of MCP so the Assistant bearer cannot reach other tools.
   let assistant;
-  const readTools = ['search', 'repo_info', 'detect', 'list_components'];
+  const readTools = ['search', 'repo_info', 'detect', 'list_components', 'service_status'];
+  const serviceActions = ['create-service', 'start', 'stop', 'enable', 'disable', 'autostart', 'uninstall'];
   attachMcp(app, { isLocal: isLocalRequest, token, assistant: () => assistant, tools: [
     { name: 'search', description: 'Search GitHub repositories (or inspect one URL / owner/repo) with Detector badges, like DotCode Search.',
       inputSchema: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] },
@@ -277,18 +278,32 @@ export function attachApi(app, {
     { name: 'list_unmanaged', description: 'List Unmanaged CLIs, skills, subagents, plugins, user units and older apps with name and port conflict warnings. Display only.',
       inputSchema: { type: 'object', properties: {} },
       call: whenIdle(() => installer.unmanaged()) },
-    { name: 'plan', readOnlyHint: false, description: 'Propose one install Plan for the selected Components from a single Library Card. The user approves the entire Plan; this tool does not install anything.',
+    { name: 'service_status', description: 'Read user service state, declared TCP port, listener and login autostart. Omit componentId to list services. Does not read logs.',
+      inputSchema: { type: 'object', properties: { componentId: { type: 'string' } } },
+      call: whenIdle(({ componentId }, scope) => installer.serviceStatus(componentId, { githubUrl: scope?.card?.githubUrl })) },
+    { name: 'plan', readOnlyHint: false, description: 'Propose service changes, or install selected Components from a single Library Card. In chat, installs require Card Install. The user approves the Plan; this tool never executes it.',
       inputSchema: { type: 'object', additionalProperties: false, properties: {
-        action: { type: 'string', enum: ['install'] }, githubUrl: githubUrlSchema,
+        action: { type: 'string', enum: ['install', ...serviceActions] }, githubUrl: githubUrlSchema,
+        componentId: { type: 'string', description: 'Service Receipt ID, or the installed CLI Receipt ID for create-service.' },
+        args: { type: 'array', items: { type: 'string' }, description: 'Literal arguments, one per array item, for create-service. No shell; omit the CLI binary itself.' },
+        port: { type: 'integer', minimum: 1, maximum: 65535, description: 'Optional TCP port for create-service. The CLI arguments must still configure the listener.' },
+        autostart: { type: 'boolean', description: 'Required for the autostart action; enable or disable login autostart.' },
         subpath: { type: 'string', description: 'Legacy single-skill selection. Omit if using subpaths or recipe.' },
         subpaths: { type: 'array', minItems: 1, maxItems: 20, uniqueItems: true, items: { type: 'string' },
           description: 'Selected skill directories from Detector skillPaths. Use an empty string entry for a root skill.' },
         recipe: { type: 'object', description: 'Optional CLI, AppImage or MCP Recipe exactly as returned in detect candidates[].recipe. May be used with subpaths.' },
         agent: { type: 'string', enum: ['codex', 'claude'], description: 'Required for an MCP Recipe. The coding agent whose user config will be changed.' },
-      }, required: ['action', 'githubUrl'] },
+      }, required: ['action'] },
       call: exclusive(async (args, scope, req) => {
         const { action, githubUrl, recipe } = args;
-        if (action !== 'install' || Object.keys(args).some(key => !['action', 'githubUrl', 'subpath', 'subpaths', 'recipe', 'agent'].includes(key))) {
+        if (serviceActions.includes(action)) {
+          const fields = ['action', 'componentId', ...(action === 'create-service' ? ['args', 'port'] : action === 'autostart' ? ['autostart'] : [])];
+          if (Object.keys(args).some(key => !fields.includes(key))) throw new InstallerError('INVALID_INPUT', 'Only supply fields for the selected service operation.');
+          const proposal = await installer.plan(args, undefined, 'mcp', false, scope?.signal, scope?.card?.githubUrl);
+          scope?.planIds.add(proposal.id);
+          return mcpPlan(proposal, req);
+        }
+        if (action !== 'install' || scope && !scope.card || Object.keys(args).some(key => !['action', 'githubUrl', 'subpath', 'subpaths', 'recipe', 'agent'].includes(key))) {
           throw new InstallerError('INVALID_INPUT', 'Select detected Components for an install Plan.');
         }
         const key = `https://github.com/${githubRepo(githubUrl)}`;
@@ -303,7 +318,10 @@ export function attachApi(app, {
       }) },
     { name: 'plan_status', description: 'Look up a proposed Plan by its ID. Does not approve or execute it.',
       inputSchema: { type: 'object', properties: { planId: { type: 'string' } }, required: ['planId'] },
-      call: ({ planId }, _scope, req) => mcpPlan(installer.planStatus(planId), req) },
+      call: ({ planId }, scope, req) => {
+        if (scope && !scope.planIds.has(planId)) throw new InstallerError('NOT_FOUND', 'Plan not found in this chat turn.');
+        return mcpPlan(installer.planStatus(planId), req);
+      } },
   ] });
   app.use('/api', (req, res, next) => {
     if (!isLocalRequest(req)) return res.status(403).json({ error: 'Local, same-origin requests only.' });
@@ -357,12 +375,13 @@ export function attachApi(app, {
         }
       }
       signal.throwIfAborted();
-      const tools = card ? [...readTools, 'plan', 'plan_status'] : readTools;
+      const tools = [...readTools, 'plan', 'plan_status'];
       const scope = assistant = { token: newBearer(), tools, card, planIds: new Set(), signal };
       const { reply, choices } = await answerChat({ message: message.trim(), githubUrls: card ? [card.githubUrl] : repos, card,
         history: history.map(({ role, text }) => ({ role, text })), mcpUrl: `${origin}/mcp`,
         token: scope.token, tools, signal, createCodex });
-      if (!res.destroyed) res.json({ reply, ...(choices.length && { choices }), ...(card && { plans: installer.listPlans().filter(plan => scope.planIds.has(plan.id)) }) });
+      const plans = installer.listPlans().filter(plan => scope.planIds.has(plan.id));
+      if (!res.destroyed) res.json({ reply, ...(choices.length && { choices }), ...((card || plans.length) && { plans }) });
     } catch (error) {
       // SDK errors can contain raw provider responses, URLs or credentials.
       const auth = /\b(?:401|unauthorized|authentication|not logged in|api key)\b/i.test(error.message);
@@ -396,6 +415,10 @@ export function attachApi(app, {
   });
   app.get('/api/installer', async (_req, res) => {
     try { res.json(await installer.snapshot()); }
+    catch (error) { installerFailure(res, error); }
+  });
+  app.get('/api/installer/services/:id', async (req, res) => {
+    try { res.json(await installer.serviceStatus(req.params.id, { logs: req.query.logs === '1' })); }
     catch (error) { installerFailure(res, error); }
   });
   app.get('/api/installer/unmanaged', async (_req, res) => {

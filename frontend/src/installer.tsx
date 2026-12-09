@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import type { ManageableItem } from './data/items';
 
 type ReceiptFields = {
@@ -40,14 +40,21 @@ type McpReceipt = ReceiptFields & {
   recipe: { backend: 'mcp'; source: Source };
   activations: { mcp: Activation };
 };
-export type Receipt = SkillReceipt | CliReceipt | DesktopAppReceipt | McpReceipt;
-export type InstallKind = Receipt['kind'];
+type ServiceStatus = { state: string; enabled?: boolean; autostart?: boolean; port?: number; listening?: boolean; logs?: string[]; logsError?: string; error?: string };
+type ServiceReceipt = Omit<ReceiptFields, 'storePath'> & {
+  kind: 'service';
+  recipe: { backend: 'systemd'; source: Source; cliId: string };
+  activations: { unit: Activation };
+  service: ServiceStatus;
+};
+export type Receipt = SkillReceipt | CliReceipt | DesktopAppReceipt | McpReceipt | ServiceReceipt;
+export type InstallKind = Exclude<Receipt['kind'], 'service'>;
 
 export const displayVersion = (version: string) => /^[a-f\d]{40}$/.test(version) ? version.slice(0, 12) : version;
 
 // ponytail: summarize the first CLI in the Card header; show each CLI's details in its own row.
 export function primaryReceipt(receipts: Receipt[] = []) {
-  return receipts.find(receipt => receipt.kind === 'cli') ?? receipts[0];
+  return receipts.find(receipt => receipt.kind === 'cli') ?? receipts.find(receipt => receipt.kind !== 'service');
 }
 
 export function mergeInstallerReceipts(items: ManageableItem[], receipts: Receipt[]): ManageableItem[] {
@@ -102,6 +109,85 @@ export function UpdateApproval({ plan, disabled, onApprove, onCancel }: { plan: 
   </section>;
 }
 
+function NewService({ cli, locked, act }: { cli: CliReceipt; locked: boolean; act: (body: Record<string, unknown>) => Promise<void> }) {
+  return <details className="w-full text-xs">
+    <summary className="cursor-pointer">Run {cli.name} as a service</summary>
+    <form className="mt-2 flex flex-col items-start gap-2" onSubmit={event => {
+      event.preventDefault();
+      const fields = new FormData(event.currentTarget);
+      const args = String(fields.get('args') ?? '').split(/\r?\n/).filter(line => line.length);
+      const port = String(fields.get('port') ?? '');
+      void act({ action: 'create-service', componentId: cli.id, args, ...(port && { port: Number(port) }) });
+    }}>
+      <label className="w-full">CLI arguments (one per line, no shell or secrets)
+        <textarea className="block w-full rounded border border-(--ctp-surface2) bg-(--ctp-base) p-2" name="args" rows={3} disabled={locked} />
+      </label>
+      <label>TCP port to monitor (optional)
+        <input className="ml-2 rounded border border-(--ctp-surface2) bg-(--ctp-base) p-1" type="number" min={1} max={65535} name="port" disabled={locked} />
+      </label>
+      <p>Configure the listener in the CLI arguments. Login autostart is on by default; creating the unit does not start it now.</p>
+      <button type="submit" className="rt-button rt-primary" disabled={locked}>Create service</button>
+    </form>
+  </details>;
+}
+
+function ServiceControls({ receipt, locked, act }: { receipt: ServiceReceipt; locked: boolean; act: (body: Record<string, unknown>) => Promise<void> }) {
+  const [details, setDetails] = useState<ServiceStatus>();
+  const [readError, setReadError] = useState('');
+  const [showLogs, setShowLogs] = useState(false);
+  const [refresh, setRefresh] = useState(0);
+  useEffect(() => {
+    if (locked) return;
+    const controller = new AbortController();
+    const url = `/api/installer/services/${receipt.id}${showLogs ? '?logs=1' : ''}`;
+    const load = async () => {
+      try {
+        const response = await fetch(url, { signal: controller.signal });
+        const data = await response.json();
+        if (controller.signal.aborted) return;
+        if (!response.ok) throw new Error(data.error || 'Could not read service status.');
+        setDetails(data);
+        setReadError('');
+      } catch (error) {
+        if (!controller.signal.aborted) setReadError(error instanceof Error ? error.message : 'Could not read service status.');
+      }
+    };
+    void load();
+    // ponytail: poll visible Cards; add streaming only if live journal output is needed.
+    const timer = window.setInterval(() => { if (!document.hidden) void load(); }, 10000);
+    return () => { controller.abort(); window.clearInterval(timer); };
+  }, [receipt.id, locked, showLogs, refresh]);
+  const info = details ?? receipt.service;
+  const enabled = info.enabled ?? receipt.activations.unit.enabled;
+  const running = ['active', 'activating', 'reloading', 'refreshing'].includes(info.state);
+  const error = info.error;
+  const change = (action: string, fields = {}) => {
+    void act({ action, componentId: receipt.id, ...fields }).then(() => setRefresh(value => value + 1));
+  };
+  return <section className="flex min-w-0 flex-col gap-2 border-t border-(--ctp-surface1) pt-2" aria-label={`Service ${receipt.name}`}>
+    <div className="flex flex-wrap items-center gap-x-2 text-xs">
+      <strong className="break-all">{receipt.name}</strong><span>{info.state}</span>
+      {info.port !== undefined && <span>TCP {info.port} · {info.listening === undefined ? 'unknown' : info.listening ? 'listening' : 'not listening'}</span>}
+    </div>
+    <div className="flex flex-wrap gap-2">
+      <button type="button" role="switch" aria-label={`Enable ${receipt.name}`} aria-checked={enabled} disabled={locked || Boolean(error)}
+        className="rt-button" onClick={() => change(enabled ? 'disable' : 'enable')}>Unit: {enabled ? 'On' : 'Off'}</button>
+      <button type="button" role="switch" aria-label={`Autostart ${receipt.name} on login`} aria-checked={Boolean(info.autostart)} disabled={locked || !enabled || Boolean(error)}
+        className="rt-button" onClick={() => change('autostart', { autostart: !info.autostart })}>Login autostart: {info.autostart ? 'On' : 'Off'}</button>
+      <button type="button" disabled={locked || !enabled || Boolean(error) || info.state === 'deactivating'} className="rt-button"
+        onClick={() => change(running ? 'stop' : 'start')}>{running ? 'Stop' : 'Start'}</button>
+      <button type="button" disabled={locked || Boolean(error)} className="rt-button" onClick={() => change('uninstall')}>Remove service</button>
+    </div>
+    {(readError || error) && <p role="alert" className="text-xs text-(--ctp-red)">{readError || error}</p>}
+    <details className="text-xs" onToggle={event => setShowLogs(event.currentTarget.open)}>
+      <summary className="cursor-pointer">Recent logs (last 50 lines)</summary>
+      {showLogs && (info.logsError ? <p>{info.logsError}</p> : info.logs?.length ?
+        <pre tabIndex={0} className="mt-2 max-h-48 overflow-auto whitespace-pre-wrap wrap-anywhere rounded bg-(--ctp-base) p-2">{info.logs.join('\n')}</pre>
+        : <p>{error || readError ? 'Logs unavailable.' : info.logs ? 'No journal entries.' : 'Loading logs…'}</p>)}
+    </details>
+  </section>;
+}
+
 export function InstallerControls({ item, onChanged, onInstall, installDisabled }: { item: ManageableItem; onChanged: () => Promise<void>; onInstall: (kind?: InstallKind) => void; installDisabled?: boolean }) {
   const [working, setWorking] = useState(false);
   const [error, setError] = useState('');
@@ -136,7 +222,7 @@ export function InstallerControls({ item, onChanged, onInstall, installDisabled 
       setError(failure instanceof Error ? failure.message : 'Installer request failed.');
     } finally { setWorking(false); }
   };
-  const act = (body: Record<string, unknown>) => void apply(() => executeInstallerAction(body));
+  const act = (body: Record<string, unknown>) => apply(() => executeInstallerAction(body));
   const locked = working || Boolean(approval);
   const versionControls = (receipt: Receipt) => {
     if (receipt.recipe.backend !== 'files' && receipt.recipe.backend !== 'nix') return null;
@@ -154,16 +240,21 @@ export function InstallerControls({ item, onChanged, onInstall, installDisabled 
     </>;
   };
   return <div className="skill-controls flex flex-col gap-2" onClick={event => event.stopPropagation()} aria-busy={working}>
-    {receipts.map(receipt => receipt.kind === 'cli' ? <div key={receipt.id} className="flex flex-wrap items-center gap-2">
+    {receipts.map(receipt => {
+      if (receipt.kind === 'service') return <ServiceControls key={receipt.id} receipt={receipt} locked={locked} act={act} />;
+      const hasService = receipt.kind === 'cli' && receipts.some(item => item.kind === 'service' && item.recipe.cliId === receipt.id);
+      return receipt.kind === 'cli' ? <div key={receipt.id} className="flex flex-wrap items-center gap-2">
       <span className="text-xs">CLI {receipt.name} · {receipt.recipe.backend === 'mise' ? `mise (${receipt.recipe.source.type}:${receipt.recipe.source.package})` : receipt.recipe.source.type === 'flake' ? 'repository flake' : `nixpkgs#${receipt.recipe.source.attribute}`} · {displayVersion(receipt.version)} · {receipt.status}</span>
       <code className="text-xs">{receipt.activations.cli.path}</code>
       {/* One wrapper per CLI: the switch adds or removes DotCode's own wrapper; the Store version stays. */}
       <button type="button" role="switch" aria-label={`Enable ${receipt.name} on PATH`} aria-checked={receipt.activations.cli.enabled}
-        disabled={locked || receipt.status === 'conflict'} className="rt-button" onClick={() => act({ action: receipt.activations.cli.enabled ? 'disable' : 'enable', componentId: receipt.id })}>
+        disabled={locked || receipt.status === 'conflict' || (hasService && receipt.activations.cli.enabled)} className="rt-button" onClick={() => act({ action: receipt.activations.cli.enabled ? 'disable' : 'enable', componentId: receipt.id })}>
         PATH: {receipt.activations.cli.enabled ? 'On' : 'Off'}
       </button>
       {versionControls(receipt)}
-      <button type="button" disabled={locked} className="rt-button" onClick={() => act({ action: 'uninstall', componentId: receipt.id })}>Uninstall</button>
+      <button type="button" disabled={locked || hasService} className="rt-button" onClick={() => act({ action: 'uninstall', componentId: receipt.id })}>Uninstall</button>
+      {hasService ? <p className="w-full text-xs">Remove the service before disabling or uninstalling this CLI.</p>
+        : <NewService cli={receipt} locked={locked || receipt.status !== 'enabled'} act={act} />}
       {receipt.needsPath && <p className="text-xs">Add {receipt.activations.cli.path.slice(0, receipt.activations.cli.path.lastIndexOf('/'))} to PATH to run {receipt.name}.</p>}
       {receipt.error && <p role="alert" className="text-xs text-(--ctp-red)">{receipt.error}</p>}
     </div> : receipt.kind !== 'skill' ? (() => {
@@ -195,7 +286,8 @@ export function InstallerControls({ item, onChanged, onInstall, installDisabled 
       {versionControls(receipt)}
       <button type="button" aria-label={`Uninstall ${receipt.name}`} disabled={locked || receipt.status === 'conflict'} className="rt-button" onClick={() => act({ action: 'uninstall', componentId: receipt.id })}>Uninstall</button>
       {receipt.error && <p role="alert" className="text-xs text-(--ctp-red)">{receipt.error}</p>}
-    </div>)}
+    </div>;
+    })}
     {/* Without a Receipt, an existing installation remains display-only. */}
     {item.installed && !receipts.length
       ? <span className="text-xs" title="Installed without DotCode. Manage it with the tool that installed it.">Unmanaged · display only</span>
