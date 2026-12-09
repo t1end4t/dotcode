@@ -631,6 +631,119 @@ test('Card Install offers an AppImage and a matching nixpkgs CLI without confusi
   assert.deepEqual(await (await fetch(origin + '/api/installer')).json(), { receipts: [] });
 });
 
+async function launcherRepairFixture(t) {
+  const home = await mkdtemp(path.join(tmpdir(), 'dotcode-launcher-chat-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const runtime = path.join(home, 'nix-store/appimage-run');
+  const requests = [];
+  const { origin, post, assistantToken } = await serve(t, ({ config, env }) => ({ startThread: () => ({ run: async () => {
+    const call = async (name, args) => (await (await fetch(config.mcp_servers.dotcode.url, { method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${env.DOTCODE_MCP_TOKEN}` },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }) })).json()).result;
+    const { receipts } = JSON.parse((await call('list_components', {})).content[0].text);
+    const app = receipts.find(item => item.kind === 'desktop-app');
+    const result = await call('plan', { action: 'repair', componentId: app.id });
+    if (result.isError) return { finalResponse: JSON.parse(result.content[0].text).message };
+    return { finalResponse: 'Review the launcher repair Plan.' };
+  } }) }), '127.0.0.1', {
+    home, searchPath: '', nixRoots: [path.dirname(runtime)],
+    fetchRemote: async url => {
+      const { pathname } = new URL(url);
+      requests.push(pathname);
+      if (pathname.includes('/commits/')) return Response.json({ sha: 'a'.repeat(40) });
+      if (pathname.includes('/git/trees/')) return Response.json({ tree: [] });
+      if (pathname.includes('/releases/download/')) return new Response('abc');
+      if (pathname.includes('/releases/')) return Response.json({ tag_name: 'v1.0.0', assets: [{ name: 'tool.AppImage', size: 3 }] });
+      return Response.json({ full_name: 'example/tool', name: 'Tool' });
+    },
+    run: async (program, args) => {
+      if (program === 'gh' || args[0] === 'search') return { stdout: '{}' };
+      assert.equal(program, 'nix');
+      assert.equal(args[0], 'build');
+      requests.push('build appimage-run');
+      await mkdir(path.join(runtime, 'bin'), { recursive: true });
+      await writeFile(path.join(runtime, 'bin/appimage-run'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+      await symlink(runtime, args[args.indexOf('--out-link') + 1]);
+      return { stdout: '' };
+    },
+  });
+  const send = (route, body, token) => fetch(`${origin}/api/${route}`, { method: 'POST',
+    headers: { 'content-type': 'application/json', ...(token && { authorization: `Bearer ${token}` }) }, body: JSON.stringify(body) });
+  const act = async body => {
+    const plan = await (await send('installer/plan', body)).json();
+    assert.ok(plan.id, JSON.stringify(plan));
+    const response = await send('installer/execute', { planId: plan.id });
+    assert.equal(response.status, 200, await response.text());
+  };
+  const receipts = async () => (await (await fetch(`${origin}/api/installer`)).json()).receipts;
+  assert.equal((await send('catalog/cards', { githubUrl })).status, 201);
+  const { candidates } = await (await send('installer/detect', { githubUrl })).json();
+  await act({ action: 'install', githubUrl, recipe: candidates.find(item => item.kind === 'desktop-app').recipe });
+  const [receipt] = await receipts();
+  return { post, send, assistantToken, act, receipts, receipt, requests };
+}
+
+test('chat approval repairs a missing AppImage launcher in place and uninstall removes it', async t => {
+  const { post, send, assistantToken, act, receipts, receipt, requests } = await launcherRepairFixture(t);
+  const { launcher } = receipt.activations;
+  const entry = await readFile(launcher.path, 'utf8');
+  await rm(launcher.path);
+  assert.equal((await receipts())[0].status, 'disabled');
+  requests.length = 0;
+
+  const chat = await post({ message: 'Repair the missing Tool launcher.' });
+  const result = await chat.json();
+  assert.equal(chat.status, 200, JSON.stringify(result));
+  assert.equal(result.plans?.length, 1, JSON.stringify(result));
+  const [plan] = result.plans;
+  assert.equal(plan.componentId, receipt.id);
+  assert.match(plan.description, /launcher/i);
+  assert.equal(plan.status, 'pending');
+  await assert.rejects(stat(launcher.path), { code: 'ENOENT' });
+  assert.equal((await send('installer/execute', { planId: plan.id })).status, 400);
+  const approved = await send('installer/approve', { planId: plan.id }, await assistantToken());
+  assert.equal(approved.status, 200, await approved.text());
+  assert.deepEqual(await receipts(), [receipt]);
+  assert.equal(await readFile(launcher.path, 'utf8'), entry);
+  assert.equal(await readFile(path.join(receipt.storePath, 'app.AppImage'), 'utf8'), 'abc');
+  assert.deepEqual(requests, []);
+
+  await act({ action: 'uninstall', componentId: receipt.id });
+  await assert.rejects(stat(launcher.path), { code: 'ENOENT' });
+  assert.deepEqual(await receipts(), []);
+});
+
+test('launcher repair reports conflicts at proposal and approval without changing the user’s launcher', async t => {
+  const { post, send, assistantToken, receipts, receipt, requests } = await launcherRepairFixture(t);
+  const { path: launcher } = receipt.activations.launcher;
+  const userEntry = '[Desktop Entry]\nType=Application\nName=User launcher\nExec=/bin/true\n';
+  await writeFile(launcher, userEntry);
+  requests.length = 0;
+  const ask = async () => {
+    const response = await post({ message: 'Repair the missing Tool launcher.' });
+    const result = await response.json();
+    assert.equal(response.status, 200, JSON.stringify(result));
+    return result;
+  };
+  const blocked = await ask();
+  assert.match(blocked.reply, /Path is not owned/);
+  assert.ok(blocked.reply.includes(launcher));
+  assert.equal(blocked.plans, undefined);
+  assert.equal(await readFile(launcher, 'utf8'), userEntry);
+
+  await rm(launcher);
+  const { plans: [plan] } = await ask();
+  await writeFile(launcher, userEntry, { flag: 'wx' });
+  const approval = await send('installer/approve', { planId: plan.id }, await assistantToken());
+  assert.equal(approval.status, 409);
+  const conflict = await approval.json();
+  assert.equal(conflict.code, 'CONFLICT');
+  assert.ok(conflict.error.includes(launcher));
+  assert.equal(await readFile(launcher, 'utf8'), userEntry);
+  assert.equal((await receipts())[0].status, 'conflict');
+  assert.deepEqual(requests, []);
+});
+
 test('Card chat can propose a pinned MCP registration for the chosen agent without installing it', async t => {
   const pkg = { name: 'tool', version: '1.2.3', bin: 'server.js', repository: githubUrl, dist: { tarball: 'https://registry.npmjs.org/tool/-/tool-1.2.3.tgz' } };
   const { origin, post } = await serve(t, ({ config, env }) => ({ startThread: () => ({ run: async () => {
