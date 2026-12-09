@@ -281,10 +281,10 @@ export function attachApi(app, {
     { name: 'service_status', description: 'Read user service state, declared TCP port, listener and login autostart. Omit componentId to list services. Does not read logs.',
       inputSchema: { type: 'object', properties: { componentId: { type: 'string' } } },
       call: whenIdle(({ componentId }, scope) => installer.serviceStatus(componentId, { githubUrl: scope?.card?.githubUrl })) },
-    { name: 'plan', readOnlyHint: false, description: 'Propose service changes, or install selected Components from a single Library Card. In chat, installs require Card Install. The user approves the Plan; this tool never executes it.',
+    { name: 'plan', readOnlyHint: false, description: 'Propose service changes, repair a missing AppImage launcher, or install selected Components from a single Library Card. In chat, installs require Card Install. The user approves the Plan; this tool never executes it.',
       inputSchema: { type: 'object', additionalProperties: false, properties: {
-        action: { type: 'string', enum: ['install', ...serviceActions] }, githubUrl: githubUrlSchema,
-        componentId: { type: 'string', description: 'Service Receipt ID, or the installed CLI Receipt ID for create-service.' },
+        action: { type: 'string', enum: ['install', 'repair', ...serviceActions] }, githubUrl: githubUrlSchema,
+        componentId: { type: 'string', description: 'Desktop app Receipt ID for repair, CLI Receipt ID for create-service, or service Receipt ID for other service operations.' },
         args: { type: 'array', items: { type: 'string' }, description: 'Literal arguments, one per array item, for create-service. No shell; omit the CLI binary itself.' },
         port: { type: 'integer', minimum: 1, maximum: 65535, description: 'Optional TCP port for create-service. The CLI arguments must still configure the listener.' },
         autostart: { type: 'boolean', description: 'Required for the autostart action; enable or disable login autostart.' },
@@ -296,9 +296,9 @@ export function attachApi(app, {
       }, required: ['action'] },
       call: exclusive(async (args, scope, req) => {
         const { action, githubUrl, recipe } = args;
-        if (serviceActions.includes(action)) {
+        if (action === 'repair' || serviceActions.includes(action)) {
           const fields = ['action', 'componentId', ...(action === 'create-service' ? ['args', 'port'] : action === 'autostart' ? ['autostart'] : [])];
-          if (Object.keys(args).some(key => !fields.includes(key))) throw new InstallerError('INVALID_INPUT', 'Only supply fields for the selected service operation.');
+          if (Object.keys(args).some(key => !fields.includes(key))) throw new InstallerError('INVALID_INPUT', 'Only supply fields for the selected operation.');
           const proposal = await installer.plan(args, undefined, 'mcp', false, scope?.signal, scope?.card?.githubUrl);
           scope?.planIds.add(proposal.id);
           return mcpPlan(proposal, req);

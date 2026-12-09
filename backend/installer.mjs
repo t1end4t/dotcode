@@ -367,7 +367,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
 
   async function plan(body, detection, origin = 'ui', pinDetection = false, signal, scopedGithubUrl) {
     signal?.throwIfAborted();
-    if (!body || !['install', 'enable', 'disable', 'uninstall', ...versionActions, ...serviceActions].includes(body.action)) throw new InstallerError('INVALID_INPUT', 'Invalid installer action.');
+    if (!body || !['install', 'enable', 'disable', 'uninstall', 'repair', ...versionActions, ...serviceActions].includes(body.action)) throw new InstallerError('INVALID_INPUT', 'Invalid installer action.');
     const { action, githubUrl, subpath, subpaths, recipe, ref, agent } = body;
     const installing = action === 'install';
     let selections = [body];
@@ -396,11 +396,11 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     for (const selection of selections) {
       signal?.throwIfAborted();
       let receipt, kind, activationKey, current;
-      if (action === 'create-service' || !installing && saved.receipts.some(item => item.id === body.componentId && item.kind === 'service')) {
+      if (action === 'create-service' || !installing && action !== 'repair' && saved.receipts.some(item => item.id === body.componentId && item.kind === 'service')) {
         entries.push(await planService(body, saved.receipts, scopedGithubUrl));
         continue;
       }
-      if (serviceActions.includes(action) || origin === 'mcp' && !installing) throw new InstallerError('INVALID_INPUT', 'Choose a service or a CLI to run as a service.');
+      if (serviceActions.includes(action) || origin === 'mcp' && !installing && action !== 'repair') throw new InstallerError('INVALID_INPUT', 'Choose a service or a CLI to run as a service.');
       if (installing) {
         const value = source(selection);
         kind = kinds.get(installKinds.get(selection.recipe ? selection.recipe.backend : 'files'));
@@ -415,13 +415,20 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
       } else {
         receipt = saved.receipts.find(receipt => receipt.id === body.componentId);
         if (!receipt) throw new InstallerError('INVALID_INPUT', 'Choose an installed Component.');
+        if (action === 'repair') {
+          if (receipt.kind !== 'desktop-app') throw new InstallerError('INVALID_INPUT', 'Choose an installed AppImage desktop app.');
+          if (scopedGithubUrl && githubKey(receipt.recipe.source.githubUrl) !== githubKey(scopedGithubUrl)) {
+            throw new InstallerError('INVALID_INPUT', 'Choose a Component from the selected Card.');
+          }
+        }
         kind = kinds.get(receipt.kind);
         checkCliDependents(receipt, saved.receipts, action);
-        if (action === 'enable' || action === 'disable') {
+        if (action === 'enable' || action === 'disable' || action === 'repair') {
           activationKey = kind.activationKey(body.agent);
           if (!activationKey) throw new InstallerError('INVALID_INPUT', 'Choose an agent.');
         }
         current = await activations(receipt, kind);
+        if (action === 'repair' && current.launcher.enabled) throw new InstallerError('INVALID_INPUT', 'The launcher is already present.');
         await checkStore(receipt, kind);
       }
       const versionPlan = versionActions.includes(action) ? await planVersion(receipt, kind, action, signal) : undefined;
@@ -430,7 +437,8 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     signal?.throwIfAborted();
     const components = entries.map(({ receipt, candidate, autostart }) => ({ componentId: receipt.id, version: candidate?.version ?? receipt.version,
       description: receipt.kind === 'service' ? describeService(action, receipt, autostart)
-        : installing && (origin === 'mcp' || ['desktop-app', 'mcp'].includes(receipt.kind)) ? describeInstall(receipt) : `${action} ${receipt.name}` }));
+        : action === 'repair' ? `Restore the menu launcher for ${receipt.name} ${receipt.version} at ${receipt.activations.launcher.path}. Reuse the installed AppImage without downloading it.`
+          : installing && (origin === 'mcp' || ['desktop-app', 'mcp'].includes(receipt.kind)) ? describeInstall(receipt) : `${action} ${receipt.name}` }));
     const id = randomUUID();
     const proposal = { id, link: `/#plan-${id}`, source: origin, status: 'pending', action,
       ...(components.length === 1 ? components[0] : { components, description: components.map(component => component.description).join(' ') }),
@@ -763,7 +771,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
       return;
     }
     const target = current[activationKey].path;
-    const enabled = action === 'enable';
+    const enabled = action === 'enable' || action === 'repair';
     if (enabled === current[activationKey].enabled) return;
     if (enabled) await createActivation(receipt, kind, target);
     else await deleteActivation(receipt, kind, target);
