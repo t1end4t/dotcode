@@ -1,5 +1,6 @@
-import { appImageDigest, appImageRecipe, appImageUrl, createGithub, detectorSource, githubKey, referenceBadge } from './github.mjs';
-import { miseEnv, miseRecipe, nixpkgs, validBinary } from './mise.mjs';
+import { appImageRecipe, createGithub, detectorSource, githubKey, referenceBadge, releaseAssetUrl } from './github.mjs';
+import { assetDigest, miseEnv, miseRecipe, nixpkgs, validBinary } from './mise.mjs';
+import { foreignElf, variantLabel } from './release.mjs';
 import { createAgentMcp } from './agent-mcp.mjs';
 import { createService, listeningTcpPorts, validServiceArgs, validServicePort } from './service.mjs';
 import { execFile } from 'node:child_process';
@@ -54,7 +55,7 @@ const runCommand = async (file, args, options) => {
   }
 };
 
-export function createInstaller({ directory, home = homedir(), run = runCommand, fetchRemote = globalThis.fetch, now = Date.now, searchPath = process.env.PATH ?? '', env = process.env, nixRoots = ['/nix/store'], loadInstallations = async () => [] } = {}) {
+export function createInstaller({ directory, home = homedir(), run = runCommand, fetchRemote = globalThis.fetch, now = Date.now, searchPath = process.env.PATH ?? '', env = process.env, nixRoots = ['/nix/store'], loadInstallations = async () => [], readMachine } = {}) {
   home = path.resolve(home);
   directory = path.resolve(directory ?? process.env.DOTCODE_HOME ?? path.join(home, '.dotcode'));
   const contains = (root, target) => target === root || target.startsWith(root + path.sep);
@@ -436,9 +437,10 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     }
     signal?.throwIfAborted();
     const components = entries.map(({ receipt, candidate, autostart }) => ({ componentId: receipt.id, version: candidate?.version ?? receipt.version,
+      ...(receipt.recipe.variant && { variant: { name: receipt.recipe.variant, asset: receipt.recipe.source.asset } }),
       description: receipt.kind === 'service' ? describeService(action, receipt, autostart)
         : action === 'repair' ? `Restore the menu launcher for ${receipt.name} ${receipt.version} at ${receipt.activations.launcher.path}. Reuse the installed AppImage without downloading it.`
-          : installing && (origin === 'mcp' || ['desktop-app', 'mcp'].includes(receipt.kind)) ? describeInstall(receipt) : `${action} ${receipt.name}` }));
+          : installing && (receipt.recipe.variant || origin === 'mcp' || ['desktop-app', 'mcp'].includes(receipt.kind)) ? describeInstall(receipt) : `${action} ${receipt.name}` }));
     const id = randomUUID();
     const proposal = { id, link: `/#plan-${id}`, source: origin, status: 'pending', action,
       ...(components.length === 1 ? components[0] : { components, description: components.map(component => component.description).join(' ') }),
@@ -454,10 +456,10 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
   }
 
   function describeInstall(receipt) {
-    const { githubUrl, subpath, type, attribute, package: packageName } = receipt.recipe.source;
+    const { githubUrl, subpath, type, attribute, package: packageName, asset, digest } = receipt.recipe.source;
+    const variant = receipt.recipe.variant ? `${variantLabel(receipt.recipe.variant)}: ${asset}` : asset;
     if (receipt.kind === 'desktop-app') {
-      const { asset, digest } = receipt.recipe.source;
-      return `Install AppImage ${receipt.name} ${receipt.version} (${asset}) from ${githubUrl} and add a menu launcher.${digest ? '' : ' No source digest; the download will be unverified.'}`;
+      return `Install AppImage ${receipt.name} ${receipt.version} (${variant}) from ${githubUrl} and add a menu launcher.${digest ? '' : ' No source digest; the download will be unverified.'}`;
     }
     if (receipt.kind === 'mcp') {
       const agent = receipt.agent === 'codex' ? 'Codex' : 'Claude Code';
@@ -465,7 +467,8 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     }
     if (receipt.recipe.backend === 'mise') {
       const { requirements } = receipt.recipe;
-      return `Install ${receipt.name} ${receipt.version} via mise (${type}:${packageName}) from ${githubUrl}${requirements.length ? ` (${requirements.join(', ')} via Nix)` : ''}.`;
+      const runtime = receipt.runtime === 'nix-alien' ? ' Use nix-alien via Nix if the executable needs a foreign loader.' : '';
+      return `Install ${receipt.name} ${receipt.version}${receipt.prerelease ? ' (prerelease)' : ''} via mise (${type}:${packageName}) from ${githubUrl}${variant ? ` (${variant})` : ''}${requirements.length ? ` (${requirements.join(', ')} via Nix)` : ''}.${runtime}`;
     }
     if (receipt.kind === 'cli') return `Install CLI ${receipt.name} from ${type === 'flake' ? `the ${githubUrl} flake` : `nixpkgs#${attribute}`} as ${receipt.activations.cli.path}.`;
     return `Install ${receipt.name} from ${githubUrl} (${subpath || 'repository root'}) for Codex and Claude.`;
@@ -934,10 +937,15 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
   const shellQuote = value => "'" + value.replaceAll("'", "'\\''") + "'";
   const requirementsDir = receipt => path.join(receipt.storePath, 'requirements');
   const binaryPath = receipt => path.join(receipt.storePath, 'bin', receipt.name);
+  const nixAlien = 'github:thiagokokada/nix-alien/a9d3619774b7508f5d52baa09a4449a61b72c8bc#nix-alien';
+  const alienBin = receipt => path.join(requirementsDir(receipt), 'nix-alien/bin/nix-alien');
   const wrapper = receipt => {
     const requirements = receipt.recipe.requirements?.map(name => path.join(requirementsDir(receipt), name, 'bin')) ?? [];
     const scopedPath = requirements.length ? `export PATH=${shellQuote(requirements.join(':'))}\${PATH:+:$PATH}\n` : '';
-    return `#!/bin/sh\n# managed-by: dotcode\n# component: ${receipt.id}\n${scopedPath}exec ${shellQuote(binaryPath(receipt))} "$@"\n`;
+    const loader = receipt.runtime === 'nix-ld'
+      ? 'export NIX_LD="${NIX_LD:-/run/current-system/sw/share/nix-ld/lib/ld.so}"\nexport NIX_LD_LIBRARY_PATH="${NIX_LD_LIBRARY_PATH:-/run/current-system/sw/share/nix-ld/lib}"\n' : '';
+    const command = receipt.runtime === 'nix-alien' ? [alienBin(receipt), binaryPath(receipt), '--'] : [binaryPath(receipt)];
+    return `#!/bin/sh\n# managed-by: dotcode\n# component: ${receipt.id}\n${scopedPath}${loader}exec ${command.map(shellQuote).join(' ')} "$@"\n`;
   };
 
   const nixJSON = async (args, signal) => {
@@ -956,7 +964,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     `p: assert (p.type or null) == "derivation"; { ${nixCliFields} outputPath = (p.bin or p).outPath; }`,
     ...(flake ? ['--no-accept-flake-config', '--no-write-lock-file', '--option', 'pure-eval', 'true', '--option', 'allow-import-from-derivation', 'false'] : []),
   ], signal);
-  const github = createGithub({ fetchRemote, run, now, env, probeFlakeCli: async (repo, commit, signal) => {
+  const github = createGithub({ fetchRemote, run, now, env, readMachine, probeFlakeCli: async (repo, commit, signal) => {
     const reference = `github:${repo}/${commit}`;
     let metadata;
     try { metadata = await nixPackage(`${reference}#`, true, signal); }
@@ -983,7 +991,8 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     const value = source(body);
     if (cardDetection) requirePinnedDetection(cardDetection);
     const commit = cardDetection?.commit;
-    const { detection: { badges, commit: version, error }, recipes, mcpExecutables, appImages, warnings } = await github.detect(value.githubUrl, {
+    const { detection: { badges, commit: version, error }, recipes, mcpExecutables, appImages, warnings,
+      releaseCandidates, excludedAssets, machine } = await github.detect(value.githubUrl, {
       ref: commit ?? value.ref,
       // Inspect the pinned tree and release, not a newer HEAD or a different latest release.
       appImage: cardDetection?.badges.includes('AppImage'),
@@ -993,11 +1002,21 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
       signal,
     });
     if (commit && version !== commit) throw new InstallerError('CONFLICT', 'Detector revision did not match the Card. Refresh detection and try again.');
-    const candidates = value.subpath ? [] : recipes.map(recipe => ({ kind: 'cli', recipe, reason: `Compatible ${recipe.source.type} Recipe; prefer mise over Nix for this CLI.` }));
-    for (const recipe of mcpExecutables) candidates.push({ kind: 'mcp', recipe: mcpRecipe(recipe),
+    const releaseEvidence = recipe => {
+      const { confidence, prerelease } = releaseCandidates.get(recipe);
+      return { confidence, prerelease, reason: `${variantLabel(recipe.variant)} ${prerelease ? 'prerelease' : 'release'} asset ${recipe.source.asset}. ${confidence === 'confident'
+        ? 'Filename matches the host architecture.' : 'No architecture label; compatibility is not confirmed.'}` };
+    };
+    const candidates = value.subpath ? [] : recipes.map(recipe => ({ kind: 'cli', recipe, ...(releaseCandidates.has(recipe)
+      ? releaseEvidence(recipe) : { reason: `Compatible ${recipe.source.type} Recipe; prefer mise over Nix for this CLI.` }) }));
+    if (!value.subpath) for (const recipe of mcpExecutables) candidates.push({ kind: 'mcp', recipe: mcpRecipe(recipe),
       reason: `MCP signals and a published executable; register a version-pinned ${recipe.source.type === 'npm' ? 'npx' : 'uvx'} wrapper for the selected agent.` });
-    for (const recipe of appImages) candidates.push({ kind: 'desktop-app', recipe, reason: `GitHub release AppImage; launch with appimage-run on NixOS.${recipe.source.digest ? '' : ' No source digest.'}` });
-    if (!error && referenceBadge(badges)) return { candidates, version, warnings };
+    if (!value.subpath) for (const recipe of appImages) {
+      const evidence = releaseEvidence(recipe);
+      candidates.push({ kind: 'desktop-app', recipe, ...evidence, reason: `${evidence.reason} Launch with appimage-run on NixOS.${recipe.source.digest ? '' : ' No source digest.'}` });
+    }
+    const result = { candidates, version, warnings, ...(machine && { machine, excludedAssets }) };
+    if (!error && referenceBadge(badges)) return result;
     const candidate = (type, attribute, reason) => ({ kind: 'cli', recipe: { backend: 'nix', source: { ...value, type, attribute } }, reason });
     // ponytail: flake detection offers the default package; enumerate variants when selection is supported.
     if (!value.subpath && badges.includes('Nix flake')) {
@@ -1007,7 +1026,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
       candidates.push(candidate('nixpkgs', attribute, 'Matching nixpkgs package is preferred after the repository flake on NixOS.'));
     }
     signal?.throwIfAborted();
-    return { candidates, version, warnings };
+    return result;
   }
 
   async function* nixpkgsMatches(githubUrl, warnings, signal) {
@@ -1092,18 +1111,22 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
   const mise = {
     validReceipt(receipt, value, ids) {
       const { recipe, version, id } = receipt;
-      const normalized = miseRecipe(value, recipe.source.type, recipe.source.package, recipe.version, recipe.binary);
+      const normalized = miseRecipe(value, recipe.source.type, recipe.source.package, recipe.version, recipe.binary,
+        recipe.source.asset, recipe.variant, recipe.source.digest);
       const legacyCargo = normalized?.source.type === 'cargo' && isDeepStrictEqual(recipe, { ...normalized, requirements: ['cargo', 'rustc', 'gcc'] });
       return normalized && !value.subpath && (isDeepStrictEqual(recipe, normalized) || legacyCargo) && version === normalized.version
+        && (receipt.runtime === undefined || !!normalized.variant && ['nix-ld', 'nix-alien'].includes(receipt.runtime))
         && receipt.name === normalized.binary && id === miseId(normalized) && !ids.has(id) && receipt.storePath === miseStorePath(id, version);
     },
     async planInstall({ value, recipe, receipts, detection, pinDetection, signal }) {
-      const { candidates } = await detect(value, pinDetection ? detection : undefined, signal);
-      const selected = candidates.find(candidate => isDeepStrictEqual(candidate.recipe, recipe))?.recipe;
-      if (!selected) throw new InstallerError('INVALID_INPUT', 'Choose a detected mise Recipe for this Card.');
+      const { candidates, machine } = await detect(value, pinDetection ? detection : undefined, signal);
+      const candidate = candidates.find(candidate => isDeepStrictEqual(candidate.recipe, recipe));
+      if (!candidate) throw new InstallerError('INVALID_INPUT', 'Choose a detected mise Recipe for this Card.');
+      const { recipe: selected, prerelease } = candidate;
       const id = availableId(receipts, miseId(selected));
       const { version, binary: name } = selected;
       return { id, name, kind: 'cli', recipe: selected, version, storePath: miseStorePath(id, version),
+        ...(prerelease && { prerelease }), ...(selected.variant && machine?.nixos && { runtime: machine.nixLd ? 'nix-ld' : 'nix-alien' }),
         installedAt: new Date(now()).toISOString(), activations: { cli: { path: path.join(cliDirectory(), name) } } };
     },
     async installStore(receipt) {
@@ -1136,7 +1159,10 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
         const tool = path.join(storePath, 'tool');
         const scopedEnv = miseEnv(directory, cwd, paths, env);
         if (type === 'pipx') scopedEnv.UV_PYTHON = path.join(requirementsDir(receipt), 'python3/bin/python3');
-        await run(path.join(miseOutput, 'bin/mise'), ['--no-config', 'install-into', `${type}:${name}@${version}`, tool],
+        // Keep GitHub provenance checks, but give mise the exact approved URL and tag.
+        const { asset, digest } = recipe.source;
+        const pin = asset ? `[platforms_linux_${process.arch}_url=${releaseAssetUrl(recipe)},version_prefix=""${receipt.prerelease ? ',prerelease=true' : ''}${digest ? `,checksum=${digest}` : ''}]` : '';
+        await run(path.join(miseOutput, 'bin/mise'), ['--no-config', 'install-into', `${type}:${name}${pin}@${version}`, tool],
           { ...options, cwd, env: scopedEnv });
         const executable = async target => {
           const binary = await resolved(target);
@@ -1161,6 +1187,16 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
           if (matches.size === 1) [binary] = matches;
         }
         if (!binary) throw new InstallerError('INVALID_SOURCE', 'mise output must contain exactly one selected executable CLI.');
+        if (receipt.runtime) {
+          if (!await foreignElf(binary)) delete receipt.runtime;
+          else if (receipt.runtime === 'nix-alien') {
+            // Nix's out-link roots the pinned Requirement for the lifetime of this Store entry.
+            await run('nix', ['build', nixAlien, '--out-link', path.join(requirementsDir(receipt), 'nix-alien')], options);
+            if (!fromNix(await resolved(alienBin(receipt))) || !isExecutable(await stat(alienBin(receipt)).catch(() => null))) {
+              throw new InstallerError('INVALID_SOURCE', 'Nix did not provide an executable nix-alien Requirement.');
+            }
+          }
+        }
         await mkdir(path.dirname(binaryPath(receipt)));
         await symlink(path.relative(path.dirname(binaryPath(receipt)), binary), binaryPath(receipt));
       } catch (error) {
@@ -1251,7 +1287,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
 
   async function downloadAppImage(recipe, target) {
     const signal = AbortSignal.timeout(10 * 60_000);
-    let url = appImageUrl(recipe);
+    let url = releaseAssetUrl(recipe);
     for (let redirects = 0; redirects <= 3; redirects++) {
       const response = await fetchRemote(url, { redirect: 'manual', signal });
       if ([301, 302, 303, 307, 308].includes(response.status)) {
@@ -1292,8 +1328,8 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     activationKey: () => 'launcher',
     validReceipt(receipt, value, ids) {
       const { id, name, recipe, version, digest, unverified } = receipt;
-      const normalized = appImageRecipe(value, version, recipe.source.asset, recipe.source.size, recipe.source.digest);
-      return normalized && isDeepStrictEqual(recipe, normalized) && appImageDigest(digest)
+      const normalized = appImageRecipe(value, version, recipe.source.asset, recipe.source.size, recipe.source.digest, recipe.variant);
+      return normalized && isDeepStrictEqual(recipe, normalized) && assetDigest(digest)
         && unverified === !recipe.source.digest && (unverified || digest === recipe.source.digest)
         && id === appImageId(value) && !ids.has(id) && validName(name) && name === value.githubUrl.split('/').at(-1)
         && receipt.storePath === appImageStore(id, version) && receipt.activations?.launcher?.path === launcherPath(name, id);

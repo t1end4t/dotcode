@@ -9,7 +9,7 @@ import { createInstaller } from '../backend/installer.mjs';
 
 const githubUrl = 'https://github.com/example/hello';
 
-async function fixture(t, type = 'npm', { publish = (_url, data) => Response.json(data), prebuilt = true } = {}) {
+async function fixture(t, type = 'npm', { publish = (_url, data) => Response.json(data), prebuilt = true, assets, releaseTag, interpreter, machine = { platform: 'linux', arch: process.arch, libc: 'glibc', acceleration: {} } } = {}) {
   const manifest = {
     npm: ['package.json', 'cli.js', JSON.stringify({ name: 'hello', version: '1.2.3', bin: 'cli.js' })],
     pipx: ['pyproject.toml', 'hello.py', '[project]\nname = "hello"\nversion = "1.2.3"\n\n[project.scripts]\nhello = "hello:main"\n'],
@@ -21,6 +21,7 @@ async function fixture(t, type = 'npm', { publish = (_url, data) => Response.jso
   const version = backendType === 'github' ? 'v1.2.3' : '1.2.3';
   const packageName = backendType === 'github' ? 'example/hello' : 'hello';
   const command = type === 'github' ? 'hi' : 'hello';
+  const archive = `${command}_1.2.3_linux_${process.arch === 'arm64' ? 'arm64' : 'amd64'}.tar.gz`;
   const root = await mkdtemp(path.join(tmpdir(), "dotcode-mise-'"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const directory = path.join(root, 'data');
@@ -34,15 +35,34 @@ async function fixture(t, type = 'npm', { publish = (_url, data) => Response.jso
     calls.push([file, args, options]);
     if (file === 'nix' && args[0] === 'build') {
       if (args.includes('--out-link')) await symlink(toolchain, args.at(-1));
+      if (args[1].endsWith('#nix-alien')) await writeFile(path.join(toolchain, 'bin/nix-alien'),
+        '#!/bin/sh\n[ "$2" = -- ] || exit 1\nshift 2\nprintf "nix-alien: %s\\n" "$1"\n', { mode: 0o755 });
       return { stdout: toolchain + '\n' };
     }
     assert.equal(file, path.join(toolchain, 'bin/mise'));
-    assert.deepEqual(args.slice(0, 3), ['--no-config', 'install-into', `${backendType}:${packageName}@${version}`]);
+    const selectedAsset = assets?.[1] ?? archive;
+    const pinned = backendType === 'github' ? `[platforms_linux_${process.arch}_url=${githubUrl}/releases/download/${releaseTag ?? version}/${selectedAsset},version_prefix=""]` : '';
+    assert.deepEqual(args.slice(0, 3), ['--no-config', 'install-into', `${backendType}:${packageName}${pinned}@${releaseTag ?? version}`]);
     const target = args.at(-1);
     const bin = backendType === 'github' ? path.join(target, 'release', 'nested', 'bin') : path.join(target, 'bin');
     await mkdir(bin, { recursive: true });
     const script = type === 'npm' ? '#!/usr/bin/env node\nconsole.log(process.argv[2]);\n' : '#!/bin/sh\nprintf "%s\\n" "$1"\n';
-    await writeFile(path.join(bin, command), script, { mode: 0o755 });
+    let program = script;
+    if (interpreter) {
+      // Minimal ELF64 header and PT_INTERP; it is inspected but never executed by the test.
+      const loader = Buffer.from(interpreter + '\0');
+      program = Buffer.alloc(120 + loader.length);
+      program.set([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1]);
+      program.writeBigUInt64LE(64n, 32);
+      program.writeUInt16LE(64, 52);
+      program.writeUInt16LE(56, 54);
+      program.writeUInt16LE(1, 56);
+      program.writeUInt32LE(3, 64);
+      program.writeBigUInt64LE(120n, 72);
+      program.writeBigUInt64LE(BigInt(loader.length), 96);
+      loader.copy(program, 120);
+    }
+    await writeFile(path.join(bin, command), program, { mode: 0o755 });
     return { stdout: '' };
   };
   const registry = {
@@ -60,14 +80,15 @@ async function fixture(t, type = 'npm', { publish = (_url, data) => Response.jso
     if (url.includes('/git/trees/')) return Response.json({ tree: manifest.slice(0, 2).map(path => ({ path, type: 'blob', mode: '100644' })) });
     if (url.includes('/contents/')) return Response.json({ content: Buffer.from(manifest[2]).toString('base64') });
     if (url.endsWith('/releases/latest')) {
+      if (assets) return Response.json({ tag_name: releaseTag ?? 'v1.2.3', assets: assets.map(name => ({ name })) });
       if (['cargo', 'github', 'go'].includes(type)) return Response.json({ tag_name: 'v1.2.3', assets: prebuilt ? [
-        { name: `${command}_1.2.3_linux_${process.arch === 'arm64' ? 'arm64' : 'amd64'}.tar.gz` },
+        { name: archive },
       ] : [] });
       return new Response(null, { status: 404 });
     }
     return Response.json({ topics: [] });
   };
-  const options = { directory, home, searchPath: '', run, fetchRemote, nixRoots: [toolchain], env: { GITHUB_TOKEN: 'fixture-secret' } };
+  const options = { directory, home, searchPath: '', run, fetchRemote, readMachine: async () => machine, nixRoots: [toolchain], env: { GITHUB_TOKEN: 'fixture-secret' } };
   return { directory, calls, options, version, installer: createInstaller(options) };
 }
 
@@ -107,6 +128,109 @@ for (const type of ['npm', 'pipx', 'cargo', 'github', 'go']) test(`${type === 'g
   }
   assert.deepEqual((await restarted.snapshot()).receipts, []);
   for (const target of [wrapper, receipt.storePath]) await assert.rejects(stat(target), { code: 'ENOENT' });
+});
+
+test('Detector offers CPU and supported GPU builds and explains excluded release assets', async t => {
+  const { installer } = await fixture(t, 'github', {
+    machine: { platform: 'linux', arch: 'x64', libc: 'glibc', acceleration: { vulkan: true, cuda: '12.8' } },
+    releaseTag: 'b4200', assets: [
+      'llama-b4200-bin-ubuntu-cuda-13.0-x64.tar.gz', 'llama-b4200-bin-ubuntu-cuda-12.8-x64.tar.gz',
+      'llama-b4200-bin-ubuntu-vulkan-x64.tar.gz', 'llama-b4200-bin-ubuntu-x64.tar.gz',
+      'llama-b4200-bin-ubuntu-rocm-x64.tar.gz', 'llama-b4200-bin-ubuntu-arm64.tar.gz',
+      'llama-b4200-bin-win-x64.zip', 'llama-b4200-bin-linux-amd64-musl.tar.gz',
+      'cudart-llama-b4200-bin-ubuntu-cuda-12.8-x64.tar.gz',
+    ],
+  });
+  const { candidates, excludedAssets } = await installer.detect({ githubUrl });
+  assert.deepEqual(candidates.map(({ recipe }) => [recipe.version, recipe.binary, recipe.variant, recipe.source.asset]), [
+    ['b4200', 'llama', 'cpu', 'llama-b4200-bin-ubuntu-x64.tar.gz'],
+    ['b4200', 'llama', 'cuda', 'llama-b4200-bin-ubuntu-cuda-12.8-x64.tar.gz'],
+    ['b4200', 'llama', 'vulkan', 'llama-b4200-bin-ubuntu-vulkan-x64.tar.gz'],
+  ]);
+  const reasons = Object.fromEntries(excludedAssets.map(({ asset, reason }) => [asset, reason]));
+  assert.match(reasons['llama-b4200-bin-ubuntu-cuda-13.0-x64.tar.gz'], /CUDA.*12\.8/);
+  assert.match(reasons['llama-b4200-bin-ubuntu-rocm-x64.tar.gz'], /ROCm/i);
+  assert.match(reasons['llama-b4200-bin-ubuntu-arm64.tar.gz'], /architecture/i);
+  assert.match(reasons['llama-b4200-bin-win-x64.zip'], /OS/i);
+  assert.match(reasons['llama-b4200-bin-linux-amd64-musl.tar.gz'], /libc/i);
+  assert.match(reasons['cudart-llama-b4200-bin-ubuntu-cuda-12.8-x64.tar.gz'], /runtime/i);
+});
+
+test('Detector finds tagged llama.cpp binaries when the stable release contains only a nightly pointer', async () => {
+  const githubUrl = 'https://github.com/ggml-org/llama.cpp';
+  const { detect } = createInstaller({
+    readMachine: async () => ({ platform: 'linux', arch: 'x64', libc: 'glibc', acceleration: {} }),
+    env: { GITHUB_TOKEN: 'fixture-secret' }, run: async () => ({ stdout: '{}' }),
+    fetchRemote: async url => {
+      const { pathname, search } = new URL(url);
+      if (pathname.includes('/commits/')) return Response.json({ sha: 'a'.repeat(40) });
+      if (pathname.includes('/git/trees/')) return Response.json({ tree: [] });
+      if (pathname.endsWith('/releases/latest')) return Response.json({ tag_name: 'v1.1.1', assets: [{ name: 'nightly-tag.txt' }] });
+      if (pathname.endsWith('/releases') && search === '?per_page=5') return Response.json([
+        { tag_name: 'b4201', draft: true, assets: [{ name: 'llama-b4201-bin-ubuntu-x64.tar.gz' }] },
+        { tag_name: 'b4200', prerelease: true, assets: [{ name: 'llama-b4200-bin-ubuntu-x64.tar.gz' }] },
+      ]);
+      return Response.json({});
+    },
+  });
+  const [{ recipe }] = (await detect({ githubUrl })).candidates;
+  assert.equal(recipe.version, 'b4200');
+  assert.equal(recipe.binary, 'llama-cli');
+  assert.equal(recipe.source.asset, 'llama-b4200-bin-ubuntu-x64.tar.gz');
+});
+
+test('Plan approval installs the exact selected asset and the Receipt preserves it', async t => {
+  const arch = process.arch === 'arm64' ? 'arm64' : 'amd64';
+  const asset = `hi-b4200-ubuntu-vulkan-${arch}.tar.gz`;
+  const { installer, options, calls } = await fixture(t, 'github', {
+    machine: { platform: 'linux', arch: process.arch, libc: 'glibc', acceleration: { vulkan: true } },
+    releaseTag: 'b4200', assets: [`hi-b4200-ubuntu-${arch}.tar.gz`, asset, `hi-b4200-ubuntu-rocm-${arch}.tar.gz`],
+  });
+  const { candidates } = await installer.detect({ githubUrl });
+  const recipe = candidates.find(({ recipe }) => recipe.variant === 'vulkan').recipe;
+  const forged = { ...recipe, source: { ...recipe.source, asset: `hi-b4200-ubuntu-rocm-${arch}.tar.gz` }, variant: 'rocm' };
+  await assert.rejects(installer.plan({ action: 'install', githubUrl, recipe: forged }), { code: 'INVALID_INPUT' });
+  const plan = await installer.plan({ action: 'install', githubUrl, recipe });
+  assert.deepEqual(plan.variant, { name: 'vulkan', asset });
+  assert.match(plan.description, /Vulkan.*hi-b4200-ubuntu-vulkan/);
+  assert.deepEqual(calls, []);
+  await installer.execute(plan.id);
+  const [receipt] = (await createInstaller(options).snapshot()).receipts;
+  assert.equal(receipt.status, 'enabled');
+  assert.equal(receipt.recipe.source.asset, asset);
+  assert.equal(receipt.recipe.variant, 'vulkan');
+});
+
+test('NixOS wrappers use nix-alien only for release executables that need a foreign loader', async t => {
+  const foreign = process.arch === 'arm64' ? '/lib/ld-linux-aarch64.so.1' : '/lib64/ld-linux-x86-64.so.2';
+  for (const [label, nixLd, interpreter, needsAlien] of [
+    ['foreign ELF without nix-ld', false, foreign, true],
+    ['foreign ELF with nix-ld', true, foreign, false],
+    ['already patched ELF', false, '/nix/store/example-glibc/lib/ld.so', false],
+    ['script', false, undefined, false],
+  ]) await t.test(label, async t => {
+    const { installer, options, calls } = await fixture(t, 'github', {
+      interpreter, machine: { platform: 'linux', arch: process.arch, libc: 'glibc', nixos: true, nixLd, acceleration: {} },
+    });
+    const { candidates: [{ recipe }] } = await installer.detect({ githubUrl });
+    const plan = await installer.plan({ action: 'install', githubUrl, recipe });
+    assert.deepEqual(calls, []);
+    await installer.execute(plan.id);
+    const restarted = createInstaller(options);
+    const [receipt] = (await restarted.snapshot()).receipts;
+    assert.equal(receipt.status, 'enabled');
+    const wrapper = receipt.activations.cli.path;
+    const text = await readFile(wrapper, 'utf8');
+    assert.equal(text.includes('/requirements/nix-alien/bin/nix-alien'), needsAlien);
+    assert.equal(calls.some(([, args]) => args[1]?.endsWith('#nix-alien')), needsAlien);
+    if (needsAlien) {
+      assert.equal((await promisify(execFile)(wrapper, ['two words'])).stdout, 'nix-alien: two words\n');
+      const runtime = path.join(receipt.storePath, 'requirements/nix-alien');
+      assert.ok((await stat(runtime)).isDirectory());
+      await restarted.execute((await restarted.plan({ action: 'uninstall', componentId: receipt.id })).id);
+      await assert.rejects(stat(runtime), { code: 'ENOENT' });
+    } else if (nixLd) assert.match(text, /NIX_LD_LIBRARY_PATH/);
+  });
 });
 
 test('registry recipes require the same published repository, version and executable', async t => {

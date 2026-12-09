@@ -12,6 +12,8 @@ type ReceiptFields = {
   error?: string;
 };
 type Source = { githubUrl: string; subpath: string; ref: string };
+type ReleaseVariant = 'cpu' | 'cuda' | 'rocm' | 'vulkan';
+const variantLabels = { cpu: 'CPU', cuda: 'CUDA', rocm: 'ROCm', vulkan: 'Vulkan' };
 type Activation = { path: string; enabled: boolean };
 export type SkillReceipt = ReceiptFields & {
   kind: 'skill';
@@ -22,14 +24,14 @@ export type CliReceipt = ReceiptFields & {
   kind: 'cli';
   recipe:
     | { backend: 'nix'; binary: string; source: Source & { type: 'flake' | 'nixpkgs'; attribute: string } }
-    | { backend: 'mise'; binary: string; version: string; requirements: string[]; source: Source & { type: 'npm' | 'pipx' | 'cargo' | 'go' | 'github'; package: string } };
+    | { backend: 'mise'; binary: string; version: string; requirements: string[]; variant?: ReleaseVariant; source: Source & { type: 'npm' | 'pipx' | 'cargo' | 'go' | 'github'; package: string; asset?: string } };
   activations: { cli: Activation };
   needsPath?: boolean;
 };
 
 export type DesktopAppReceipt = ReceiptFields & {
   kind: 'desktop-app';
-  recipe: { backend: 'appimage'; version: string; source: Source & { asset: string; size: number; digest?: string } };
+  recipe: { backend: 'appimage'; version: string; variant?: ReleaseVariant; source: Source & { asset: string; size: number; digest?: string } };
   digest: string;
   unverified: boolean;
   activations: { launcher: Activation };
@@ -243,8 +245,10 @@ export function InstallerControls({ item, onChanged, onInstall, installDisabled 
     {receipts.map(receipt => {
       if (receipt.kind === 'service') return <ServiceControls key={receipt.id} receipt={receipt} locked={locked} act={act} />;
       const hasService = receipt.kind === 'cli' && receipts.some(item => item.kind === 'service' && item.recipe.cliId === receipt.id);
+      const variantText = 'variant' in receipt.recipe && receipt.recipe.variant
+        ? ` · ${variantLabels[receipt.recipe.variant]} (${receipt.recipe.source.asset})` : '';
       return receipt.kind === 'cli' ? <div key={receipt.id} className="flex flex-wrap items-center gap-2">
-      <span className="text-xs">CLI {receipt.name} · {receipt.recipe.backend === 'mise' ? `mise (${receipt.recipe.source.type}:${receipt.recipe.source.package})` : receipt.recipe.source.type === 'flake' ? 'repository flake' : `nixpkgs#${receipt.recipe.source.attribute}`} · {displayVersion(receipt.version)} · {receipt.status}</span>
+      <span className="text-xs">CLI {receipt.name} · {receipt.recipe.backend === 'mise' ? `mise (${receipt.recipe.source.type}:${receipt.recipe.source.package})` : receipt.recipe.source.type === 'flake' ? 'repository flake' : `nixpkgs#${receipt.recipe.source.attribute}`} · {displayVersion(receipt.version)}{variantText} · {receipt.status}</span>
       <code className="text-xs">{receipt.activations.cli.path}</code>
       {/* One wrapper per CLI: the switch adds or removes DotCode's own wrapper; the Store version stays. */}
       <button type="button" role="switch" aria-label={`Enable ${receipt.name} on PATH`} aria-checked={receipt.activations.cli.enabled}
@@ -262,7 +266,7 @@ export function InstallerControls({ item, onChanged, onInstall, installDisabled 
       const label = receipt.kind === 'desktop-app' ? 'Launcher' : receipt.agent === 'codex' ? 'Codex' : 'Claude Code';
       const context = receipt.kind === 'desktop-app' ? 'in the application menu' : `for ${label}`;
       return <div key={receipt.id} className="flex flex-wrap items-center gap-2">
-        <span className="text-xs">{receipt.kind === 'desktop-app' ? 'AppImage' : 'MCP'} {receipt.name} · {receipt.version} · {receipt.status}</span>
+        <span className="text-xs">{receipt.kind === 'desktop-app' ? 'AppImage' : 'MCP'} {receipt.name} · {receipt.version}{variantText} · {receipt.status}</span>
         {receipt.kind === 'desktop-app' && receipt.unverified && <span className="text-xs" title="The release did not provide a digest">Unverified</span>}
         <code className="text-xs">{activation.path}</code>
         <button type="button" role="switch" aria-label={`Enable ${receipt.name} ${context}`} aria-checked={activation.enabled}

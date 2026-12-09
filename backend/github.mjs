@@ -1,16 +1,13 @@
 import { execFile } from 'node:child_process';
 import { posix } from 'node:path';
 import { promisify } from 'node:util';
-import { miseRecipe, validBinary } from './mise.mjs';
+import { assetDigest, miseRecipe, validBinary } from './mise.mjs';
+import { archiveName, assessReleaseAsset, readReleaseMachine, releaseAssetName, validVariant } from './release.mjs';
 
 // ponytail: recognize literal fields in conventional root manifests; use a TOML parser for workspace/dynamic fields.
 const section = (text, name) => text.split(/^\s*\[/m).find(part => part.startsWith(`${name}]`))?.split('\n').slice(1).join('\n') ?? '';
 const field = (text, name) => new RegExp(`^${name}\\s*=\\s*['"]([^'"\\r\\n]+)['"]\\s*(?:#.*)?$`, 'm').exec(text)?.[1];
 const commands = text => [...text.matchAll(/^[ \t]*['"]?([\w.+-]+)['"]?[ \t]*=[ \t]*['"][^'"\r\n]+['"]/gm)].map(match => match[1]);
-const releaseArchive = name => {
-  const arch = { x64: /(?:^|[-_.])(?:x86_64|amd64|x64)(?:[-_.]|$)/i, arm64: /(?:^|[-_.])(?:aarch64|arm64)(?:[-_.]|$)/i }[process.arch];
-  return process.platform === 'linux' && typeof name === 'string' && arch?.test(name) && /[-_.]linux[-_.]/i.test(name) && /\.(?:tar\.(?:gz|xz|bz2|zst)|tgz|zip)$/i.test(name);
-};
 
 const invalid = () => Object.assign(new Error('Use a GitHub repository URL such as https://github.com/owner/repo.'), { code: 'INVALID_INPUT' });
 const nonempty = value => typeof value === 'string' && Boolean(value.trim());
@@ -21,24 +18,32 @@ const repoSummary = (repo, metadata) => ({ repo, githubUrl: `https://github.com/
 const releaseDate = release => release === undefined ? undefined : release?.published_at ?? null;
 const releaseTagValid = tag => typeof tag === 'string' && tag.length > 0 && tag.length <= 200 && !['.', '..'].includes(tag) && !/[\s\x00-\x1f\x7f]/.test(tag);
 const assetNameValid = name => typeof name === 'string' && /^[\w.+-]{1,200}\.appimage$/i.test(name);
-export const appImageDigest = digest => typeof digest === 'string' && /^sha256:[\da-f]{64}$/i.test(digest);
-export function appImageRecipe(source, version, asset, size, digest) {
+export function appImageRecipe(source, version, asset, size, digest, variant) {
   if (source.subpath || !releaseTagValid(version) || !assetNameValid(asset) || !Number.isSafeInteger(size) || size < 1 ||
-      (digest !== undefined && !appImageDigest(digest))) return null;
-  return { backend: 'appimage', source: { ...source, asset, size, ...(digest !== undefined && { digest: digest.toLowerCase() }) }, version };
+      (digest !== undefined && !assetDigest(digest)) || (variant !== undefined && !validVariant(variant))) return null;
+  return { backend: 'appimage', source: { ...source, asset, size, ...(digest !== undefined && { digest: digest.toLowerCase() }) }, version,
+    ...(variant !== undefined && { variant }) };
 }
 
-export const appImageUrl = ({ source, version }) => `${source.githubUrl}/releases/download/${encodeURIComponent(version)}/${encodeURIComponent(source.asset)}`;
-const appImageArch = /(?:^|[-_.])(x86_64|amd64|x64|aarch64|arm64|armhf|armv[5-8]l?|aarch64_be|i[3-6]86|x86|ia32|ppc64le|riscv64|s390x)(?=[-_.]|$)/i;
-const hostAppImageArch = { x64: /^(x86_64|amd64|x64)$/i, arm64: /^(aarch64|arm64)$/i }[process.arch];
-function releaseAppImages(release, source) {
-  if (process.platform !== 'linux' || !hostAppImageArch || release?.draft || release?.prerelease || !Array.isArray(release?.assets)) return [];
-  // ponytail: rank conventional filename architecture hints first; unlabeled assets are fallback candidates.
-  return release.assets.filter(asset => assetNameValid(asset?.name))
-    .map(asset => ({ asset, arch: appImageArch.exec(asset.name)?.[1] }))
-    .filter(({ arch }) => !arch || hostAppImageArch.test(arch))
-    .sort((a, b) => Number(Boolean(b.arch)) - Number(Boolean(a.arch)))
-    .map(({ asset }) => appImageRecipe(source, release.tag_name, asset.name, asset.size, asset.digest ?? undefined)).filter(Boolean);
+export const releaseAssetUrl = ({ source, version }) => `${source.githubUrl}/releases/download/${encodeURIComponent(version)}/${encodeURIComponent(source.asset)}`;
+
+const releaseAssets = release => !release?.draft && Array.isArray(release?.assets) ? release.assets.filter(asset =>
+  releaseAssetName(asset?.name) || assetNameValid(asset?.name)) : [];
+
+async function assessRelease(release, readMachine, signal) {
+  const assets = releaseAssets(release);
+  if (!assets.length) return { compatible: [], excludedAssets: [] };
+  const machine = await readMachine(assets.map(asset => asset.name), signal);
+  const compatible = [], excludedAssets = [];
+  for (const asset of assets) {
+    const appImage = assetNameValid(asset.name);
+    const assessment = assessReleaseAsset(asset.name, machine, appImage);
+    if (assessment.reason) excludedAssets.push({ asset: asset.name, reason: assessment.reason });
+    else compatible.push({ asset, appImage, ...assessment });
+  }
+  compatible.sort((a, b) => Number(b.confidence === 'confident') - Number(a.confidence === 'confident') ||
+    Number(b.variant === 'cpu') - Number(a.variant === 'cpu') || a.asset.name.localeCompare(b.asset.name));
+  return { compatible, excludedAssets, machine };
 }
 const releaseLabel = 'the latest GitHub release';
 const isRateLimit = status => status === 403 || status === 429;
@@ -51,9 +56,14 @@ const registryRepo = url => {
   catch { return null; }
 };
 const pythonName = name => name?.toLowerCase().replace(/[-_.]+/g, '-');
-const releaseCommand = asset => asset.split(/[-_.](?:v?\d+\.\d+\.\d+|linux|x86_64|amd64|x64|aarch64|arm64)(?:[-_.]|$)/i)[0];
-const releaseBinaries = release => !release?.draft && !release?.prerelease && Array.isArray(release?.assets)
-  ? new Set(release.assets.map(asset => asset?.name).filter(releaseArchive).map(releaseCommand).filter(validBinary)) : new Set();
+// ponytail: infer the archive stem, then confirm the executable after approval. llama.cpp archives contain llama-cli.
+const releaseCommand = (asset, tag, repo) => {
+  const stem = asset.replace(archiveName, '');
+  const tagIndex = stem.indexOf(tag);
+  const hint = tagIndex > 0 && /[-_.]/.test(stem[tagIndex - 1]) ? stem.slice(0, tagIndex - 1)
+    : stem.split(/[-_.](?:[vb]?\d+(?:\.\d+){0,2}|linux|ubuntu|debian|fedora|alpine|rhel|centos|x86_64|amd64|x64|aarch64|arm64)(?:[-_.]|$)/i)[0];
+  return repo.endsWith('/llama.cpp') && hint === 'llama' ? 'llama-cli' : hint;
+};
 
 async function registryRelease(fetchRemote, { source: { type, package: name }, version }, repo, signal) {
   const packageKey = encodeURIComponent(name), versionKey = encodeURIComponent(version);
@@ -116,7 +126,7 @@ export function githubRepo(value) {
   return repo;
 }
 
-export function createGithub({ fetchRemote = globalThis.fetch, run = promisify(execFile), now = Date.now, env = process.env, probeFlakeCli } = {}) {
+export function createGithub({ fetchRemote = globalThis.fetch, run = promisify(execFile), now = Date.now, env = process.env, probeFlakeCli, readMachine = readReleaseMachine } = {}) {
   const token = async signal => {
     signal?.throwIfAborted();
     if (env.GITHUB_TOKEN?.trim()) return env.GITHUB_TOKEN.trim();
@@ -174,7 +184,15 @@ export function createGithub({ fetchRemote = globalThis.fetch, run = promisify(e
       topics ?? probe(request(`/repos/${repo}`, credential, false, signal).then(repoTopics), 'GitHub repository topics'),
     ]);
     signal?.throwIfAborted();
-    const release = releaseTag && publishedRelease?.tag_name !== releaseTag ? null : publishedRelease;
+    let release = releaseTag && publishedRelease?.tag_name !== releaseTag ? null : publishedRelease;
+    // ponytail: llama.cpp publishes binaries as build-tag prereleases; its stable tag is a pointer.
+    // Keep stable-only detection for other repositories until they need a release-channel policy.
+    const llama = repo === 'ggml-org/llama.cpp' || repo === 'ggerganov/llama.cpp';
+    if (llama && releasePath === 'latest' && release !== undefined && !releaseAssets(release).length) {
+      const recent = await probe(request(`/repos/${repo}/releases?per_page=5`, credential, false, signal), 'recent llama.cpp builds');
+      if (Array.isArray(recent)) release = recent.find(build => /^b\d+$/.test(build?.tag_name) && releaseAssets(build).length) ?? release;
+    }
+    if (release?.prerelease && (!llama || !/^b\d+$/.test(release.tag_name))) release = null;
     const files = tree.filter(entry => entry.type === 'blob' && ['100644', '100755'].includes(entry.mode));
     const paths = new Set(files.map(entry => entry.path));
     const text = async file => {
@@ -228,7 +246,9 @@ export function createGithub({ fetchRemote = globalThis.fetch, run = promisify(e
       npmApp ||= !library && (paths.has('index.js') || nonempty(pkg.main) && paths.has(posix.normalize(pkg.main)));
       if (pkg.dependencies?.['@modelcontextprotocol/sdk'] && !badges.includes('MCP')) badges.push('MCP');
     }
-    const releaseNames = releaseBinaries(release);
+    const { compatible, excludedAssets, machine } = await assessRelease(release, readMachine, signal);
+    const releaseNames = new Set(compatible.filter(({ appImage }) => !appImage)
+      .map(({ asset }) => releaseCommand(asset.name, release.tag_name, repo)).filter(validBinary));
     let [releaseBinary] = releaseNames;
     const cargo = paths.has('Cargo.toml') ? await probe(text('Cargo.toml'), 'Cargo.toml') : '';
     if (cargo) {
@@ -251,9 +271,19 @@ export function createGithub({ fetchRemote = globalThis.fetch, run = promisify(e
       const project = section(python, 'project');
       for (const binary of commands(section(python, 'project.scripts'))) offer('pipx', field(project, 'name'), field(project, 'version'), binary);
     }
-    // mise's Go backend compiles source. Use the GitHub backend for Go projects with a prebuilt release.
-    // ponytail: use the shared archive stem as a command hint. Verify it after approval; variant selection belongs to #46.
-    if (releaseNames.size === 1) offer('github', repo, release.tag_name, releaseBinary);
+    // mise's Go backend compiles source. Use the GitHub backend for prebuilt release assets instead.
+    const releaseCandidates = new Map();
+    for (const { asset, variant, confidence, appImage } of compatible) {
+      const binary = releaseNames.size === 1 ? releaseBinary : releaseCommand(asset.name, release.tag_name, repo);
+      const recipe = appImage ? appImageRecipe(source, release.tag_name, asset.name, asset.size, asset.digest ?? undefined, variant)
+        : miseRecipe(source, 'github', repo, release.tag_name, binary, asset.name, variant, asset.digest ?? undefined);
+      if (!recipe) {
+        excludedAssets.push({ asset: asset.name, reason: 'Missing or unsupported release metadata.' });
+        continue;
+      }
+      releaseCandidates.set(recipe, { confidence, prerelease: release.prerelease === true });
+      if (!appImage) recipes.push(recipe);
+    }
     if (!badges.includes('CLI') && !badges.includes('npm CLI') && recipes.some(recipe => recipe.source.type !== 'npm')) badges.push('CLI');
     if (includeRecipes) {
       const lookups = new Map();
@@ -290,9 +320,10 @@ export function createGithub({ fetchRemote = globalThis.fetch, run = promisify(e
     signal?.throwIfAborted();
     const error = warnings.join(' ');
     return { detection: { source: detectorSource, checkedAt: new Date(now()).toISOString(), commit: version, badges: badges.length ? badges : ['Unknown'], skillPaths,
-      ...((releaseNames.size || badges.includes('AppImage')) && releaseTagValid(release?.tag_name) && { releaseTag: release.tag_name }), ...(error && { error }) },
+      ...(releaseTagValid(release?.tag_name) && { releaseTag: release.tag_name }), ...(error && { error }) },
     recipes, mcpExecutables: !plugin && badges.includes('MCP') ? recipes.filter(recipe => ['npm', 'pipx'].includes(recipe.source.type)) : [],
-    appImages: includeRecipes ? releaseAppImages(release, source) : [], latestReleaseAt: releaseDate(release), warnings };
+    appImages: [...releaseCandidates.keys()].filter(recipe => recipe.backend === 'appimage'), releaseCandidates, excludedAssets, machine,
+    latestReleaseAt: releaseDate(release), warnings };
   }
   async function inspectRepo(repo, credential, onRateLimit) {
     const metadata = await request(`/repos/${repo}`, credential);
