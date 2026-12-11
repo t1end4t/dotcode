@@ -13,7 +13,7 @@ const platforms = {
 };
 const arches = {
   x64: tokens('x86[-_]64|amd64|x64'), arm64: tokens('aarch64(?!_be)|arm64'),
-  ia32: tokens('i[3-6]86|x86(?!_64)|ia32|win32'), arm: tokens('armhf|armel|armv[5-8]l?|arm(?!64)'),
+  ia32: tokens('i[3-6]86|x86(?![-_]64)|ia32|win32'), arm: tokens('armhf|armel|armv[5-8]l?|arm(?!64)'),
   ppc64: tokens('ppc64le|ppc64'), riscv64: tokens('riscv64'), s390x: tokens('s390x'),
   unsupported: tokens('aarch64_be'),
 };
@@ -63,12 +63,12 @@ export function assessReleaseAsset(name, machine, appImage) {
 
 // Inspect PT_INTERP without launching the untrusted executable (including through ldd).
 // ponytail: only native little-endian ELF64 is supported by the Linux release installer.
-export async function foreignElf(target) {
+export async function elfInterpreter(target) {
   const file = await open(target, 'r');
   try {
     const header = Buffer.alloc(64);
     const { bytesRead } = await file.read(header, 0, header.length, 0);
-    if (header.readUInt32BE(0) !== 0x7f454c46) return false;
+    if (header.readUInt32BE(0) !== 0x7f454c46) return;
     const invalid = () => new Error('Release executable has an unsupported ELF header.');
     if (bytesRead !== 64 || header[4] !== 2 || header[5] !== 1 || header[6] !== 1) throw invalid();
     const offset = Number(header.readBigUInt64LE(32));
@@ -83,12 +83,12 @@ export async function foreignElf(target) {
       if (!Number.isSafeInteger(start) || length < 2 || length > 4096 || start + length > size) throw invalid();
       const value = Buffer.alloc(length);
       if ((await file.read(value, 0, length, start)).bytesRead !== length || value.indexOf(0) !== length - 1) throw invalid();
-      return !value.subarray(0, -1).toString('utf8').startsWith('/nix/store/');
+      return value.subarray(0, -1).toString('utf8');
     }
-    return false;
   } finally { await file.close(); }
 }
 
+export const linuxInterpreter = arch => ({ x64: '/lib64/ld-linux-x86-64.so.2', arm64: '/lib/ld-linux-aarch64.so.1' })[arch];
 const exec = promisify(execFile);
 const probe = async (file, args, signal) => {
   try { return (await exec(file, args, { timeout: 2000, maxBuffer: 1024 * 1024, signal })).stdout; }
@@ -101,7 +101,7 @@ export async function readReleaseMachine(assets, signal) {
   const needs = regex => assets.some(asset => regex.test(asset));
   const [os, loader, cpu, cuda, rocm, vulkan] = await Promise.all([
     readFile('/etc/os-release', 'utf8').catch(() => ''),
-    realpath({ x64: '/lib64/ld-linux-x86-64.so.2', arm64: '/lib/ld-linux-aarch64.so.1' }[arch] ?? '/dev/null').catch(() => ''),
+    realpath(linuxInterpreter(arch) ?? '/dev/null').catch(() => ''),
     needs(/avx|x86[-_]64[-_]v[234]/i) ? readFile('/proc/cpuinfo', 'utf8').catch(() => '') : '',
     needs(accelerators.cuda) ? probe('nvidia-smi', [], signal) : '',
     needs(accelerators.rocm) ? probe('rocminfo', [], signal) : '',
@@ -111,7 +111,7 @@ export async function readReleaseMachine(assets, signal) {
   const has = (...flags) => cpuFlags.length && cpuFlags.every(core => flags.every(flag => core.has(flag)));
   const v2 = has('cx16', 'lahf_lm', 'popcnt', 'pni', 'ssse3', 'sse4_1', 'sse4_2');
   const v3 = v2 && has('avx', 'avx2', 'bmi1', 'bmi2', 'f16c', 'fma', 'abm', 'movbe', 'xsave');
-  return { ...machine, nixos: /^ID="?nixos"?$/m.test(os), nixLd: /\/[^/]*-nix-ld-[^/]+\/libexec\/nix-ld$/.test(loader),
+  return { ...machine, nixos: /^ID="?nixos"?$/m.test(os), nixLd: /\/[^/]*-nix-ld-[^/]+\/(?:bin|libexec)\/nix-ld$/.test(loader),
     cpu: [has('avx') && 'avx', has('avx2') && 'avx2', has('avx512f') && 'avx512',
       v2 && 'x86-64-v2', v3 && 'x86-64-v3', v3 && has('avx512f', 'avx512bw', 'avx512cd', 'avx512dq', 'avx512vl') && 'x86-64-v4'].filter(Boolean),
     acceleration: { cuda: /CUDA Version:\s*(\d+\.\d+)/.exec(cuda)?.[1], rocm: /^\s*Name:\s*gfx[\da-f]+\b/m.test(rocm),

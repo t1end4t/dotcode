@@ -15,7 +15,7 @@ const packagePatterns = {
 export const validBinary = value => typeof value === 'string' && /^[\w.+-]{1,100}$/.test(value) && !['.', '..'].includes(value);
 
 export const assetDigest = digest => typeof digest === 'string' && /^sha256:[\da-f]{64}$/i.test(digest);
-export function miseRecipe(source, type, name, version, binary, asset, variant, digest) {
+export function miseRecipe(source, type, name, version, binary, { asset, variant, digest } = {}) {
   if (!Object.hasOwn(packagePatterns, type) || typeof name !== 'string' || name.length > 200 || !packagePatterns[type].test(name) ||
       typeof version !== 'string' || version.length > 100 || !validBinary(binary)) return null;
   if (asset !== undefined) {

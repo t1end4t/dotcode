@@ -1,6 +1,6 @@
 import { appImageRecipe, createGithub, detectorSource, githubKey, referenceBadge, releaseAssetUrl } from './github.mjs';
 import { assetDigest, miseEnv, miseRecipe, nixpkgs, validBinary } from './mise.mjs';
-import { foreignElf, variantLabel } from './release.mjs';
+import { elfInterpreter, linuxInterpreter, variantLabel } from './release.mjs';
 import { createAgentMcp } from './agent-mcp.mjs';
 import { createService, listeningTcpPorts, validServiceArgs, validServicePort } from './service.mjs';
 import { execFile } from 'node:child_process';
@@ -1111,8 +1111,8 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
   const mise = {
     validReceipt(receipt, value, ids) {
       const { recipe, version, id } = receipt;
-      const normalized = miseRecipe(value, recipe.source.type, recipe.source.package, recipe.version, recipe.binary,
-        recipe.source.asset, recipe.variant, recipe.source.digest);
+      const { type, package: name, asset, digest } = recipe.source;
+      const normalized = miseRecipe(value, type, name, recipe.version, recipe.binary, { asset, digest, variant: recipe.variant });
       const legacyCargo = normalized?.source.type === 'cargo' && isDeepStrictEqual(recipe, { ...normalized, requirements: ['cargo', 'rustc', 'gcc'] });
       return normalized && !value.subpath && (isDeepStrictEqual(recipe, normalized) || legacyCargo) && version === normalized.version
         && (receipt.runtime === undefined || !!normalized.variant && ['nix-ld', 'nix-alien'].includes(receipt.runtime))
@@ -1188,8 +1188,10 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
         }
         if (!binary) throw new InstallerError('INVALID_SOURCE', 'mise output must contain exactly one selected executable CLI.');
         if (receipt.runtime) {
-          if (!await foreignElf(binary)) delete receipt.runtime;
-          else if (receipt.runtime === 'nix-alien') {
+          const interpreter = await elfInterpreter(binary);
+          if (!interpreter || interpreter.startsWith('/nix/store/')) delete receipt.runtime;
+          else if (receipt.runtime !== 'nix-ld' || interpreter !== linuxInterpreter(process.arch)) {
+            receipt.runtime = 'nix-alien';
             // Nix's out-link roots the pinned Requirement for the lifetime of this Store entry.
             await run('nix', ['build', nixAlien, '--out-link', path.join(requirementsDir(receipt), 'nix-alien')], options);
             if (!fromNix(await resolved(alienBin(receipt))) || !isExecutable(await stat(alienBin(receipt)).catch(() => null))) {

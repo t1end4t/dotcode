@@ -156,6 +156,24 @@ test('Detector offers CPU and supported GPU builds and explains excluded release
   assert.match(reasons['cudart-llama-b4200-bin-ubuntu-cuda-12.8-x64.tar.gz'], /runtime/i);
 });
 
+test('Detector accepts an x86-64 release only when the required CPU level is available', async t => {
+  const baseline = 'hi-v1.2.3-linux-x86-64.tar.gz';
+  const optimized = 'hi-v1.2.3-linux-x86-64-v3.tar.gz';
+  const machine = { platform: 'linux', arch: 'x64', libc: 'glibc', cpu: [], acceleration: {} };
+  const { installer } = await fixture(t, 'github', { machine, assets: [baseline, optimized] });
+
+  const { candidates, excludedAssets } = await installer.detect({ githubUrl });
+  assert.deepEqual(candidates.map(({ recipe }) => recipe.source.asset), [baseline]);
+  assert.equal(excludedAssets.length, 1);
+  assert.equal(excludedAssets[0].asset, optimized);
+  assert.match(excludedAssets[0].reason, /CPU requirements.*x86-64-v3/);
+
+  machine.cpu.push('x86-64-v3');
+  const capable = await installer.detect({ githubUrl });
+  assert.deepEqual(new Set(capable.candidates.map(({ recipe }) => recipe.source.asset)), new Set([baseline, optimized]));
+  assert.deepEqual(capable.excludedAssets, []);
+});
+
 test('Detector finds tagged llama.cpp binaries when the stable release contains only a nightly pointer', async () => {
   const githubUrl = 'https://github.com/ggml-org/llama.cpp';
   const { detect } = createInstaller({
@@ -206,6 +224,7 @@ test('NixOS wrappers use nix-alien only for release executables that need a fore
   for (const [label, nixLd, interpreter, needsAlien] of [
     ['foreign ELF without nix-ld', false, foreign, true],
     ['foreign ELF with nix-ld', true, foreign, false],
+    ['foreign ELF whose loader is not handled by nix-ld', true, '/opt/toolchain/lib/ld.so', true],
     ['already patched ELF', false, '/nix/store/example-glibc/lib/ld.so', false],
     ['script', false, undefined, false],
   ]) await t.test(label, async t => {

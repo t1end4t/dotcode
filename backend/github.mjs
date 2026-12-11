@@ -276,7 +276,7 @@ export function createGithub({ fetchRemote = globalThis.fetch, run = promisify(e
     for (const { asset, variant, confidence, appImage } of compatible) {
       const binary = releaseNames.size === 1 ? releaseBinary : releaseCommand(asset.name, release.tag_name, repo);
       const recipe = appImage ? appImageRecipe(source, release.tag_name, asset.name, asset.size, asset.digest ?? undefined, variant)
-        : miseRecipe(source, 'github', repo, release.tag_name, binary, asset.name, variant, asset.digest ?? undefined);
+        : miseRecipe(source, 'github', repo, release.tag_name, binary, { asset: asset.name, variant, digest: asset.digest ?? undefined });
       if (!recipe) {
         excludedAssets.push({ asset: asset.name, reason: 'Missing or unsupported release metadata.' });
         continue;
