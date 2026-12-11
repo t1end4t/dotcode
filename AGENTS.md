@@ -18,3 +18,7 @@ See `docs/agents/issue-tracker.md`.
 
 Use a single-context layout: root `GLOSSARY.md` and `docs/adr/`.
 See `docs/agents/domain.md`.
+
+## graphify
+
+For callers, dependencies, or change impact across files, use `graphify explain <symbol>` or `graphify affected <symbol>` if the CLI is available. Build or refresh the worktree-local graph with `graphify extract . --code-only` when needed. Verify results against current source. Use `rg` for exact text, test names, or when the graph is unavailable or incomplete.
