@@ -138,7 +138,7 @@ test('Detector offers CPU and supported GPU builds and explains excluded release
       'llama-b4200-bin-ubuntu-vulkan-x64.tar.gz', 'llama-b4200-bin-ubuntu-x64.tar.gz',
       'llama-b4200-bin-ubuntu-rocm-x64.tar.gz', 'llama-b4200-bin-ubuntu-arm64.tar.gz',
       'llama-b4200-bin-win-x64.zip', 'llama-b4200-bin-linux-amd64-musl.tar.gz',
-      'cudart-llama-b4200-bin-ubuntu-cuda-12.8-x64.tar.gz',
+      'cudart-llama-b4200-bin-ubuntu-cuda-12.7-x64.tar.gz',
     ],
   });
   const { candidates, excludedAssets } = await installer.detect({ githubUrl });
@@ -153,7 +153,7 @@ test('Detector offers CPU and supported GPU builds and explains excluded release
   assert.match(reasons['llama-b4200-bin-ubuntu-arm64.tar.gz'], /architecture/i);
   assert.match(reasons['llama-b4200-bin-win-x64.zip'], /OS/i);
   assert.match(reasons['llama-b4200-bin-linux-amd64-musl.tar.gz'], /libc/i);
-  assert.match(reasons['cudart-llama-b4200-bin-ubuntu-cuda-12.8-x64.tar.gz'], /runtime/i);
+  assert.match(reasons['cudart-llama-b4200-bin-ubuntu-cuda-12.7-x64.tar.gz'], /runtime/i);
 });
 
 test('Detector accepts an x86-64 release only when the required CPU level is available', async t => {
@@ -172,6 +172,33 @@ test('Detector accepts an x86-64 release only when the required CPU level is ava
   const capable = await installer.detect({ githubUrl });
   assert.deepEqual(new Set(capable.candidates.map(({ recipe }) => recipe.source.asset)), new Set([baseline, optimized]));
   assert.deepEqual(capable.excludedAssets, []);
+});
+
+test('Detector does not offer unsupported Ollama add-ons or JetPack builds as standalone tools', async t => {
+  const cpu = 'ollama-linux-arm64.tar.zst';
+  const rocm = 'ollama-linux-arm64-rocm.tar.zst';
+  const jetpack = 'ollama-linux-arm64-jetpack6.tar.zst';
+  const { installer } = await fixture(t, 'github', {
+    machine: { platform: 'linux', arch: 'arm64', libc: 'glibc', acceleration: { rocm: true } },
+    assets: [cpu, rocm, jetpack],
+  });
+  const { candidates, excludedAssets } = await installer.detect({ githubUrl: 'https://github.com/ollama/ollama' });
+  assert.deepEqual(candidates.map(({ recipe }) => recipe.source.asset), [cpu]);
+  const reasons = Object.fromEntries(excludedAssets.map(({ asset, reason }) => [asset, reason]));
+  assert.match(reasons[rocm], /add-on/i);
+  assert.match(reasons[jetpack], /acceleration requirements.*not supported/i);
+});
+
+test('Detector excludes a llama.cpp CUDA build that needs a separate runtime archive', async t => {
+  const binary = 'llama-b4200-bin-ubuntu-cuda-12.8-x64.tar.gz';
+  const companion = `cudart-${binary}`;
+  const { installer } = await fixture(t, 'github', {
+    machine: { platform: 'linux', arch: 'x64', libc: 'glibc', acceleration: { cuda: '12.8' } },
+    releaseTag: 'b4200', assets: [binary, companion],
+  });
+  const { candidates, excludedAssets } = await installer.detect({ githubUrl: 'https://github.com/ggml-org/llama.cpp' });
+  assert.deepEqual(candidates, []);
+  assert.match(excludedAssets.find(({ asset }) => asset === binary)?.reason ?? '', /separate CUDA runtime archive/);
 });
 
 test('Detector finds tagged llama.cpp binaries when the stable release contains only a nightly pointer', async () => {
@@ -244,10 +271,10 @@ test('NixOS wrappers use nix-alien only for release executables that need a fore
     assert.equal(calls.some(([, args]) => args[1]?.endsWith('#nix-alien')), needsAlien);
     if (needsAlien) {
       assert.equal((await promisify(execFile)(wrapper, ['two words'])).stdout, 'nix-alien: two words\n');
-      const runtime = path.join(receipt.storePath, 'requirements/nix-alien');
-      assert.ok((await stat(runtime)).isDirectory());
+      const requirementLink = path.join(receipt.storePath, 'requirements/nix-alien');
+      assert.ok((await stat(requirementLink)).isDirectory());
       await restarted.execute((await restarted.plan({ action: 'uninstall', componentId: receipt.id })).id);
-      await assert.rejects(stat(runtime), { code: 'ENOENT' });
+      await assert.rejects(stat(requirementLink), { code: 'ENOENT' });
     } else if (nixLd) assert.match(text, /NIX_LD_LIBRARY_PATH/);
   });
 });

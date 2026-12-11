@@ -30,15 +30,21 @@ export const releaseAssetUrl = ({ source, version }) => `${source.githubUrl}/rel
 const releaseAssets = release => !release?.draft && Array.isArray(release?.assets) ? release.assets.filter(asset =>
   releaseAssetName(asset?.name) || assetNameValid(asset?.name)) : [];
 
-async function assessRelease(release, readMachine, signal) {
+async function assessRelease(repo, release, readMachine, signal) {
   const assets = releaseAssets(release);
   if (!assets.length) return { compatible: [], excludedAssets: [] };
-  const machine = await readMachine(assets.map(asset => asset.name), signal);
+  const names = new Set(assets.map(asset => asset.name));
+  const machine = await readMachine([...names], signal);
   const compatible = [], excludedAssets = [];
   for (const asset of assets) {
     const appImage = assetNameValid(asset.name);
     const assessment = assessReleaseAsset(asset.name, machine, appImage);
-    if (assessment.reason) excludedAssets.push({ asset: asset.name, reason: assessment.reason });
+    // ponytail: one archive per Recipe; omit known multi-archive installs until their Requirements can be pinned together.
+    const reason = repo === 'ollama/ollama' && /^ollama-linux-.*-rocm\./i.test(asset.name)
+      ? 'Ollama ROCm add-on archive; it must be installed alongside the base archive.'
+      : assessment.reason ?? (assessment.variant === 'cuda' && names.has(`cudart-${asset.name}`)
+        ? 'Requires a separate CUDA runtime archive, which this Recipe cannot install.' : undefined);
+    if (reason) excludedAssets.push({ asset: asset.name, reason });
     else compatible.push({ asset, appImage, ...assessment });
   }
   compatible.sort((a, b) => Number(b.confidence === 'confident') - Number(a.confidence === 'confident') ||
@@ -246,7 +252,7 @@ export function createGithub({ fetchRemote = globalThis.fetch, run = promisify(e
       npmApp ||= !library && (paths.has('index.js') || nonempty(pkg.main) && paths.has(posix.normalize(pkg.main)));
       if (pkg.dependencies?.['@modelcontextprotocol/sdk'] && !badges.includes('MCP')) badges.push('MCP');
     }
-    const { compatible, excludedAssets, machine } = await assessRelease(release, readMachine, signal);
+    const { compatible, excludedAssets, machine } = await assessRelease(repo, release, readMachine, signal);
     const releaseNames = new Set(compatible.filter(({ appImage }) => !appImage)
       .map(({ asset }) => releaseCommand(asset.name, release.tag_name, repo)).filter(validBinary));
     let [releaseBinary] = releaseNames;

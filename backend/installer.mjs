@@ -467,8 +467,8 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     }
     if (receipt.recipe.backend === 'mise') {
       const { requirements } = receipt.recipe;
-      const runtime = receipt.runtime === 'nix-alien' ? ' Use nix-alien via Nix if the executable needs a foreign loader.' : '';
-      return `Install ${receipt.name} ${receipt.version}${receipt.prerelease ? ' (prerelease)' : ''} via mise (${type}:${packageName}) from ${githubUrl}${variant ? ` (${variant})` : ''}${requirements.length ? ` (${requirements.join(', ')} via Nix)` : ''}.${runtime}`;
+      const launcher = receipt.runtime ? ' Use nix-alien via Nix if the installed executable needs a loader the host does not provide.' : '';
+      return `Install ${receipt.name} ${receipt.version}${receipt.prerelease ? ' (prerelease)' : ''} via mise (${type}:${packageName}) from ${githubUrl}${variant ? ` (${variant})` : ''}${requirements.length ? ` (${requirements.join(', ')} via Nix)` : ''}.${launcher}`;
     }
     if (receipt.kind === 'cli') return `Install CLI ${receipt.name} from ${type === 'flake' ? `the ${githubUrl} flake` : `nixpkgs#${attribute}`} as ${receipt.activations.cli.path}.`;
     return `Install ${receipt.name} from ${githubUrl} (${subpath || 'repository root'}) for Codex and Claude.`;

@@ -222,9 +222,11 @@ not offered because it compiles source.
 The Detector recognizes conventional root manifests and release filenames. It
 excludes assets with incompatible OS, architecture, libc, CPU or GPU labels and
 reports why. It offers CPU, CUDA, Vulkan or ROCm variants when supported by the
-host. The Assistant defaults to a compatible CPU build for a generic install and
-uses your stated preference when available. The Plan and Receipt show the exact
-selected asset. Filename checks do not verify every driver or library requirement.
+host. Known builds that need multiple archives are excluded. The Assistant
+prefers stable Recipes, defaults to a compatible CPU build for a generic
+install, and asks before proposing a prerelease unless you already opted in.
+The Plan and Receipt show the exact selected asset. Filename checks do not
+verify every driver or library requirement.
 
 DotCode obtains its own pinned mise and Component Requirements from Nix. mise's
 data, config, cache, and state stay under `DOTCODE_HOME/mise`; tool files and
@@ -254,7 +256,7 @@ Nix installs pin the repository or nixpkgs revision and use `nix build` with
 an out-link under `DOTCODE_HOME/store/nix/`. That out-link is the GC root.
 No Nix profile, sudo, NixOS configuration or Home Manager changes are used.
 
-The CLI wrapper has an ownership marker and calls the Store binary directly.
+The CLI wrapper has an ownership marker and launches the Store binary.
 It goes in `~/.local/bin` when that directory is on the server's PATH;
 otherwise it goes in `~/.dotcode/bin`, independent of `DOTCODE_HOME`.
 `GET /api/installer` returns CLI Receipts with `activations.cli.path` and

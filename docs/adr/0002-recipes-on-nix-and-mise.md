@@ -26,7 +26,7 @@ DotCode uses a **separate mise installation**:
 
 ## Consequences
 
-- **nix-ld is detected, not assumed.** The Detector checks whether nix-ld is enabled. If so, the wrapper calls dynamically linked binaries directly; otherwise, it uses `nix-alien`. Nix provides the Requirements in both cases so Recipes work on machines without nix-ld enabled.
+- **nix-ld is detected, not assumed.** For release binaries on NixOS, use `nix-ld` only if it handles the executable's ELF interpreter. Otherwise, Nix provides `nix-alien` for foreign interpreters. The installer resolves this conditional Requirement after inspecting the approved download and records the launcher mode in the Receipt.
 - **v1 targets NixOS only.** The Recipe schema still supports platform-specific keys. Machines without Nix (where mise would install Requirements and a static mise binary would be downloaded), macOS, and Windows are deferred.
 - **Existing apps without a Receipt are Unmanaged.** DotCode does not run old lifecycle scripts or migrate them to Recipes automatically. If an old installation blocks a new one, the user resolves the conflict before retrying.
 - **For `mcp`, a Component can be a version-pinned `npx` or `uvx` command** with no Store. Its Activation is only an entry in the agent’s configuration.

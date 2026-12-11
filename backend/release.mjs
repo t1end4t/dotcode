@@ -20,11 +20,11 @@ const arches = {
 const accelerators = {
   cuda: tokens('cuda(?:[._-]?\\d+(?:\\.\\d+)?)?|cu\\d{3}'),
   rocm: tokens('rocm|hip'), vulkan: tokens('vulkan'),
-  unsupported: tokens('metal|opencl|openvino|sycl|kompute|snapdragon|zdnn|cann|musa|webgpu|cpu-gpu|gpu'),
+  unsupported: tokens('metal|opencl|openvino|sycl|kompute|snapdragon|jetpack\\d*|mlx|zdnn|cann|musa|webgpu|cpu-gpu|gpu'),
 };
-const isa = /(?:^|[-_.])(x86[-_]64[-_]v[234]|avx512f?|avx2|avx)(?=[-_.]|$)/gi;
+const isa = tokens('x86[-_]64[-_]v[234]|avx512f?|avx2|avx');
 const labels = { cuda: 'CUDA', rocm: 'ROCm', vulkan: 'Vulkan', cpu: 'CPU' };
-export const validVariant = value => ['cpu', 'cuda', 'rocm', 'vulkan'].includes(value);
+export const validVariant = value => typeof value === 'string' && Object.hasOwn(labels, value);
 export const variantLabel = value => labels[value];
 const matchKeys = (patterns, name) => Object.keys(patterns).filter(key => patterns[key].test(name));
 const versionParts = version => version.split('.').map(Number);
@@ -45,7 +45,7 @@ export function assessReleaseAsset(name, machine, appImage) {
   if (/^(?:cudart|(?:cuda|rocm)[-_.](?:runtime|libs))[-_.]/i.test(name)) return { reason: 'Companion runtime archive, not a standalone tool.' };
   const libc = tokens('musl(?:eabi(?:hf)?)?|alpine').test(name) ? 'musl' : tokens('gnu(?:eabi(?:hf)?)?|glibc').test(name) ? 'glibc' : undefined;
   if (libc && !tokens('static').test(name) && machine.libc !== libc) return { reason: `Requires ${libc} libc; host libc is ${machine.libc}.` };
-  const flags = [...name.matchAll(isa)].map(([, value]) => value.toLowerCase().replaceAll('_', '-').replace('avx512f', 'avx512'));
+  const flags = [...name.matchAll(new RegExp(isa, 'gi'))].map(([, value]) => value.toLowerCase().replaceAll('_', '-').replace('avx512f', 'avx512'));
   if (flags.some(flag => !machine.cpu?.includes(flag))) return { reason: `CPU requirements not verified: ${flags.join(', ')}.` };
   const variants = matchKeys(accelerators, name);
   const [variant = 'cpu'] = variants;
@@ -102,7 +102,7 @@ export async function readReleaseMachine(assets, signal) {
   const [os, loader, cpu, cuda, rocm, vulkan] = await Promise.all([
     readFile('/etc/os-release', 'utf8').catch(() => ''),
     realpath(linuxInterpreter(arch) ?? '/dev/null').catch(() => ''),
-    needs(/avx|x86[-_]64[-_]v[234]/i) ? readFile('/proc/cpuinfo', 'utf8').catch(() => '') : '',
+    needs(isa) ? readFile('/proc/cpuinfo', 'utf8').catch(() => '') : '',
     needs(accelerators.cuda) ? probe('nvidia-smi', [], signal) : '',
     needs(accelerators.rocm) ? probe('rocminfo', [], signal) : '',
     needs(accelerators.vulkan) ? probe('vulkaninfo', ['--summary'], signal) : '',

@@ -1001,6 +1001,7 @@ test('Card Install proposes the requested compatible release variant without ask
     assert.match(config.developer_instructions, /prefer mise/i);
     assert.match(config.developer_instructions, /variants of the same Component/i);
     assert.match(config.developer_instructions, /default to the compatible CPU variant/i);
+    assert.match(config.developer_instructions, /do not default to a prerelease/i);
     assert.match(config.developer_instructions, /ask only if.*user preference/i);
     const call = async (name, args) => {
       const { result } = await (await fetch(config.mcp_servers.dotcode.url, { method: 'POST',
