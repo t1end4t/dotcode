@@ -219,17 +219,23 @@ repository. PyPI requires a wheel; Cargo uses `cargo-binstall` without a source
 build fallback. Go projects can use GitHub Releases or Nix; mise's Go backend is
 not offered because it compiles source.
 
-The Detector recognizes conventional root manifests and Linux release archives
-with architecture markers and a shared command name. It does not resolve custom
-monorepo layouts, arbitrary Requirements, or release variants. The release binary
-must already work on the host; automatic `nix-alien` selection belongs to #46.
+The Detector recognizes conventional root manifests and release filenames. It
+excludes assets with incompatible OS, architecture, libc, CPU or GPU labels and
+reports why. It offers CPU, CUDA, Vulkan or ROCm variants when supported by the
+host. Known builds that need multiple archives are excluded. The Assistant
+prefers stable Recipes, defaults to a compatible CPU build for a generic
+install, and asks before proposing a prerelease unless you already opted in.
+The Plan and Receipt show the exact selected asset. Filename checks do not
+verify every driver or library requirement.
 
 DotCode obtains its own pinned mise and Component Requirements from Nix. mise's
 data, config, cache, and state stay under `DOTCODE_HOME/mise`; tool files and
 Requirement out-links stay under `DOTCODE_HOME/store/mise/<component>/<version>`.
 Uninstall removes the version and its out-links, not shared caches or application
-data. Activation calls the Store executable directly, with Requirements added to
-PATH only for that invocation. No mise shims or global PATH edits are used.
+data. The wrapper calls the Store executable directly when possible. A release
+binary with a foreign ELF loader on NixOS uses the existing `nix-ld` setup or a
+pinned `nix-alien` Requirement. Requirements are scoped to the invocation; no
+mise shims or global PATH edits are used.
 
 The top-ranked Recipe is the default unless the user chooses another. A flake
 Plan uses the Card's detected commit. A nixpkgs match needs a repository URL
@@ -250,7 +256,7 @@ Nix installs pin the repository or nixpkgs revision and use `nix build` with
 an out-link under `DOTCODE_HOME/store/nix/`. That out-link is the GC root.
 No Nix profile, sudo, NixOS configuration or Home Manager changes are used.
 
-The CLI wrapper has an ownership marker and calls the Store binary directly.
+The CLI wrapper has an ownership marker and launches the Store binary.
 It goes in `~/.local/bin` when that directory is on the server's PATH;
 otherwise it goes in `~/.dotcode/bin`, independent of `DOTCODE_HOME`.
 `GET /api/installer` returns CLI Receipts with `activations.cli.path` and

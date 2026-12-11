@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { releaseAssetName, validVariant } from './release.mjs';
 
 // Pin mise and the Requirements together. Nix roots for Requirements live with each Component.
 export const nixpkgs = 'github:NixOS/nixpkgs/b25309931cfda5f0b8805f462a29897eeae50168';
@@ -13,9 +14,17 @@ const packagePatterns = {
 };
 export const validBinary = value => typeof value === 'string' && /^[\w.+-]{1,100}$/.test(value) && !['.', '..'].includes(value);
 
-export function miseRecipe(source, type, name, version, binary) {
+export const assetDigest = digest => typeof digest === 'string' && /^sha256:[\da-f]{64}$/i.test(digest);
+export function miseRecipe(source, type, name, version, binary, { asset, variant, digest } = {}) {
   if (!Object.hasOwn(packagePatterns, type) || typeof name !== 'string' || name.length > 200 || !packagePatterns[type].test(name) ||
-      typeof version !== 'string' || version.length > 100 || !versionPattern.test(version) || !validBinary(binary)) return null;
+      typeof version !== 'string' || version.length > 100 || !validBinary(binary)) return null;
+  if (asset !== undefined) {
+    if (type !== 'github' || !releaseAssetName(asset) || !validVariant(variant) || !/^[a-z\d][\w.+-]*\d[\w.+-]*$/i.test(version) ||
+        (digest !== undefined && !assetDigest(digest))) return null;
+    return { backend: 'mise', source: { ...source, type, package: name, asset, ...(digest !== undefined && { digest: digest.toLowerCase() }) },
+      version, binary, requirements: [], variant };
+  }
+  if (!versionPattern.test(version)) return null;
   return { backend: 'mise', source: { ...source, type, package: name }, version, binary, requirements: requirements[type] };
 }
 

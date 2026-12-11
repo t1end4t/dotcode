@@ -261,7 +261,7 @@ export function attachApi(app, {
         const card = (await loadCatalog() ?? []).find(card => catalogKey(card.githubUrl) === catalogKey(githubUrl)) ?? null;
         return { ...info, card };
       } },
-    { name: 'detect', description: 'Run the Detector on a repository and return ranked candidate Recipes. Does not install anything.',
+    { name: 'detect', description: 'Return ranked candidate Recipes, host compatibility facts and reasons for excluded release assets. Does not install anything.',
       inputSchema: { type: 'object', properties: { githubUrl: githubUrlSchema, ref: { type: 'string' } }, required: ['githubUrl'] },
       call: exclusive(async ({ githubUrl, ref }, scope) => {
         const card = scope?.card;

@@ -982,7 +982,7 @@ test('an external MCP Plan saves the refreshed Detector result and links to the 
   assert.deepEqual(saved.detection.skillPaths, ['skills/tool']);
 });
 
-test('Card Install can propose the preferred mise CLI Recipe but cannot approve it', async t => {
+test('Card Install proposes the requested compatible release variant without asking or approving', async t => {
   const commit = 'b'.repeat(40);
   let head = commit;
   let pinned = commit;
@@ -999,6 +999,10 @@ test('Card Install can propose the preferred mise CLI Recipe but cannot approve 
     assert.equal(JSON.parse(input).card.detection.commit, commit);
     head = 'c'.repeat(40); // Subsequent detection must use the Card's evidence, not the new HEAD.
     assert.match(config.developer_instructions, /prefer mise/i);
+    assert.match(config.developer_instructions, /variants of the same Component/i);
+    assert.match(config.developer_instructions, /default to the compatible CPU variant/i);
+    assert.match(config.developer_instructions, /do not default to a prerelease/i);
+    assert.match(config.developer_instructions, /ask only if.*user preference/i);
     const call = async (name, args) => {
       const { result } = await (await fetch(config.mcp_servers.dotcode.url, { method: 'POST',
         headers: { 'content-type': 'application/json', authorization: `Bearer ${env.DOTCODE_MCP_TOKEN}` },
@@ -1006,11 +1010,12 @@ test('Card Install can propose the preferred mise CLI Recipe but cannot approve 
       })).json();
       return { ...result, value: JSON.parse(result.content[0].text) };
     };
-    const { value: { candidates } } = await call('detect', { githubUrl });
-    assert.deepEqual(candidates.map(({ recipe }) => [recipe.backend, recipe.source.type]),
-      [['mise', 'npm'], ['mise', 'github'], ['nix', 'nixpkgs']]);
-    assert.equal(candidates[1].recipe.version, 'v1.2.3');
-    const request = { action: 'install', githubUrl, recipe: candidates[0].recipe };
+    const { value: { candidates, excludedAssets } } = await call('detect', { githubUrl });
+    assert.deepEqual(candidates.map(({ recipe }) => [recipe.backend, recipe.source.type, recipe.variant]),
+      [['mise', 'npm', undefined], ['mise', 'github', 'cpu'], ['mise', 'github', 'vulkan'], ['nix', 'nixpkgs', undefined]]);
+    assert.match(excludedAssets[0].reason, /ROCm/);
+    assert.equal(candidates[2].recipe.version, 'v1.2.3');
+    const request = { action: 'install', githubUrl, recipe: candidates[2].recipe };
     assert.ok((await call('plan', { ...request, recipe: { ...request.recipe, version: '9.9.9' } })).isError);
     pinned = head;
     assert.equal((await call('plan', request)).value.code, 'CONFLICT');
@@ -1019,10 +1024,11 @@ test('Card Install can propose the preferred mise CLI Recipe but cannot approve 
     assert.ok(!result.isError, JSON.stringify(result.value));
     proposal = result.value;
     assert.equal(proposal.status, 'pending');
-    assert.match(proposal.description, /tool.*1\.2\.3.*mise/i);
+    assert.match(proposal.description, /tool.*1\.2\.3.*mise.*Vulkan/i);
     return { finalResponse: 'Plan ready for approval.' };
   } }) }), '127.0.0.1', {
     home, searchPath: '', nixRoots: [output],
+    readMachine: async () => ({ platform: 'linux', arch: process.arch, libc: 'glibc', acceleration: { vulkan: true } }),
     run: async (program, args) => {
       if (args[0] === 'build') {
         builds++;
@@ -1045,15 +1051,18 @@ test('Card Install can propose the preferred mise CLI Recipe but cannot approve 
       if (url.includes('/releases/')) {
         releaseRequests.push(new URL(url).pathname);
         const tag = head === commit || url.endsWith('/tags/v1.2.3') ? 'v1.2.3' : 'v9.9.9';
-        return Response.json({ tag_name: tag, assets: [{ name: `tool-${tag}-linux-x86_64-aarch64.tar.gz` }] });
+        const arch = process.arch === 'arm64' ? 'aarch64' : 'x86_64';
+        return Response.json({ tag_name: tag, assets: ['', '-vulkan', '-rocm'].map(variant => ({ name: `tool-${tag}-linux${variant}-${arch}.tar.gz` })) });
       }
       return Response.json({});
     },
   });
   await writeFile(path.join(directory, 'catalog.json'), JSON.stringify([card]));
-  const response = await post({ message: 'Prepare an install Plan.', installCardId: card.id });
+  const response = await post({ message: 'Install the CLI with Vulkan acceleration.', installCardId: card.id });
   assert.equal(response.status, 200);
-  assert.equal((await response.json()).plans[0].id, proposal.planId);
+  const { plans, choices } = await response.json();
+  assert.equal(plans[0].id, proposal.planId);
+  assert.equal(choices, undefined);
   assert.deepEqual([...new Set(releaseRequests)], ['/repos/example/tool/releases/latest', '/repos/example/tool/releases/tags/v1.2.3']);
   const execute = (route, token) => fetch(`${origin}/api/installer/${route}`, { method: 'POST', headers: {
     'content-type': 'application/json', ...(token && { authorization: `Bearer ${token}` }),
@@ -1067,9 +1076,10 @@ test('Card Install can propose the preferred mise CLI Recipe but cannot approve 
   assert.equal((await execute('approve', await assistantToken())).status, 400);
   const { receipts: [receipt] } = await (await fetch(origin + '/api/installer')).json();
   assert.equal(receipt.recipe.backend, 'mise');
-  assert.equal(receipt.version, '1.2.3');
+  assert.equal(receipt.recipe.variant, 'vulkan');
+  assert.equal(receipt.version, 'v1.2.3');
   assert.equal(receipt.status, 'enabled');
-  assert.equal(builds, 2, 'mise and Node.js are realized once');
+  assert.equal(builds, 1, 'only mise is realized');
 });
 
 test('chat refuses a pairing token that other local users can read', async t => {
