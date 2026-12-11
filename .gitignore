@@ -71,5 +71,7 @@ package-lock.json
 .direnv/
 frontend/dist/
 .scratch/
-.claude/
+/.claude/*
+!/.claude/settings.json
+/graphify-out/
 docs/research/graphify.md
