@@ -242,8 +242,7 @@ export function InstallerControls({ item, onChanged, onInstall, installDisabled 
   };
   const act = (body: Record<string, unknown>) => apply(() => executeInstallerAction(body));
   const locked = working || Boolean(approval);
-  const versionControls = (receipt: Receipt) => {
-    if (receipt.kind !== 'skill' && receipt.recipe.backend !== 'nix') return null;
+  const versionControls = (receipt: SkillReceipt | CliReceipt | DesktopAppReceipt) => {
     const disabled = locked || receipt.status === 'conflict';
     const pinned = Boolean(receipt.pinnedVersion);
     const change = (action: string) => act({ action, componentId: receipt.id });
@@ -291,6 +290,7 @@ export function InstallerControls({ item, onChanged, onInstall, installDisabled 
           disabled={locked || receipt.status === 'conflict'} className="rt-button" onClick={() => act({ action: activation.enabled ? 'disable' : 'enable', componentId: receipt.id })}>
           {label}: {activation.enabled ? 'On' : 'Off'}
         </button>
+        {receipt.kind === 'desktop-app' && versionControls(receipt)}
         <button type="button" disabled={locked || receipt.status === 'conflict'} className="rt-button" onClick={() => act({ action: 'uninstall', componentId: receipt.id })}>Uninstall</button>
         {receipt.error && <p role="alert" className="text-xs text-(--ctp-red)">{receipt.error}</p>}
       </div>;

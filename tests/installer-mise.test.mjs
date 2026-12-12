@@ -30,6 +30,10 @@ async function fixture(t, type = 'npm', { publish = (_url, data) => Response.jso
   await mkdir(path.join(toolchain, 'bin'), { recursive: true });
   await symlink(process.execPath, path.join(toolchain, 'bin/node'));
   const calls = [];
+  let publishedVersion = releaseTag ?? version;
+  let publishedAsset = assets?.[1] ?? archive;
+  let installedVersion = publishedVersion;
+  let update = false, broken = false;
   const run = async (file, args, options) => {
     if (file === 'nix' && args[0] === 'search') return { stdout: '{}' };
     calls.push([file, args, options]);
@@ -40,9 +44,14 @@ async function fixture(t, type = 'npm', { publish = (_url, data) => Response.jso
       return { stdout: toolchain + '\n' };
     }
     assert.equal(file, path.join(toolchain, 'bin/mise'));
-    const selectedAsset = assets?.[1] ?? archive;
-    const pinned = backendType === 'github' ? `[platforms_linux_${process.arch}_url=${githubUrl}/releases/download/${releaseTag ?? version}/${selectedAsset},version_prefix=""]` : '';
-    assert.deepEqual(args.slice(0, 3), ['--no-config', 'install-into', `${backendType}:${packageName}${pinned}@${releaseTag ?? version}`]);
+    if (args[1] === 'latest') {
+      assert.deepEqual(args, ['--no-config', 'latest', `${backendType}:${packageName}`]);
+      assert.equal(options.env.GITHUB_TOKEN, undefined);
+      return { stdout: publishedVersion + '\n' };
+    }
+    const pinned = backendType === 'github' ? `[platforms_linux_${process.arch}_url=${githubUrl}/releases/download/${installedVersion}/${publishedAsset},version_prefix=""]` : '';
+    assert.deepEqual(args.slice(0, 3), ['--no-config', 'install-into', `${backendType}:${packageName}${pinned}@${installedVersion}`]);
+    if (broken) return { stdout: '' };
     const target = args.at(-1);
     const bin = backendType === 'github' ? path.join(target, 'release', 'nested', 'bin') : path.join(target, 'bin');
     await mkdir(bin, { recursive: true });
@@ -75,6 +84,15 @@ async function fixture(t, type = 'npm', { publish = (_url, data) => Response.jso
       assert.equal(headers.authorization, undefined);
       return publish(url, registry[1]);
     }
+    if (update && registry && url === registry[0].replace(version, publishedVersion)) {
+      assert.equal(headers.authorization, undefined);
+      return publish(url, { ...registry[1], version: publishedVersion });
+    }
+    if (update) {
+      assert.equal(url, `https://api.github.com/repos/example/hello/releases/latest`);
+      assert.equal(backendType, 'github');
+      return Response.json({ tag_name: publishedVersion, assets: [{ name: publishedAsset }] });
+    }
     assert.equal(new URL(url).origin, 'https://api.github.com');
     if (url.includes('/commits/')) return Response.json({ sha: 'a'.repeat(40) });
     if (url.includes('/git/trees/')) return Response.json({ tree: manifest.slice(0, 2).map(path => ({ path, type: 'blob', mode: '100644' })) });
@@ -89,7 +107,13 @@ async function fixture(t, type = 'npm', { publish = (_url, data) => Response.jso
     return Response.json({ topics: [] });
   };
   const options = { directory, home, searchPath: '', run, fetchRemote, readMachine: async () => machine, nixRoots: [toolchain], env: { GITHUB_TOKEN: 'fixture-secret' } };
-  return { directory, calls, options, version, installer: createInstaller(options) };
+  const release = (next, { fail = false } = {}) => {
+    update = true;
+    publishedAsset = archive.replace('1.2.3', next.replace(/^v/, ''));
+    installedVersion = publishedVersion = next;
+    broken = fail;
+  };
+  return { directory, calls, options, version, release, installer: createInstaller(options) };
 }
 
 for (const type of ['npm', 'pipx', 'cargo', 'github', 'go']) test(`${type === 'go' ? 'Go CLI from a prebuilt release' : `${type} Recipe`} installs only after approval and runs through its wrapper`, async t => {
@@ -128,6 +152,67 @@ for (const type of ['npm', 'pipx', 'cargo', 'github', 'go']) test(`${type === 'g
   }
   assert.deepEqual((await restarted.snapshot()).receipts, []);
   for (const target of [wrapper, receipt.storePath]) await assert.rejects(stat(target), { code: 'ENOENT' });
+});
+
+for (const type of ['npm', 'github']) test(`mise ${type} updates from its own source and rolls back without reinstalling`, async t => {
+  const { installer, options, release, calls } = await fixture(t, type);
+  const { candidates: [{ recipe }] } = await installer.detect({ githubUrl });
+  await installer.execute((await installer.plan({ action: 'install', githubUrl, recipe })).id);
+  const current = async () => (await createInstaller(options).snapshot()).receipts[0];
+  const first = await current();
+  const wrapper = first.activations.cli.path;
+  const original = await readFile(wrapper, 'utf8');
+  const plan = action => installer.plan({ action, componentId: first.id });
+  const apply = async action => installer.execute((await plan(action)).id);
+  const tag = major => `${type === 'github' ? 'v' : ''}${major}.0.0`;
+
+  release(tag(2), { fail: true });
+  const update = await plan('update');
+  assert.equal(update.version, tag(2));
+  assert.equal(calls.filter(([, args]) => args[1] === 'install-into').length, 1);
+  await assert.rejects(installer.execute(update.id), { code: 'INVALID_SOURCE', message: /executable CLI/ });
+  assert.deepEqual(await current(), first);
+  assert.equal(await readFile(wrapper, 'utf8'), original);
+
+  release(tag(2));
+  await apply('update');
+  const second = await current();
+  assert.equal(second.version, tag(2));
+  if (type === 'github') assert.match(second.recipe.source.asset, /^hi_2\.0\.0_linux_/);
+  release(tag(3));
+  await apply('update');
+  assert.equal((await current()).previous.version, tag(2));
+  await assert.rejects(stat(first.storePath), { code: 'ENOENT' });
+  if (type === 'npm') assert.ok((await stat(path.join(second.storePath, 'requirements/nodejs'))).isDirectory());
+
+  await apply('pin');
+  const beforeRollback = calls.length;
+  await assert.rejects(plan('update'), { code: 'PINNED' });
+  await apply('rollback');
+  assert.equal(calls.length, beforeRollback);
+  const rolledBack = await current();
+  assert.equal(rolledBack.version, tag(2));
+  assert.equal(rolledBack.pinnedVersion, tag(2));
+  assert.ok((await readFile(wrapper, 'utf8')).includes(second.storePath.replaceAll("'", "'\\''")));
+});
+
+test('a legacy GitHub mise Receipt can update to a pinned asset and roll back', async t => {
+  const { installer, directory, release } = await fixture(t, 'github');
+  const { candidates: [{ recipe }] } = await installer.detect({ githubUrl });
+  await installer.execute((await installer.plan({ action: 'install', githubUrl, recipe })).id);
+  const file = path.join(directory, 'receipts.json');
+  const saved = JSON.parse(await readFile(file, 'utf8'));
+  const [first] = saved.receipts;
+  delete first.recipe.source.asset;
+  delete first.recipe.variant;
+  await writeFile(file, JSON.stringify(saved));
+
+  const apply = async action => installer.execute((await installer.plan({ action, componentId: first.id })).id);
+  release('v2.0.0');
+  await apply('update');
+  assert.match((await installer.snapshot()).receipts[0].recipe.source.asset, /^hi_2\.0\.0_linux_/);
+  await apply('rollback');
+  assert.equal((await installer.snapshot()).receipts[0].version, first.version);
 });
 
 test('Detector offers CPU and supported GPU builds and explains excluded release assets', async t => {
