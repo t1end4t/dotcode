@@ -13,11 +13,17 @@ test('AppImage Receipts show an unverified badge and a menu launcher switch', ()
     digest: `sha256:${'a'.repeat(64)}`, unverified: true,
     activations: { launcher: { path: '/home/.local/share/applications/dotcode-viewer.desktop', enabled: true } },
   };
-  const render = (unverified: boolean) => renderToStaticMarkup(<InstallerControls item={mergeInstallerReceipts([original], [{ ...saved, unverified }])[0]} onChanged={async () => {}} onInstall={() => {}} />);
+  const render = (unverified: boolean, pinnedVersion?: string) => renderToStaticMarkup(<InstallerControls
+    item={mergeInstallerReceipts([original], [{ ...saved, unverified, pinnedVersion, previous: { version: 'v1.0.0' } }])[0]} onChanged={async () => {}} onInstall={() => {}} />);
   assert.match(render(true), /AppImage viewer · v1\.2\.3 · enabled/);
   assert.match(render(true), />Unverified</);
   assert.match(render(true), /role="switch" aria-label="Enable viewer in the application menu" aria-checked="true"/);
-  assert.doesNotMatch(render(false), /Unverified/);
+  assert.match(render(true), /aria-label="Pin viewer"/);
+  const pinned = render(false, saved.version);
+  assert.doesNotMatch(pinned, /Unverified/);
+  assert.match(pinned, /disabled=""[^>]*aria-label="Check for updates for viewer"/);
+  assert.match(pinned, /aria-label="Roll back viewer to v1\.0\.0"/);
+  assert.match(pinned, /aria-label="Unpin viewer"/);
 });
 
 test('an MCP Receipt shows the chosen agent switch and no PATH controls', () => {
@@ -154,7 +160,7 @@ test('a mise Receipt shows the exact CLI version and PATH controls', () => {
     id: 'tool', name: 'tool', kind: 'cli', version, storePath: '/data/store/mise/tool', status: 'enabled',
     recipe: { backend: 'mise', version, binary: 'tool', requirements: ['nodejs'],
       source: { githubUrl: original.githubUrl, subpath: '', ref: 'HEAD', type: 'npm', package: 'tool' } },
-    activations: { cli: { path: '/home/.dotcode/bin/tool', enabled: true } }, needsPath: true,
+    activations: { cli: { path: '/home/.dotcode/bin/tool', enabled: true } }, needsPath: true, previous: { version: '12.34.55' },
   };
   const [item] = mergeInstallerReceipts([original], [saved]);
   assert.equal(item.currentVersion, version);
@@ -162,6 +168,9 @@ test('a mise Receipt shows the exact CLI version and PATH controls', () => {
   const html = renderToStaticMarkup(<InstallerControls item={item} onChanged={async () => {}} onInstall={() => {}} />);
   assert.ok(html.includes('mise (npm:tool) · ' + version));
   assert.match(html, /role="switch" aria-label="Enable tool on PATH" aria-checked="true"/);
+  assert.match(html, /aria-label="Check for updates for tool"/);
+  assert.match(html, /aria-label="Roll back tool to 12\.34\.55"/);
+  assert.match(html, /aria-label="Pin tool"/);
   assert.doesNotMatch(html, /Codex|Claude|>Install<\/button>/);
 });
 

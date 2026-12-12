@@ -65,7 +65,7 @@ const registryRepo = url => {
 };
 const pythonName = name => name?.toLowerCase().replace(/[-_.]+/g, '-');
 // ponytail: infer the archive stem, then confirm the executable after approval. llama.cpp archives contain llama-cli.
-const releaseCommand = (asset, tag, repo) => {
+export const releaseCommand = (asset, tag, repo) => {
   const stem = asset.replace(archiveName, '');
   const tagIndex = stem.indexOf(tag);
   const hint = tagIndex > 0 && /[-_.]/.test(stem[tagIndex - 1]) ? stem.slice(0, tagIndex - 1)
@@ -175,6 +175,17 @@ export function createGithub({ fetchRemote = globalThis.fetch, run = promisify(e
     if (!Array.isArray(tree?.tree) || tree.truncated) throw new Error('Cannot detect from an incomplete GitHub tree.');
     return { version: revision.sha, tree: tree.tree };
   }
+  async function findRelease(repo, credential, releasePath, signal, probe = promise => promise) {
+    let release = releasePath ? await probe(request(`/repos/${repo}/releases/${releasePath}`, credential, true, signal), releaseLabel) : null;
+    // ponytail: llama.cpp publishes binaries as build-tag prereleases; its stable tag is a pointer.
+    // Keep stable-only detection for other repositories until they need a release-channel policy.
+    const llama = repo === 'ggml-org/llama.cpp' || repo === 'ggerganov/llama.cpp';
+    if (llama && releasePath === 'latest' && release !== undefined && !releaseAssets(release).length) {
+      const recent = await probe(request(`/repos/${repo}/releases?per_page=5`, credential, false, signal), 'recent llama.cpp builds');
+      if (Array.isArray(recent)) release = recent.find(build => /^b\d+$/.test(build?.tag_name) && releaseAssets(build).length) ?? release;
+    }
+    return release?.prerelease && (!llama || !/^b\d+$/.test(release.tag_name)) ? null : release;
+  }
   async function detectRepo(repo, credential, { topics, ref = 'HEAD', onRateLimit, appImage = false, signal, includeRecipes = false, releaseTag, recipeRef = ref, skillsOnly = false } = {}) {
     const warnings = [];
     let rateLimited = false;
@@ -191,19 +202,11 @@ export function createGithub({ fetchRemote = globalThis.fetch, run = promisify(e
     const releasePath = releaseTag ? `tags/${encodeURIComponent(releaseTag)}` : ref === 'HEAD' ? 'latest' : null;
     const [{ version, tree }, publishedRelease, detectedTopics] = await Promise.all([
       repository(repo, credential, ref, signal),
-      !skillsOnly && releasePath ? probe(request(`/repos/${repo}/releases/${releasePath}`, credential, true, signal), releaseLabel) : null,
+      !skillsOnly ? findRelease(repo, credential, releasePath, signal, probe) : null,
       topics ?? (skillsOnly ? [] : probe(request(`/repos/${repo}`, credential, false, signal).then(repoTopics), 'GitHub repository topics')),
     ]);
     signal?.throwIfAborted();
-    let release = releaseTag && publishedRelease?.tag_name !== releaseTag ? null : publishedRelease;
-    // ponytail: llama.cpp publishes binaries as build-tag prereleases; its stable tag is a pointer.
-    // Keep stable-only detection for other repositories until they need a release-channel policy.
-    const llama = repo === 'ggml-org/llama.cpp' || repo === 'ggerganov/llama.cpp';
-    if (!skillsOnly && llama && releasePath === 'latest' && release !== undefined && !releaseAssets(release).length) {
-      const recent = await probe(request(`/repos/${repo}/releases?per_page=5`, credential, false, signal), 'recent llama.cpp builds');
-      if (Array.isArray(recent)) release = recent.find(build => /^b\d+$/.test(build?.tag_name) && releaseAssets(build).length) ?? release;
-    }
-    if (release?.prerelease && (!llama || !/^b\d+$/.test(release.tag_name))) release = null;
+    const release = releaseTag && publishedRelease?.tag_name !== releaseTag ? null : publishedRelease;
     const files = tree.filter(entry => entry.type === 'blob' && ['100644', '100755'].includes(entry.mode));
     const paths = new Set(files.map(entry => entry.path));
     const text = async file => {
@@ -446,6 +449,12 @@ export function createGithub({ fetchRemote = globalThis.fetch, run = promisify(e
   return {
     repository: async (githubUrl, ref) => repository(githubRepo(githubUrl), await token(), ref),
     detect: async (githubUrl, options) => detectRepo(githubRepo(githubUrl), await token(options?.signal), options),
+    publishedExecutables: (recipe, signal) => registryRelease(fetchRemote, recipe, githubRepo(recipe.source.githubUrl), signal),
+    latestRelease: async (githubUrl, signal) => {
+      const repo = githubRepo(githubUrl);
+      const release = await findRelease(repo, await token(signal), 'latest', signal);
+      return { release, ...await assessRelease(repo, release, readMachine, signal) };
+    },
     inspect: async githubUrl => inspectRepo(githubRepo(githubUrl), await token()),
     info: async githubUrl => {
       const repo = githubRepo(githubUrl);

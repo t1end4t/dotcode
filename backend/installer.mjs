@@ -1,4 +1,4 @@
-import { appImageRecipe, createGithub, detectorSource, githubKey, referenceBadge, releaseAssetUrl } from './github.mjs';
+import { appImageRecipe, createGithub, detectorSource, githubKey, referenceBadge, releaseAssetUrl, releaseCommand } from './github.mjs';
 import { assetDigest, miseEnv, miseRecipe, nixpkgs, validBinary } from './mise.mjs';
 import { elfInterpreter, linuxInterpreter, variantLabel } from './release.mjs';
 import { createAgentMcp } from './agent-mcp.mjs';
@@ -8,7 +8,7 @@ import { createClaudePlugin, fileIdentity, localPluginPath, marketplaceManifest,
 import { createService, listeningTcpPorts, validServiceArgs, validServicePort } from './service.mjs';
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { constants } from 'node:fs';
+import { constants, createReadStream } from 'node:fs';
 import { cp, lstat, mkdir, mkdtemp, open, readFile, readdir, readlink, realpath, rename, rm, rmdir, stat, symlink, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
@@ -26,7 +26,12 @@ const installKinds = new Map([['files', 'skill'], ['nix', 'cli'], ['mise', 'cli'
 const mcpRecipe = ({ source, version, binary, requirements }) => ({ backend: 'mcp', source, version, binary, requirements });
 const versionActions = ['update', 'rollback', 'pin', 'unpin'];
 const runningService = state => ['active', 'activating', 'reloading', 'refreshing'].includes(state);
-const supportsVersions = receipt => receipt.kind === 'skill' || receipt.recipe.backend === 'nix';
+const supportsVersions = receipt => receipt.kind === 'skill' || ['nix', 'mise', 'appimage'].includes(receipt.recipe.backend);
+const recipeIdentity = recipe => {
+  if (!['mise', 'appimage'].includes(recipe.backend)) return recipe;
+  const { backend, binary, variant, source: { githubUrl, ref, subpath, type, package: name } } = recipe;
+  return { backend, binary, variant: backend === 'appimage' ? variant ?? 'cpu' : variant, githubUrl, ref, subpath, type, name };
+};
 const isSubagentRecipe = recipe => recipe?.backend === 'files' && recipe.kind === 'subagent';
 const versionRecord = ({ previous, pinnedVersion, retired, ...receipt }) => receipt;
 
@@ -98,9 +103,10 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     for (const old of [...(previous === undefined ? [] : [previous]), ...(retired ?? [])]) {
       if (!old || old.id !== receipt.id || old.kind !== receipt.kind || old.name !== receipt.name || versions.has(old.version) ||
           (old.kind === 'skill' && !/^\d+:\d+:\d+$/.test(old.storeIdentity)) ||
-          !isDeepStrictEqual(old.recipe, receipt.recipe) || old.previous !== undefined || old.retired !== undefined || old.pinnedVersion !== undefined ||
+          !kind.validReceipt(old, value, new Set()) || !isDeepStrictEqual(recipeIdentity(old.recipe), recipeIdentity(receipt.recipe)) ||
+          old.previous !== undefined || old.retired !== undefined || old.pinnedVersion !== undefined ||
           !isDeepStrictEqual(Object.fromEntries(kind.activationKeys.map(key => [key, old.activations?.[key]?.path])),
-            Object.fromEntries(kind.activationKeys.map(key => [key, receipt.activations[key].path]))) || !kind.validReceipt(old, value, new Set())) return false;
+            Object.fromEntries(kind.activationKeys.map(key => [key, receipt.activations[key].path])))) return false;
       versions.add(old.version);
     }
     return true;
@@ -578,7 +584,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
   }
 
   async function planVersion(receipt, kind, action, signal) {
-    if (!supportsVersions(receipt)) throw new InstallerError('INVALID_INPUT', 'Version management is available for skills and Nix CLIs.');
+    if (!supportsVersions(receipt)) throw new InstallerError('INVALID_INPUT', 'Version management is available for skills, CLIs, and AppImages.');
     if (receipt.pinnedVersion && action === 'update') throw new InstallerError('PINNED', 'Unpin this Component before updating.');
     if (action === 'rollback') {
       if (!receipt.previous) throw new InstallerError('INVALID_INPUT', 'No rollback version is available.');
@@ -591,11 +597,13 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     const selected = receipt.recipe.source;
     const skillSource = receipt.kind === 'skill' ? await github.detect(selected.githubUrl, { ref: selected.ref, signal, skillsOnly: true }) : undefined;
     if (skillSource) requireSkill(selected, skillSource.detection);
-    const version = skillSource?.detection.commit ?? (selected.type === 'nixpkgs' ? await nixpkgsVersion(signal)
+    const latestReceipt = kind.latestReceipt ?? cliBackends.get(receipt.recipe.backend)?.latestReceipt;
+    const refreshed = await latestReceipt?.(receipt, signal);
+    const version = refreshed?.version ?? skillSource?.detection.commit ?? (selected.type === 'nixpkgs' ? await nixpkgsVersion(signal)
       : (await github.repository(selected.githubUrl, selected.ref)).version);
     if (version === receipt.version) return;
     const retained = [receipt.previous, ...(receipt.retired ?? [])].find(old => old?.version === version);
-    const candidate = retained ?? (skillSource
+    const candidate = retained ?? refreshed ?? (skillSource
       ? { ...versionRecord(receipt), version, storePath: skillStorePath(receipt.id, version), storeIdentity: undefined, installedAt: new Date(now()).toISOString() }
       : await nix.versionReceipt(receipt, selected, version, signal));
     if (candidate.name !== receipt.name) throw new InstallerError('CONFLICT', 'The new version changes the CLI name.');
@@ -633,7 +641,8 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     if (receipt.kind === 'skill') {
       await checkStore(receipt, kind);
       await verifySkill(receipt.storePath);
-    } else await verifyNix(receipt);
+    } else if (kind.verifyStore) await kind.verifyStore(receipt);
+    else await cliBackends.get(receipt.recipe.backend).verifyStore(receipt);
   }
 
   async function switchVersion(receipt, candidate, kind, current, saved, removedFiles) {
@@ -663,7 +672,13 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
         await replaceActivation(receipt, candidate, target);
         switched.push(target);
       }
-      await save(saved.receipts.map(item => item.id === receipt.id ? { ...candidate, activations: current } : item));
+      await save(saved.receipts.map(item => {
+        if (item.id === receipt.id) return { ...candidate, activations: current };
+        if (item.kind === 'service' && item.recipe.cliId === receipt.id) {
+          return serviceReceipt(candidate, item.recipe.args, item.recipe.port, item.installedAt);
+        }
+        return item;
+      }));
     } catch (error) {
       for (const target of switched.reverse()) {
         try { await replaceActivation(candidate, receipt, target); }
@@ -1300,6 +1315,12 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     const marker = path.join(target, '.dotcode');
     return (await optionalStat(marker))?.isFile() && await readFile(marker, 'utf8') === storeMarker(receipt);
   }
+  async function miseBin(options) {
+    const output = (await run('nix', ['build', `${nixpkgs}#mise`, '--no-link', '--print-out-paths'], options)).stdout.trim();
+    if (!path.isAbsolute(output) || !fromNix(output)) throw new Error('Nix returned an invalid mise output.');
+    return path.join(output, 'bin/mise');
+  }
+
   const mise = {
     validReceipt(receipt, value, ids) {
       const { recipe, version, id } = receipt;
@@ -1316,6 +1337,41 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
       if (!candidate) throw new InstallerError('INVALID_INPUT', 'Choose a detected mise Recipe for this Card.');
       const { recipe: selected, prerelease } = candidate;
       const id = availableId(receipts, miseId(selected));
+      return mise.versionReceipt(id, selected, prerelease, machine);
+    },
+    async latestReceipt(receipt, signal) {
+      const { recipe: installed, name } = receipt;
+      const value = source(installed.source);
+      const { type, package: packageName } = installed.source;
+      if (type === 'github') {
+        const { release, compatible, machine } = await github.latestRelease(value.githubUrl, signal);
+        if (!release || release.tag_name === receipt.version) return receipt;
+        const { asset, variant } = matchingReleaseAsset(compatible, installed, entry => !entry.appImage &&
+          releaseCommand(entry.asset.name, release.tag_name, packageName) === releaseCommand(installed.source.asset, receipt.version, packageName));
+        const recipe = miseRecipe(value, type, packageName, release.tag_name, name, { asset: asset.name, variant, digest: asset.digest ?? undefined });
+        if (!recipe) throw new InstallerError('INVALID_SOURCE', 'The latest release has invalid CLI asset metadata.');
+        return mise.versionReceipt(receipt.id, recipe, release.prerelease, machine);
+      }
+      if (!['npm', 'pipx', 'cargo'].includes(type)) throw new InstallerError('INVALID_INPUT', 'This mise source does not support updates.');
+      // Keep discovery isolated from user config and do not install Components or root Requirements while checking.
+      const cwd = path.join(directory, 'mise', 'home');
+      for (const part of ['home', 'data', 'config', 'cache', 'state']) await checkParents(path.join(directory, 'mise', part, '_'));
+      const options = { timeout: 60_000, maxBuffer: 1024 * 1024, signal };
+      const bin = await miseBin(options);
+      await mkdir(cwd, { recursive: true, mode: 0o700 });
+      const { stdout } = await run(bin, ['--no-config', 'latest', `${type}:${packageName}`],
+        { ...options, cwd, env: miseEnv(directory, cwd, [], env) });
+      const version = stdout.trim();
+      if (version === receipt.version) return receipt;
+      const recipe = miseRecipe(value, type, packageName, version, name);
+      if (!recipe) throw new InstallerError('INVALID_SOURCE', 'mise returned an invalid version.');
+      const published = await github.publishedExecutables(recipe, signal);
+      if (!(published === true || published instanceof Set && published.has(name))) {
+        throw new InstallerError('INVALID_SOURCE', 'The latest registry version does not match the installed CLI and its repository.');
+      }
+      return mise.versionReceipt(receipt.id, recipe);
+    },
+    versionReceipt(id, selected, prerelease, machine) {
       const { version, binary: name } = selected;
       return { id, name, kind: 'cli', recipe: selected, version, storePath: miseStorePath(id, version),
         ...(prerelease && { prerelease }), ...(selected.variant && machine?.nixos && { runtime: machine.nixLd ? 'nix-ld' : 'nix-alien' }),
@@ -1336,8 +1392,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
         await writeFile(path.join(storePath, '.dotcode'), storeMarker(receipt), { flag: 'wx', mode: 0o600 });
         const options = { timeout: 10 * 60 * 1000, maxBuffer: 4 * 1024 * 1024 };
         const build = (name, args) => run('nix', ['build', `${nixpkgs}#${name}`, ...args], options);
-        const miseOutput = (await build('mise', ['--no-link', '--print-out-paths'])).stdout.trim();
-        if (!path.isAbsolute(miseOutput) || !fromNix(miseOutput)) throw new Error('Nix returned an invalid mise output.');
+        const bin = await miseBin(options);
         await mkdir(requirementsDir(receipt));
         const paths = [];
         for (const name of recipe.requirements) {
@@ -1354,7 +1409,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
         // Keep GitHub provenance checks, but give mise the exact approved URL and tag.
         const { asset, digest } = recipe.source;
         const pin = asset ? `[platforms_linux_${process.arch}_url=${releaseAssetUrl(recipe)},version_prefix=""${receipt.prerelease ? ',prerelease=true' : ''}${digest ? `,checksum=${digest}` : ''}]` : '';
-        await run(path.join(miseOutput, 'bin/mise'), ['--no-config', 'install-into', `${type}:${name}${pin}@${version}`, tool],
+        await run(bin, ['--no-config', 'install-into', `${type}:${name}${pin}@${version}`, tool],
           { ...options, cwd, env: scopedEnv });
         const executable = async target => {
           const binary = await resolved(target);
@@ -1398,6 +1453,20 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
         throw error;
       }
     },
+    async verifyStore(receipt) {
+      await checkStore(receipt, cli);
+      const binary = await resolved(binaryPath(receipt));
+      if (!binary || !contains(path.join(receipt.storePath, 'tool'), binary) || !isExecutable(await stat(binary).catch(() => null))) {
+        throw new InstallerError('INVALID_SOURCE', 'Stored mise version does not contain the selected executable CLI.');
+      }
+      for (const name of [...receipt.recipe.requirements, ...(receipt.runtime === 'nix-alien' ? ['nix-alien'] : [])]) {
+        const target = path.join(requirementsDir(receipt), name);
+        if (!fromNix(await resolved(target))) throw new InstallerError('INVALID_SOURCE', `Stored mise version is missing its ${name} Requirement.`);
+      }
+      if (receipt.runtime === 'nix-alien' && !isExecutable(await stat(alienBin(receipt)).catch(() => null))) {
+        throw new InstallerError('INVALID_SOURCE', 'Stored mise version is missing its executable nix-alien Requirement.');
+      }
+    },
     ownsStore: ownsMarkedStore,
     removeStore: target => rm(target, { recursive: true }),
   };
@@ -1439,6 +1508,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
       return receipt;
     },
     installStore: buildNix,
+    verifyStore: verifyNix,
     ownsStore: async (receipt, target, info) => info.isSymbolicLink() && await readlink(target) === receipt.outputPath,
     removeStore: unlink,
   };
@@ -1517,6 +1587,16 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     throw new InstallerError('SOURCE_ERROR', 'Too many AppImage download redirects.');
   }
 
+  function matchingReleaseAsset(compatible, recipe, matchesKind) {
+    const matching = compatible.filter(asset => asset.variant === (recipe.variant ?? 'cpu') && matchesKind(asset));
+    const exact = matching.find(({ asset }) => asset.name === recipe.source.asset);
+    if (exact) return exact;
+    const confident = matching.filter(asset => asset.confidence === 'confident');
+    const best = confident.length ? confident : matching;
+    if (best.length === 1) return best[0];
+    throw new InstallerError('SOURCE_ERROR', best.length ? 'The latest release has multiple matching assets.' : 'The latest release has no matching asset.');
+  }
+
   const appImage = {
     activationKeys: ['launcher'],
     activationKey: () => 'launcher',
@@ -1533,7 +1613,19 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
       const selected = candidates.find(candidate => candidate.kind === 'desktop-app' && isDeepStrictEqual(candidate.recipe, recipe))?.recipe;
       if (!selected) throw new InstallerError('INVALID_INPUT', 'Choose a detected AppImage Recipe for this Card.');
       const id = availableId(receipts, appImageId(value));
-      const name = value.githubUrl.split('/').at(-1);
+      return appImage.versionReceipt(id, selected);
+    },
+    async latestReceipt(receipt, signal) {
+      const value = source(receipt.recipe.source);
+      const { release, compatible } = await github.latestRelease(value.githubUrl, signal);
+      if (!release || release.tag_name === receipt.version) return receipt;
+      const { asset, variant } = matchingReleaseAsset(compatible, receipt.recipe, entry => entry.appImage);
+      const recipe = appImageRecipe(value, release.tag_name, asset.name, asset.size, asset.digest ?? undefined, variant);
+      if (!recipe) throw new InstallerError('INVALID_SOURCE', 'The latest release has invalid AppImage metadata.');
+      return appImage.versionReceipt(receipt.id, recipe);
+    },
+    versionReceipt(id, selected) {
+      const name = selected.source.githubUrl.split('/').at(-1);
       const { version } = selected;
       const storePath = appImageStore(id, version);
       if (!validName(name) || /[\x00-\x1f\x7f]/.test(storePath)) throw new InstallerError('INVALID_INPUT', 'Invalid AppImage name or Store path.');
@@ -1557,6 +1649,14 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
       } catch (error) {
         await removeAppImageStore(storePath);
         throw error;
+      }
+    },
+    async verifyStore(receipt) {
+      await checkStore(receipt, appImage);
+      const hash = createHash('sha256');
+      for await (const chunk of createReadStream(imagePath(receipt), { flags: constants.O_RDONLY | constants.O_NOFOLLOW })) hash.update(chunk);
+      if (`sha256:${hash.digest('hex')}` !== receipt.digest || !isExecutable(await stat(runtimePath(receipt)).catch(() => null))) {
+        throw new InstallerError('INVALID_SOURCE', 'Stored AppImage digest or appimage-run Requirement did not verify.');
       }
     },
     async ownsStore(receipt, target, info) {

@@ -28,6 +28,9 @@ async function fixture(t, sourceDigest = digest) {
   await writeFile(path.join(runtime, 'bin/appimage-run'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
   const downloads = [];
   const builds = [];
+  let release = { tag: version, assetName: asset, sourceDigest };
+  let payload = 'abc';
+  let releaseOnly = false;
   const options = { directory, home, searchPath: '', env: { GITHUB_TOKEN: 'fixture-secret' }, nixRoots: [nixStore],
     run: async (file, args) => {
       assert.equal(file, 'nix');
@@ -38,23 +41,29 @@ async function fixture(t, sourceDigest = digest) {
       return { stdout: '' };
     },
     fetchRemote: async (url, options) => {
-      if ([downloadUrl, otherDownload, cdn].includes(url)) {
+      if ([`${githubUrl}/releases/download/${release.tag}/${release.assetName}`, otherDownload, cdn].includes(url)) {
         downloads.push(url);
         assert.equal(options.headers?.authorization, undefined);
-        return url === cdn ? new Response('abc') : Response.redirect(cdn);
+        return url === cdn ? new Response(payload) : Response.redirect(cdn);
       }
       const { origin, pathname } = new URL(url);
       assert.equal(origin, 'https://api.github.com');
+      if (releaseOnly) assert.equal(pathname, '/repos/example/viewer/releases/latest');
       if (pathname.includes('/commits/')) return Response.json({ sha: 'a'.repeat(40) });
       if (pathname.includes('/git/trees/')) return Response.json({ tree: [] });
-      if (pathname.includes('/releases/')) return Response.json({ tag_name: version, assets: [
+      if (pathname.includes('/releases/')) return Response.json({ tag_name: release.tag, assets: [
         { id: 1, name: `Viewer-${process.arch === 'arm64' ? 'x86_64' : 'aarch64'}.AppImage`, digest, size: 3 },
-        { id: 2, name: asset, digest: sourceDigest, size: 3 },
+        { id: 2, name: release.assetName, digest: release.sourceDigest, size: 3 },
       ] });
       return Response.json({ full_name: 'example/viewer', topics: [] });
     },
   };
-  return { options, directory, home, config, downloads, builds, installer: createInstaller(options) };
+  const publish = (tag, sourceDigest, contents = 'abc') => {
+    releaseOnly = true;
+    release = { tag, sourceDigest, assetName: `Viewer-${tag}-${asset.slice('Viewer-'.length)}` };
+    payload = contents;
+  };
+  return { options, directory, home, config, downloads, builds, publish, installer: createInstaller(options) };
 }
 
 test('AppImage is downloaded and gets a menu launcher only after user approval', async t => {
@@ -88,6 +97,53 @@ test('AppImage is downloaded and gets a menu launcher only after user approval',
   const store = receipt.storePath.replaceAll('%', '%%');
   assert.ok(desktopEntry.includes(`Exec="${store}/requirements/appimage-run/bin/appimage-run" "${store}/app.AppImage"\n`));
   assert.equal(await readFile(config, 'utf8'), '# do not modify\n');
+});
+
+test('AppImage updates verify before switching, retain one rollback, and carry its Pin', async t => {
+  const { installer, options, publish, downloads, builds } = await fixture(t, null);
+  const { candidates: [{ recipe }] } = await installer.detect({ githubUrl });
+  await installer.execute((await installer.plan({ action: 'install', githubUrl, recipe })).id);
+  const current = async () => (await createInstaller(options).snapshot()).receipts[0];
+  const first = await current();
+  const launcher = first.activations.launcher.path;
+  const original = await readFile(launcher, 'utf8');
+  const plan = action => installer.plan({ action, componentId: first.id });
+  const apply = async action => installer.execute((await plan(action)).id);
+
+  publish('v2.0.0', digest, 'bad');
+  const update = await plan('update');
+  assert.equal(update.version, 'v2.0.0');
+  assert.equal(downloads.length, 2);
+  await assert.rejects(installer.execute(update.id), { code: 'INVALID_SOURCE', message: /digest does not match/ });
+  assert.deepEqual(await current(), first);
+  assert.equal(await readFile(launcher, 'utf8'), original);
+
+  publish('v2.0.0', digest);
+  await apply('update');
+  const second = await current();
+  assert.equal(second.version, 'v2.0.0');
+  assert.equal(second.unverified, false);
+  assert.equal(second.previous.unverified, true);
+
+  publish('v3.0.0', null);
+  await apply('update');
+  const third = await current();
+  assert.equal(third.unverified, true);
+  assert.equal(third.previous.version, second.version);
+  await assert.rejects(stat(first.storePath), { code: 'ENOENT' });
+  assert.ok((await stat(path.join(second.storePath, 'requirements/appimage-run'))).isDirectory());
+
+  await apply('pin');
+  await assert.rejects(plan('update'), { code: 'PINNED' });
+  const beforeRollback = downloads.length;
+  await apply('rollback');
+  const rolledBack = await current();
+  assert.equal(rolledBack.version, second.version);
+  assert.equal(rolledBack.pinnedVersion, second.version);
+  assert.equal(rolledBack.unverified, false);
+  assert.ok((await readFile(launcher, 'utf8')).includes(second.storePath.replaceAll('%', '%%')));
+  assert.equal(downloads.length, beforeRollback);
+  assert.equal(builds.length, 3);
 });
 
 test('AppImages from different repositories with the same name have independent launchers', async t => {
