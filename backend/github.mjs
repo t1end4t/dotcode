@@ -225,13 +225,13 @@ export function createGithub({ fetchRemote = globalThis.fetch, run = promisify(e
     const listedRoots = new Set();
     const markets = [], manifests = new Map();
     for (const { path: file, size } of files) {
-      const marker = /^(.*\/)?\.(claude|codex)-plugin\/(plugin|marketplace)\.json$/.exec(file);
-      if (!marker) continue;
-      const root = marker[1] ?? '';
-      if (marker[3] === 'plugin') {
+      const marker = /^(.*\/)?\.(claude|codex)-plugin\/plugin\.json$/.exec(file);
+      const market = /^(.*\/)?(?:\.(claude)-plugin\/marketplace|\.agents\/plugins\/marketplace)\.json$/.exec(file);
+      if (marker) {
+        const root = marker[1] ?? '', agent = marker[2];
         pluginRoots.add(root);
-        if (marker[2] === 'claude') manifests.set(root, { file, size });
-      } else markets.push({ file, size, root, agent: marker[2] });
+        manifests.set(agent + ':' + root, { file, size, root, agent });
+      } else if (market) markets.push({ file, size, root: market[1] ?? '', agent: market[2] ?? 'codex' });
     }
     // ponytail: bound manifest reads; skip unverified marketplace subtrees rather than split their plugins.
     const readPluginManifest = ({ file, size }) => probe(Promise.resolve().then(() => {
@@ -239,11 +239,12 @@ export function createGithub({ fetchRemote = globalThis.fetch, run = promisify(e
       return manifest(file.split('/').map(encodeURIComponent).join('/'));
     }), file);
     const definitions = new Map();
-    async function pluginDefinition(root) {
-      if (!manifests.has(root)) return null;
-      if (!definitions.has(root)) definitions.set(root, definitions.size < maxPluginCandidates && !rateLimited
-        ? await readPluginManifest(manifests.get(root)) : undefined);
-      return definitions.get(root);
+    async function pluginDefinition(agent, root) {
+      const key = agent + ':' + root;
+      if (!manifests.has(key)) return null;
+      if (!definitions.has(key)) definitions.set(key, definitions.size < maxPluginCandidates && !rateLimited
+        ? await readPluginManifest(manifests.get(key)) : undefined);
+      return definitions.get(key);
     }
     for (const [index, market] of markets.entries()) {
       const { root, agent } = market;
@@ -254,29 +255,29 @@ export function createGithub({ fetchRemote = globalThis.fetch, run = promisify(e
       }
       const counts = Map.groupBy(catalog.plugins, item => item?.name);
       for (const item of catalog.plugins) {
-        const local = localPluginPath(catalog, agent === 'codex' && typeof item?.source === 'object' ? item.source?.path : item?.source);
+        const local = localPluginPath(catalog, item?.source, agent);
+        const label = agent === 'codex' ? 'Codex' : 'Claude';
         if (local === undefined) {
-          if (agent === 'claude' && validPluginName(item?.name)) pluginWarnings.push(`Skipped Claude plugin ${item.name}: the source is not local to this pinned checkout.`);
+          if (validPluginName(item?.name)) pluginWarnings.push(`Skipped ${label} plugin ${item.name}: the source is not local to this pinned checkout.`);
           continue;
         }
         const prefix = local ? `${root}${local}/` : root;
         pluginRoots.add(prefix);
-        listedRoots.add(prefix);
-        const entry = { name: item.name, subpath: prefix.replace(/\/$/, ''), marketplacePath: root.replace(/\/$/, '') };
-        if (skillsOnly || agent !== 'claude' || !validPluginCandidate(entry) || counts.get(item.name).length !== 1 || plugins.length >= maxPluginCandidates ||
-            (prefix && !files.some(file => file.path.startsWith(prefix)))) continue;
-        const definition = await pluginDefinition(prefix);
-        if (!validPluginName(definition?.name) || hasPluginDependencies(item) || hasPluginDependencies(definition)) {
-          pluginWarnings.push(`Skipped Claude plugin ${item.name}: its manifest or dependencies cannot be pinned safely.`);
+        listedRoots.add(agent + ':' + prefix);
+        const entry = { name: item.name, subpath: prefix.replace(/\/$/, ''), marketplacePath: root.replace(/\/$/, ''), ...(agent === 'codex' && { agent }) };
+        if (skillsOnly || !validPluginCandidate(entry) || counts.get(item.name).length !== 1 || plugins.length >= maxPluginCandidates) continue;
+        const definition = await pluginDefinition(agent, prefix);
+        if (!definition || (agent === 'claude' || definition.name !== undefined) && !validPluginName(definition.name) || hasPluginDependencies(item) || hasPluginDependencies(definition)) {
+          pluginWarnings.push(`Skipped ${label} plugin ${item.name}: its manifest or dependencies cannot be pinned safely.`);
           continue;
         }
         plugins.push(entry);
       }
     }
-    for (const root of skillsOnly ? [] : manifests.keys()) {
-      if (listedRoots.has(root) || !validPluginPath(root.replace(/\/$/, '')) || plugins.length >= maxPluginCandidates) continue;
-      const definition = await pluginDefinition(root);
-      const entry = { name: definition?.name, subpath: root.replace(/\/$/, '') };
+    for (const { root, agent } of skillsOnly ? [] : manifests.values()) {
+      if (listedRoots.has(agent + ':' + root) || !validPluginPath(root.replace(/\/$/, '')) || plugins.length >= maxPluginCandidates) continue;
+      const definition = await pluginDefinition(agent, root);
+      const entry = { name: definition?.name, subpath: root.replace(/\/$/, ''), ...(agent === 'codex' && { agent }) };
       if (validPluginCandidate(entry) && !hasPluginDependencies(definition)) plugins.push(entry);
     }
     if (plugins.length) badges.push('Plugin');
@@ -306,7 +307,7 @@ export function createGithub({ fetchRemote = globalThis.fetch, run = promisify(e
     if (appImage || (Array.isArray(release?.assets) && release.assets.some(asset => /\.appimage$/i.test(asset?.name)))) badges.push('AppImage');
     if (detectedTopics?.some(topic => ['mcp', 'mcp-server', 'model-context-protocol'].includes(topic))) badges.push('MCP');
     const webApp = paths.has('index.html') || paths.has('public/index.html');
-    const plugin = [...paths].some(file => /^\.(?:claude|codex)-plugin\/(?:plugin|marketplace)\.json$/.test(file));
+    const plugin = pluginRoots.has('') || markets.some(({ root }) => root === '');
     let recipes = [];
     const source = { githubUrl: `https://github.com/${repo}`, ref: recipeRef, subpath: '' };
     const offer = (type, name, version, binary) => {

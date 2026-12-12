@@ -47,7 +47,7 @@ function validateCatalog(items, { imported = false } = {}) {
       ...(item.detection.source === detectorSource && { source: detectorSource }),
       checkedAt: item.detection.checkedAt, commit: item.detection.commit, badges: item.detection.badges, skillPaths: item.detection.skillPaths,
       ...(item.detection.subagents && { subagents: item.detection.subagents.map(({ subpath, agent, name }) => ({ subpath, agent, name })) }),
-      ...(item.detection.plugins && { plugins: item.detection.plugins.map(({ subpath, name, marketplacePath }) => ({ subpath, name, ...(marketplacePath !== undefined && { marketplacePath }) })) }),
+      ...(item.detection.plugins && { plugins: item.detection.plugins.map(({ subpath, name, marketplacePath, agent }) => ({ subpath, name, ...(agent && { agent }), ...(marketplacePath !== undefined && { marketplacePath }) })) }),
       ...(item.detection.releaseTag && { releaseTag: item.detection.releaseTag }),
       ...(item.detection.nixpkgsCli !== undefined && { nixpkgsCli: item.detection.nixpkgsCli }), ...(item.detection.error && { error: item.detection.error }),
     } }),
@@ -302,7 +302,7 @@ export function attachApi(app, {
         subpath: { type: 'string', description: 'Legacy single-skill selection. Omit if using subpaths or recipe.' },
         subpaths: { type: 'array', minItems: 1, maxItems: 20, uniqueItems: true, items: { type: 'string' },
           description: 'Selected skill directories from Detector skillPaths. Use an empty string entry for a root skill.' },
-        recipe: { type: 'object', description: 'Optional CLI, AppImage, MCP, subagent or Claude plugin Recipe exactly as returned in detect candidates[].recipe. May be used with subpaths for standalone skills. Do not supply a separate agent for a subagent or plugin Recipe.' },
+        recipe: { type: 'object', description: 'Optional CLI, AppImage, MCP, subagent or plugin Recipe exactly as returned in detect candidates[].recipe. May be used with subpaths for standalone skills. Do not supply a separate agent for a subagent or plugin Recipe.' },
         agent: { type: 'string', enum: ['codex', 'claude'], description: 'Required for an MCP Recipe. The coding agent whose user config will be changed.' },
       }, required: ['action'] },
       call: exclusive(async (args, scope, req) => {
