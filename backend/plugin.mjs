@@ -5,15 +5,17 @@ import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 
 export const maxPluginCandidates = 100;
-export const pluginManifest = '.claude-plugin/plugin.json';
-export const marketplaceManifest = '.claude-plugin/marketplace.json';
+export const pluginManifest = agent => `.${agent}-plugin/plugin.json`;
+export const marketplaceManifest = agent => agent === 'codex' ? '.agents/plugins/marketplace.json' : '.claude-plugin/marketplace.json';
+export const pluginAgentLabel = agent => agent === 'codex' ? 'Codex' : 'Claude Code';
 export const pluginCheckout = 'checkout';
 export const fileIdentity = info => `${info.dev}:${info.ino}:${info.birthtimeMs.toFixed(0)}`;
 export const validPluginName = name => typeof name === 'string' && /^[a-z\d][\w.-]{0,99}$/i.test(name) && !name.includes('..');
 export const validPluginPath = value => typeof value === 'string' && value.length <= 1000 &&
   (value === '' || value.split('/').every(part => /^[\w.-]+$/.test(part) && !['.', '..', '.git'].includes(part)));
 
-export function localPluginPath(manifest, source) {
+export function localPluginPath(manifest, source, agent) {
+  if (agent === 'codex' && source?.source === 'local') source = source.path;
   if (typeof source !== 'string') return;
   if (source === '.' || source === './') return '';
   const pluginRoot = manifest.metadata?.pluginRoot;
@@ -24,15 +26,20 @@ export function localPluginPath(manifest, source) {
   if (validPluginPath(subpath)) return subpath;
 }
 
-export const hasPluginDependencies = manifest => manifest?.dependencies !== undefined &&
+const hasPluginDependencies = manifest => manifest?.dependencies !== undefined &&
   (!Array.isArray(manifest.dependencies) || manifest.dependencies.length > 0);
 
-export const validPluginCandidate = entry => entry && validPluginName(entry.name) && validPluginPath(entry.subpath) &&
+export const pinnedPlugin = (agent, definition, entry) => Boolean(definition &&
+  (agent === 'codex' && definition.name === undefined || validPluginName(definition.name)) &&
+  !hasPluginDependencies(entry) && !hasPluginDependencies(definition));
+
+export const validPluginCandidate = entry => entry && (entry.agent === undefined || entry.agent === 'codex') && validPluginName(entry.name) && validPluginPath(entry.subpath) &&
   (entry.marketplacePath === undefined || validPluginPath(entry.marketplacePath) &&
     (!entry.marketplacePath || entry.subpath === entry.marketplacePath || entry.subpath.startsWith(entry.marketplacePath + '/')));
 
-export const pluginRecipe = (source, version, { name, subpath, marketplacePath }) => ({
+export const pluginRecipe = (source, version, { name, subpath, marketplacePath, agent }) => ({
   backend: 'plugin', source: { ...source, subpath }, version, name,
+  ...(agent && { agent }),
   ...(marketplacePath !== undefined && { marketplacePath }),
 });
 

@@ -50,8 +50,8 @@ type SubagentReceipt = ReceiptFields & {
 };
 type PluginReceipt = ReceiptFields & {
   kind: 'plugin';
-  agent: 'claude';
-  recipe: { backend: 'plugin'; source: Source; marketplacePath?: string };
+  agent: 'claude' | 'codex';
+  recipe: { backend: 'plugin'; source: Source; marketplacePath?: string; agent?: 'codex' };
   activations: { plugin: Activation };
 };
 type ServiceStatus = { state: string; enabled?: boolean; autostart?: boolean; port?: number; listening?: boolean; logs?: string[]; logsError?: string; error?: string };
@@ -219,8 +219,8 @@ export function InstallerControls({ item, onChanged, onInstall, installDisabled 
     !receipts.some(receipt => receipt.kind === 'mcp' && receipt.agent === agent));
   const hasRemainingSubagent = usable && detection.subagents?.some(({ subpath }) =>
     !receipts.some(receipt => receipt.kind === 'subagent' && receipt.recipe.source.subpath === subpath));
-  const hasRemainingPlugin = usable && detection.plugins?.some(({ name, subpath, marketplacePath }) =>
-    !receipts.some(receipt => receipt.kind === 'plugin' && receipt.name === name && receipt.recipe.source.subpath === subpath && receipt.recipe.marketplacePath === marketplacePath));
+  const hasRemainingPlugin = usable && detection.plugins?.some(({ name, subpath, marketplacePath, agent }) =>
+    !receipts.some(receipt => receipt.kind === 'plugin' && receipt.agent === (agent ?? 'claude') && receipt.name === name && receipt.recipe.source.subpath === subpath && receipt.recipe.marketplacePath === marketplacePath));
   const hasRemainingSkill = detection?.skillPaths.some(subpath =>
     !receipts.some(receipt => receipt.kind === 'skill' && receipt.recipe.source.subpath === subpath));
   const installButton = (label: string, kind?: InstallKind) => <button type="button" disabled={working || Boolean(approval) || installDisabled}
@@ -318,7 +318,7 @@ export function InstallerControls({ item, onChanged, onInstall, installDisabled 
         {!hasDesktopApp && mayHaveDesktopApp && installButton('Install desktop app', 'desktop-app')}
         {mayHaveMcp && installButton('Install MCP server', 'mcp')}
         {hasRemainingSubagent && installButton('Install subagent', 'subagent')}
-        {hasRemainingPlugin && installButton('Install Claude plugin', 'plugin')}
+        {hasRemainingPlugin && installButton('Install plugin', 'plugin')}
         {hasRemainingSkill && installButton('Install skill', 'skill')}
       </>}
     {approval && <UpdateApproval plan={approval} disabled={working} onCancel={() => setApproval(undefined)}

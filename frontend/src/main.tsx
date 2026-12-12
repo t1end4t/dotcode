@@ -281,7 +281,7 @@ function Prototype({ catalog }: { catalog?: ReturnType<typeof useCatalog> }) {
       : kind === 'desktop-app' ? `Install the AppImage desktop app from ${card.name}.`
       : kind === 'mcp' ? `Install an MCP server from ${card.name}.`
       : kind === 'subagent' ? `Help me choose a remaining subagent to install from ${card.name}.`
-      : kind === 'plugin' ? `Help me choose a remaining Claude plugin to install from ${card.name}.` : `Install ${card.name}.`;
+      : kind === 'plugin' ? `Help me choose a remaining plugin to install from ${card.name}.` : `Install ${card.name}.`;
     const choiceGeneration = updateChatScope(scope, { installCardId: card.source.id }).choiceGeneration;
     void sendChat({ role: "user", text: `[${card.repo}] ${message}` }, { message, installCardId: card.source.id }, token, choiceGeneration);
   };
