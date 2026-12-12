@@ -2,6 +2,7 @@ import { appImageRecipe, createGithub, detectorSource, githubKey, referenceBadge
 import { assetDigest, miseEnv, miseRecipe, nixpkgs, validBinary } from './mise.mjs';
 import { elfInterpreter, linuxInterpreter, variantLabel } from './release.mjs';
 import { createAgentMcp } from './agent-mcp.mjs';
+import { maxSubagentBytes, subagentExtensions, subagentFormat, subagentName, subagentRecipe } from './subagent.mjs';
 import { createService, listeningTcpPorts, validServiceArgs, validServicePort } from './service.mjs';
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
@@ -23,7 +24,8 @@ const installKinds = new Map([['files', 'skill'], ['nix', 'cli'], ['mise', 'cli'
 const mcpRecipe = ({ source, version, binary, requirements }) => ({ backend: 'mcp', source, version, binary, requirements });
 const versionActions = ['update', 'rollback', 'pin', 'unpin'];
 const runningService = state => ['active', 'activating', 'reloading', 'refreshing'].includes(state);
-const supportsVersions = receipt => ['files', 'nix'].includes(receipt.recipe.backend);
+const supportsVersions = receipt => receipt.kind === 'skill' || receipt.recipe.backend === 'nix';
+const isSubagentRecipe = recipe => recipe?.backend === 'files' && recipe.kind === 'subagent';
 const versionRecord = ({ previous, pinnedVersion, retired, ...receipt }) => receipt;
 
 function source(value) {
@@ -31,7 +33,7 @@ function source(value) {
   const githubUrl = githubKey(value.githubUrl);
   if (['.', '..', ''].includes(githubUrl.split('/').at(-1))) throw new InstallerError('INVALID_INPUT', 'Invalid repository name.');
   const subpath = value.subpath ?? '';
-  if (typeof subpath !== 'string' || subpath.length > 1000 || (subpath && !subpath.split('/').every(part => /^[\w.-]+$/.test(part) && !['.', '..', '.git'].includes(part)))) throw new InstallerError('INVALID_INPUT', 'Use a relative skill directory without traversal.');
+  if (typeof subpath !== 'string' || subpath.length > 1000 || (subpath && !subpath.split('/').every(part => /^[\w.-]+$/.test(part) && !['.', '..', '.git'].includes(part)))) throw new InstallerError('INVALID_INPUT', 'Use a relative source path without traversal.');
   const ref = value.ref ?? 'HEAD';
   if (typeof ref !== 'string' || !ref || ref.length > 200 || /[\0\r\n]/.test(ref)) throw new InstallerError('INVALID_INPUT', 'Invalid Git ref.');
   return { githubUrl, subpath, ref };
@@ -377,8 +379,8 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
       // ponytail: bound one approval to 20 skills and one other Recipe; expand when more are needed.
       if (!installing || (subpaths !== undefined && (subpath !== undefined || !Array.isArray(subpaths) || !subpaths.length)) ||
           paths.length > 20 || paths.some(path => typeof path !== 'string') || new Set(paths).size !== paths.length ||
-          (recipe === undefined ? !paths.length : !['mise', 'nix', 'appimage', 'mcp'].includes(recipe?.backend) || subpath !== undefined)) {
-        throw new InstallerError('INVALID_INPUT', 'Choose distinct skill directories and/or a detected CLI, AppImage or MCP Recipe for an install Plan.');
+          (recipe === undefined ? !paths.length : !isSubagentRecipe(recipe) && !['mise', 'nix', 'appimage', 'mcp'].includes(recipe?.backend) || subpath !== undefined)) {
+        throw new InstallerError('INVALID_INPUT', 'Choose distinct skill directories and/or a detected CLI, AppImage, MCP or subagent Recipe for an install Plan.');
       }
       if (pinDetection) {
         requirePinnedDetection(detection);
@@ -404,7 +406,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
       if (serviceActions.includes(action) || origin === 'mcp' && !installing && action !== 'repair') throw new InstallerError('INVALID_INPUT', 'Choose a service or a CLI to run as a service.');
       if (installing) {
         const value = source(selection);
-        kind = kinds.get(installKinds.get(selection.recipe ? selection.recipe.backend : 'files'));
+        kind = kinds.get(isSubagentRecipe(selection.recipe) ? 'subagent' : installKinds.get(selection.recipe ? selection.recipe.backend : 'files'));
         if (!kind) throw new InstallerError('INVALID_INPUT', 'Unsupported Backend.');
         if (pinDetection && value.ref !== 'HEAD') throw new InstallerError('INVALID_INPUT', 'Use the selected Card’s detected commit.');
         receipt = await kind.planInstall({ value, recipe: selection.recipe, agent: selection.agent, detection, receipts: saved.receipts, pinDetection, signal });
@@ -425,7 +427,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
         kind = kinds.get(receipt.kind);
         checkCliDependents(receipt, saved.receipts, action);
         if (action === 'enable' || action === 'disable' || action === 'repair') {
-          activationKey = kind.activationKey(body.agent);
+          activationKey = kind.activationKey(body.agent, receipt);
           if (!activationKey) throw new InstallerError('INVALID_INPUT', 'Choose an agent.');
         }
         current = await activations(receipt, kind);
@@ -440,7 +442,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
       ...(receipt.recipe.variant && { variant: { name: receipt.recipe.variant, asset: receipt.recipe.source.asset } }),
       description: receipt.kind === 'service' ? describeService(action, receipt, autostart)
         : action === 'repair' ? `Restore the menu launcher for ${receipt.name} ${receipt.version} at ${receipt.activations.launcher.path}. Reuse the installed AppImage without downloading it.`
-          : installing && (receipt.recipe.variant || origin === 'mcp' || ['desktop-app', 'mcp'].includes(receipt.kind)) ? describeInstall(receipt) : `${action} ${receipt.name}` }));
+          : installing && (receipt.recipe.variant || origin === 'mcp' || ['desktop-app', 'mcp', 'subagent'].includes(receipt.kind)) ? describeInstall(receipt) : `${action} ${receipt.name}` }));
     const id = randomUUID();
     const proposal = { id, link: `/#plan-${id}`, source: origin, status: 'pending', action,
       ...(components.length === 1 ? components[0] : { components, description: components.map(component => component.description).join(' ') }),
@@ -460,6 +462,10 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     const variant = receipt.recipe.variant ? `${variantLabel(receipt.recipe.variant)}: ${asset}` : asset;
     if (receipt.kind === 'desktop-app') {
       return `Install AppImage ${receipt.name} ${receipt.version} (${variant}) from ${githubUrl} and add a menu launcher.${digest ? '' : ' No source digest; the download will be unverified.'}`;
+    }
+    if (receipt.kind === 'subagent') {
+      const agent = receipt.agent === 'codex' ? 'Codex' : 'Claude Code';
+      return `Install subagent ${receipt.name} from ${githubUrl} (${subpath}, ${receipt.version}) for ${agent} at ${receipt.activations.subagent.path}.`;
     }
     if (receipt.kind === 'mcp') {
       const agent = receipt.agent === 'codex' ? 'Codex' : 'Claude Code';
@@ -856,11 +862,11 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     if (info.isDirectory()) for (const name of await readdir(target)) if (name !== '.git') await checkTree(path.join(target, name));
   }
 
-  async function checkout(receipt) {
+  async function withCheckout(receipt, useCheckout) {
     const stagingRoot = path.join(directory, 'staging');
     await checkParents(path.join(stagingRoot, 'checkout'));
     await mkdir(stagingRoot, { recursive: true, mode: 0o700 });
-    const temporary = await mkdtemp(path.join(stagingRoot, 'skill-'));
+    const temporary = await mkdtemp(path.join(stagingRoot, `${receipt.kind}-`));
     const checkoutDirectory = path.join(temporary, 'checkout');
     await mkdir(checkoutDirectory);
     const git = args => run('git', ['-c', 'core.hooksPath=/dev/null', ...args], { cwd: checkoutDirectory, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' }, timeout: 120000, maxBuffer: 1024 * 1024 });
@@ -868,9 +874,15 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
       await git(['init']);
       await git(['remote', 'add', 'origin', receipt.recipe.source.githubUrl + '.git']);
       await git(['fetch', '--depth=1', '--filter=blob:none', 'origin', receipt.version]);
-      if (receipt.recipe.source.subpath) await git(['sparse-checkout', 'set', '--no-cone', '/' + receipt.recipe.source.subpath + '/']);
+      if (receipt.recipe.source.subpath) await git(['sparse-checkout', 'set', '--no-cone', '/' + receipt.recipe.source.subpath + (receipt.kind === 'skill' ? '/' : '')]);
       await git(['checkout', '--detach', 'FETCH_HEAD']);
       if ((await git(['rev-parse', 'HEAD'])).stdout.trim() !== receipt.version) throw new Error('Checkout does not match the pinned commit.');
+      await useCheckout(checkoutDirectory, temporary);
+    } finally { await rm(temporary, { recursive: true, force: true }); }
+  }
+
+  async function checkoutSkill(receipt) {
+    await withCheckout(receipt, async (checkoutDirectory, temporary) => {
       const skillDirectory = path.join(checkoutDirectory, receipt.recipe.source.subpath);
       await checkParents(path.join(skillDirectory, 'SKILL.md'));
       await verifySkill(skillDirectory);
@@ -882,7 +894,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
       await checkStore(receipt, skill, true);
       receipt.storeIdentity = skillStoreIdentity(await lstat(payload));
       await rename(payload, receipt.storePath);
-    } finally { await rm(temporary, { recursive: true, force: true }); }
+    });
   }
 
   const skill = {
@@ -903,12 +915,69 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
       const activations = Object.fromEntries(agentNames.map(agent => [agent, { path: skillActivationPath(agent, name) }]));
       return { id, name, kind: 'skill', recipe: { backend: skill.backend, source: value }, version, storePath: skillStorePath(id, version), installedAt: new Date(now()).toISOString(), activations };
     },
-    installStore: checkout,
+    installStore: checkoutSkill,
     ownsStore: (receipt, _target, info) => info.isDirectory() &&
       (receipt.storeIdentity === undefined || receipt.storeIdentity === skillStoreIdentity(info)),
     removeStore: target => rm(target, { recursive: true }),
     createActivation: (receipt, target) => symlink(receipt.storePath, target),
     ownsActivation: async (receipt, target, info) => info.isSymbolicLink() && path.resolve(path.dirname(target), await readlink(target)) === receipt.storePath,
+  };
+
+  const subagentId = value => componentId(value, `subagent\n${value.subpath}`);
+  const subagentStorePath = (id, version, agent) => storeVersionPath('store/subagents', id, version) + subagentExtensions[agent];
+  const subagentActivationPath = (agent, name) => path.join(home, `.${agent}`, 'agents', name + subagentExtensions[agent]);
+  const subagentDigest = bytes => createHash('sha256').update(bytes).digest('hex');
+  const subagent = {
+    activationKeys: ['subagent'],
+    activationKey: (agent, receipt) => agent === undefined || agent === receipt.agent ? 'subagent' : undefined,
+    validReceipt(receipt, value, ids) {
+      const { agent, name, version, recipe, id } = receipt;
+      return isSubagentRecipe(recipe) && subagentFormat(value.subpath) === agent && agentNames.includes(agent) &&
+        validReceiptIdentity(receipt, subagentId(value), ids) && !name.startsWith('.') &&
+        isDeepStrictEqual(recipe, subagentRecipe(value, version, { agent, name, subpath: value.subpath })) &&
+        /^[\da-f]{64}$/.test(receipt.storeDigest) && receipt.storePath === subagentStorePath(id, version, agent) &&
+        receipt.activations?.subagent?.path === subagentActivationPath(agent, name);
+    },
+    async planInstall({ value, recipe, agent, receipts, detection, pinDetection, signal }) {
+      const invalid = () => new InstallerError('INVALID_INPUT', 'Choose a detected subagent Recipe without overriding its native agent.');
+      if (agent !== undefined || value.subpath || !subagentFormat(recipe.source?.subpath)) throw invalid();
+      if (pinDetection) requirePinnedDetection(detection);
+      const selected = value.ref === 'HEAD' && freshDetection(detection) && detection.subagents
+        ? detection.subagents.map(entry => subagentRecipe(value, detection.commit, entry))
+        : (await detect(value, pinDetection ? detection : undefined, signal)).candidates.filter(candidate => candidate.kind === 'subagent').map(candidate => candidate.recipe);
+      if (!selected.some(candidate => isDeepStrictEqual(candidate, recipe))) throw invalid();
+      const { source, name, version } = recipe;
+      const id = availableId(receipts, subagentId(source));
+      return { id, name, kind: 'subagent', agent: recipe.agent, recipe, version, storePath: subagentStorePath(id, version, recipe.agent),
+        installedAt: new Date(now()).toISOString(), activations: { subagent: { path: subagentActivationPath(recipe.agent, name) } } };
+    },
+    async installStore(receipt) {
+      await withCheckout(receipt, async checkoutDirectory => {
+        const target = path.join(checkoutDirectory, receipt.recipe.source.subpath);
+        await checkParents(target);
+        const info = await optionalStat(target);
+        if (!info?.isFile() || info.size > maxSubagentBytes) throw new InstallerError('INVALID_SOURCE', 'Checkout has no regular subagent file.');
+        const bytes = await readFile(target);
+        if (subagentName(receipt.agent, bytes.toString('utf8')) !== receipt.name) {
+          throw new InstallerError('INVALID_SOURCE', 'Checkout does not match the selected subagent.');
+        }
+        await checkStore(receipt, subagent, true);
+        await mkdir(path.dirname(receipt.storePath), { recursive: true, mode: 0o700 });
+        receipt.storeDigest = subagentDigest(bytes);
+        await writeFile(receipt.storePath, bytes, { flag: 'wx', mode: 0o400 });
+      });
+    },
+    ownsStore: async (receipt, target, info) => info.isFile() && info.size <= maxSubagentBytes &&
+      subagentDigest(await readFile(target)) === receipt.storeDigest,
+    removeStore: target => unlink(target),
+    createActivation: skill.createActivation,
+    ownsActivation: skill.ownsActivation,
+    async deleteActivation(receipt, target) {
+      await checkParents(target);
+      const info = await optionalStat(target);
+      if (!info || !await subagent.ownsActivation(receipt, target, info)) conflict(target);
+      await unlink(target);
+    },
   };
 
   const cliId = value => componentId(value, `cli\n${value.type}\n${value.attribute}`);
@@ -991,7 +1060,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     const value = source(body);
     if (cardDetection) requirePinnedDetection(cardDetection);
     const commit = cardDetection?.commit;
-    const { detection: { badges, commit: version, error }, recipes, mcpExecutables, appImages, warnings,
+    const { detection: { badges, commit: version, error, subagents = [] }, recipes, mcpExecutables, appImages, warnings,
       releaseCandidates, excludedAssets, machine } = await github.detect(value.githubUrl, {
       ref: commit ?? value.ref,
       // Inspect the pinned tree and release, not a newer HEAD or a different latest release.
@@ -1009,6 +1078,10 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     };
     const candidates = value.subpath ? [] : recipes.map(recipe => ({ kind: 'cli', recipe, ...(releaseCandidates.has(recipe)
       ? releaseEvidence(recipe) : { reason: `Compatible ${recipe.source.type} Recipe; prefer mise over Nix for this CLI.` }) }));
+    for (const entry of subagents) if (!value.subpath || value.subpath === entry.subpath) {
+      candidates.push({ kind: 'subagent', recipe: subagentRecipe(value, version, entry),
+        reason: `Native ${entry.agent === 'claude' ? 'Claude Code Markdown' : 'Codex TOML'} subagent at ${entry.subpath}.` });
+    }
     if (!value.subpath) for (const recipe of mcpExecutables) candidates.push({ kind: 'mcp', recipe: mcpRecipe(recipe),
       reason: `MCP signals and a published executable; register a version-pinned ${recipe.source.type === 'npm' ? 'npx' : 'uvx'} wrapper for the selected agent.` });
     if (!value.subpath) for (const recipe of appImages) {
@@ -1556,7 +1629,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     return service.status(receipt, logs);
   }
 
-  const kinds = new Map([['skill', skill], ['cli', cli], ['desktop-app', appImage], ['mcp', mcp], ['service', {
+  const kinds = new Map([['skill', skill], ['subagent', subagent], ['cli', cli], ['desktop-app', appImage], ['mcp', mcp], ['service', {
     activationKeys: ['unit'], ownsActivation: service.ownsActivation,
     validReceipt(receipt, _value, ids) {
       return !ids.has(receipt.id) && validServiceArgs(receipt.recipe.args) && validServicePort(receipt.recipe.port) &&

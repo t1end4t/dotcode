@@ -36,6 +36,23 @@ test('an MCP Receipt shows the chosen agent switch and no PATH controls', () => 
   assert.doesNotMatch(html, /Codex|PATH|Check for updates/);
 });
 
+test('a subagent Card exposes only its native switch and offers remaining subagents', () => {
+  const item = { ...INITIAL_ITEMS[0], installed: false };
+  const version = 'a'.repeat(40);
+  const detection = { source: 'github-detector' as const, checkedAt: new Date().toISOString(), commit: version, badges: ['Subagent'], skillPaths: [], subagents: [
+    { subpath: 'agents/review.md', agent: 'claude' as const, name: 'review' },
+    { subpath: 'agents/review.toml', agent: 'codex' as const, name: 'review' },
+  ] };
+  const saved = { id: 'review', name: 'review', kind: 'subagent' as const, agent: 'claude' as const, version, storePath: '/data/review.md', status: 'enabled' as const,
+    recipe: { backend: 'files' as const, source: { githubUrl: item.githubUrl, subpath: 'agents/review.md', ref: 'HEAD' } },
+    activations: { subagent: { path: '/home/.claude/agents/review.md', enabled: true } } };
+  const [installed] = mergeInstallerReceipts([{ ...item, detection }], [saved]);
+  const html = renderToStaticMarkup(<InstallerControls item={installed} onChanged={async () => {}} onInstall={() => {}} />);
+  assert.match(html, /role="switch" aria-label="Enable review for Claude Code" aria-checked="true"/);
+  assert.match(html, />Install subagent<\/button>/);
+  assert.doesNotMatch(html, /Codex|Check for updates/);
+});
+
 const receipt: SkillReceipt = {
   id: 'review', name: 'review', kind: 'skill', version: 'a'.repeat(40), storePath: '/data/store/skills/review', status: 'enabled',
   recipe: { backend: 'files', source: { githubUrl: INITIAL_ITEMS[0].githubUrl, subpath: 'skills/review', ref: 'HEAD' } },

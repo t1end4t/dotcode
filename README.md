@@ -7,7 +7,7 @@ installation controls.
 ## What You Can Do
 
 - **Library:** Search GitHub, save repositories as Cards, and check releases.
-- **Install:** Approve a Plan to install skills or CLIs from a Card. The Detector prefers mise for compatible CLIs and falls back to Nix.
+- **Install:** Approve a Plan to install Components from a Card, including native Claude Code and Codex subagents. The Detector prefers mise for compatible CLIs and falls back to Nix.
 
 ## Get Started
 
@@ -121,7 +121,7 @@ DotCode serves an MCP endpoint at `http://127.0.0.1:3000/mcp`
 | `detect` | Ranked candidate Recipes from the Detector. |
 | `list_components` | Installed Components from Receipts, with Activation status. |
 | `list_unmanaged` | The read-only Unmanaged inventory and its conflict warnings. |
-| `plan` | One install Plan for selected skill directories (`subpaths`) and/or a detected CLI or AppImage `recipe` from one Card, with a link for approval in DotCode. |
+| `plan` | One install Plan for selected skill directories (`subpaths`) and/or a detected CLI, AppImage, MCP or subagent `recipe` from one Card, with a link for approval in DotCode. |
 | `plan_status` | The status of an existing Plan. |
 
 No tool adds Cards, writes Receipts, or installs anything. `search` and `detect`
@@ -205,6 +205,20 @@ Existing files, real directories, foreign symlinks and symlinked parent
 folders cause a conflict; DotCode leaves them untouched. Skills currently
 support regular files and directories. Repositories without a skill marker
 cannot be installed as skills.
+
+### GitHub subagents
+
+Click **Install** on a Library Card to choose a subagent in chat, then approve
+its Plan. The Detector looks for native Markdown and TOML definitions,
+prioritizes `agents/` directories, and excludes plugin contents. Each file is a
+separate Component.
+
+DotCode uses a sparse checkout of the pinned commit to store the selected file
+unchanged and symlinks it to
+`~/.claude/agents/<name>.md` for Claude Code or `~/.codex/agents/<name>.toml`
+for Codex. The switch changes only the recorded symlink; uninstall removes
+that symlink and Store file. A replacement or existing user file blocks the
+operation and stays untouched.
 
 ### CLI installation on NixOS
 
