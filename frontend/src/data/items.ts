@@ -26,9 +26,9 @@ export interface ManageableItem {
   installedComponents?: Receipt[];
   stars?: number;
   iconUrl?: string;
-  kind?: 'cli' | 'desktop-app' | 'skill' | 'mcp' | 'subagent';
+  kind?: 'cli' | 'desktop-app' | 'skill' | 'mcp' | 'subagent' | 'plugin';
   latestReleaseAt?: string | null;
-  detection?: { source?: 'github-detector'; checkedAt: string; commit: string | null; badges: string[]; skillPaths: string[]; subagents?: { subpath: string; agent: 'claude' | 'codex'; name: string }[]; nixpkgsCli?: boolean; releaseTag?: string; error?: string };
+  detection?: { source?: 'github-detector'; checkedAt: string; commit: string | null; badges: string[]; skillPaths: string[]; subagents?: { subpath: string; agent: 'claude' | 'codex'; name: string }[]; plugins?: { subpath: string; name: string; marketplacePath?: string }[]; nixpkgsCli?: boolean; releaseTag?: string; error?: string };
 }
 
 const RAW_ITEMS: ManageableItem[] = [

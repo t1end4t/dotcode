@@ -49,7 +49,7 @@ export function GitHubResults({ results, items, adding, onAdd, onAttach }: { res
       const canRefresh = saved && detection?.source === 'github-detector' && detection.commit && !detection.error &&
         (previous?.source !== detection.source || previous.error || previous.commit !== detection.commit ||
           previous.badges.join() !== detection.badges.join() || JSON.stringify(previous.skillPaths) !== JSON.stringify(detection.skillPaths) ||
-          JSON.stringify(previous.subagents) !== JSON.stringify(detection.subagents) ||
+          JSON.stringify(previous.subagents) !== JSON.stringify(detection.subagents) || JSON.stringify(previous.plugins) !== JSON.stringify(detection.plugins) ||
           detection.nixpkgsCli !== undefined && Boolean(previous.nixpkgsCli) !== detection.nixpkgsCli);
       return <article key={item.githubUrl} className="discovery-result" aria-label={item.repo} {...repoDrag(item.githubUrl)}>
         <span className="owner-avatar">{item.iconUrl ? <img src={item.iconUrl} width="32" height="32" alt="" /> : <Github size={26} />}</span>

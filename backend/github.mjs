@@ -4,6 +4,7 @@ import { promisify } from 'node:util';
 import { assetDigest, miseRecipe, validBinary } from './mise.mjs';
 import { archiveName, assessReleaseAsset, readReleaseMachine, releaseAssetName, validVariant } from './release.mjs';
 import { maxSubagentBytes, maxSubagentCandidates, subagentFormat, subagentName } from './subagent.mjs';
+import { hasPluginDependencies, localPluginPath, maxPluginCandidates, validPluginCandidate, validPluginName, validPluginPath } from './plugin.mjs';
 
 // ponytail: recognize literal fields in conventional root manifests; use a TOML parser for workspace/dynamic fields.
 const section = (text, name) => text.split(/^\s*\[/m).find(part => part.startsWith(`${name}]`))?.split('\n').slice(1).join('\n') ?? '';
@@ -174,7 +175,7 @@ export function createGithub({ fetchRemote = globalThis.fetch, run = promisify(e
     if (!Array.isArray(tree?.tree) || tree.truncated) throw new Error('Cannot detect from an incomplete GitHub tree.');
     return { version: revision.sha, tree: tree.tree };
   }
-  async function detectRepo(repo, credential, { topics, ref = 'HEAD', onRateLimit, appImage = false, signal, includeRecipes = false, releaseTag, recipeRef = ref } = {}) {
+  async function detectRepo(repo, credential, { topics, ref = 'HEAD', onRateLimit, appImage = false, signal, includeRecipes = false, releaseTag, recipeRef = ref, skillsOnly = false } = {}) {
     const warnings = [];
     let rateLimited = false;
     const probe = (promise, label) => promise.catch(error => {
@@ -190,15 +191,15 @@ export function createGithub({ fetchRemote = globalThis.fetch, run = promisify(e
     const releasePath = releaseTag ? `tags/${encodeURIComponent(releaseTag)}` : ref === 'HEAD' ? 'latest' : null;
     const [{ version, tree }, publishedRelease, detectedTopics] = await Promise.all([
       repository(repo, credential, ref, signal),
-      releasePath ? probe(request(`/repos/${repo}/releases/${releasePath}`, credential, true, signal), releaseLabel) : null,
-      topics ?? probe(request(`/repos/${repo}`, credential, false, signal).then(repoTopics), 'GitHub repository topics'),
+      !skillsOnly && releasePath ? probe(request(`/repos/${repo}/releases/${releasePath}`, credential, true, signal), releaseLabel) : null,
+      topics ?? (skillsOnly ? [] : probe(request(`/repos/${repo}`, credential, false, signal).then(repoTopics), 'GitHub repository topics')),
     ]);
     signal?.throwIfAborted();
     let release = releaseTag && publishedRelease?.tag_name !== releaseTag ? null : publishedRelease;
     // ponytail: llama.cpp publishes binaries as build-tag prereleases; its stable tag is a pointer.
     // Keep stable-only detection for other repositories until they need a release-channel policy.
     const llama = repo === 'ggml-org/llama.cpp' || repo === 'ggerganov/llama.cpp';
-    if (llama && releasePath === 'latest' && release !== undefined && !releaseAssets(release).length) {
+    if (!skillsOnly && llama && releasePath === 'latest' && release !== undefined && !releaseAssets(release).length) {
       const recent = await probe(request(`/repos/${repo}/releases?per_page=5`, credential, false, signal), 'recent llama.cpp builds');
       if (Array.isArray(recent)) release = recent.find(build => /^b\d+$/.test(build?.tag_name) && releaseAssets(build).length) ?? release;
     }
@@ -219,31 +220,74 @@ export function createGithub({ fetchRemote = globalThis.fetch, run = promisify(e
       }
       catch { throw new Error(`GitHub returned an invalid ${file}.`); }
     };
-    const skillPaths = [...paths].filter(file => /(^|\/)(SKILL|skill)\.md$/.test(file)).map(file => file.includes('/') ? file.slice(0, file.lastIndexOf('/')) : '');
-    const badges = [];
-    if (skillPaths.length) badges.push('Skill');
-    const sourceFiles = files.flatMap(({ path: file, size }) => {
-      const agent = subagentFormat(file);
-      return agent && !(size > maxSubagentBytes) ? [{ subpath: file, agent }] : [];
-    });
+    const badges = [], plugins = [], pluginWarnings = [];
     const pluginRoots = new Set();
-    for (const file of sourceFiles.length ? paths : []) {
-      const plugin = /^(.*\/)?\.(?:claude|codex)-plugin\/(plugin|marketplace)\.json$/.exec(file);
-      if (!plugin) continue;
-      const root = plugin[1] ?? '';
-      if (plugin[2] === 'plugin') pluginRoots.add(root);
-      else {
-        const marketplace = await probe(manifest(file.split('/').map(encodeURIComponent).join('/')), file);
-        for (const item of Array.isArray(marketplace?.plugins) ? marketplace.plugins : []) {
-          const source = typeof item?.source === 'string' ? item.source : item?.source?.path;
-          if (typeof source !== 'string' || !source.startsWith('./')) continue;
-          const local = posix.normalize(root + source).replace(/\/$/, '');
-          if (local !== '..' && !local.startsWith('../')) pluginRoots.add(local === '.' ? '' : `${local}/`);
+    const listedRoots = new Set();
+    const markets = [], manifests = new Map();
+    for (const { path: file, size } of files) {
+      const marker = /^(.*\/)?\.(claude|codex)-plugin\/(plugin|marketplace)\.json$/.exec(file);
+      if (!marker) continue;
+      const root = marker[1] ?? '';
+      if (marker[3] === 'plugin') {
+        pluginRoots.add(root);
+        if (marker[2] === 'claude') manifests.set(root, { file, size });
+      } else markets.push({ file, size, root, agent: marker[2] });
+    }
+    // ponytail: bound manifest reads; skip unverified marketplace subtrees rather than split their plugins.
+    const readPluginManifest = ({ file, size }) => probe(Promise.resolve().then(() => {
+      if (size > 128 * 1024) throw new Error('Plugin manifest too large.');
+      return manifest(file.split('/').map(encodeURIComponent).join('/'));
+    }), file);
+    const definitions = new Map();
+    async function pluginDefinition(root) {
+      if (!manifests.has(root)) return null;
+      if (!definitions.has(root)) definitions.set(root, definitions.size < maxPluginCandidates && !rateLimited
+        ? await readPluginManifest(manifests.get(root)) : undefined);
+      return definitions.get(root);
+    }
+    for (const [index, market] of markets.entries()) {
+      const { root, agent } = market;
+      const catalog = index < maxPluginCandidates && !rateLimited ? await readPluginManifest(market) : undefined;
+      if (!Array.isArray(catalog?.plugins)) {
+        pluginRoots.add(root);
+        continue;
+      }
+      const counts = Map.groupBy(catalog.plugins, item => item?.name);
+      for (const item of catalog.plugins) {
+        const local = localPluginPath(catalog, agent === 'codex' && typeof item?.source === 'object' ? item.source?.path : item?.source);
+        if (local === undefined) {
+          if (agent === 'claude' && validPluginName(item?.name)) pluginWarnings.push(`Skipped Claude plugin ${item.name}: the source is not local to this pinned checkout.`);
+          continue;
         }
+        const prefix = local ? `${root}${local}/` : root;
+        pluginRoots.add(prefix);
+        listedRoots.add(prefix);
+        const entry = { name: item.name, subpath: prefix.replace(/\/$/, ''), marketplacePath: root.replace(/\/$/, '') };
+        if (skillsOnly || agent !== 'claude' || !validPluginCandidate(entry) || counts.get(item.name).length !== 1 || plugins.length >= maxPluginCandidates ||
+            (prefix && !files.some(file => file.path.startsWith(prefix)))) continue;
+        const definition = await pluginDefinition(prefix);
+        if (!validPluginName(definition?.name) || hasPluginDependencies(item) || hasPluginDependencies(definition)) {
+          pluginWarnings.push(`Skipped Claude plugin ${item.name}: its manifest or dependencies cannot be pinned safely.`);
+          continue;
+        }
+        plugins.push(entry);
       }
     }
-    const roots = [...pluginRoots];
-    const standalone = sourceFiles.filter(({ subpath }) => !roots.some(root => subpath.startsWith(root)));
+    for (const root of skillsOnly ? [] : manifests.keys()) {
+      if (listedRoots.has(root) || !validPluginPath(root.replace(/\/$/, '')) || plugins.length >= maxPluginCandidates) continue;
+      const definition = await pluginDefinition(root);
+      const entry = { name: definition?.name, subpath: root.replace(/\/$/, '') };
+      if (validPluginCandidate(entry) && !hasPluginDependencies(definition)) plugins.push(entry);
+    }
+    if (plugins.length) badges.push('Plugin');
+    const insidePlugin = file => [...pluginRoots].some(root => file.startsWith(root));
+    const skillPaths = [...paths].filter(file => /(^|\/)(SKILL|skill)\.md$/.test(file) && !insidePlugin(file)).map(file => file.includes('/') ? file.slice(0, file.lastIndexOf('/')) : '');
+    if (skillsOnly) return { detection: { commit: version, skillPaths }, tree };
+    if (skillPaths.length) badges.push('Skill');
+    const standalone = files.flatMap(({ path: file, size }) => {
+      const agent = subagentFormat(file);
+      return agent && !(size > maxSubagentBytes) && !insidePlugin(file) ? [{ subpath: file, agent }] : [];
+    });
     const subagents = [];
     // ponytail: prioritize conventional directories and bound per-repo requests; batch blobs if larger collections need coverage.
     const conventional = entry => /(?:^|\/)agents\//.test(entry.subpath);
@@ -365,10 +409,10 @@ export function createGithub({ fetchRemote = globalThis.fetch, run = promisify(e
     signal?.throwIfAborted();
     const error = warnings.join(' ');
     return { detection: { source: detectorSource, checkedAt: new Date(now()).toISOString(), commit: version, badges: badges.length ? badges : ['Unknown'], skillPaths,
-      ...(subagents.length && { subagents }), ...(releaseTagValid(release?.tag_name) && { releaseTag: release.tag_name }), ...(error && { error }) },
+      ...(subagents.length && { subagents }), ...(plugins.length && { plugins }), ...(releaseTagValid(release?.tag_name) && { releaseTag: release.tag_name }), ...(error && { error }) },
     recipes, mcpExecutables: !plugin && badges.includes('MCP') ? recipes.filter(recipe => ['npm', 'pipx'].includes(recipe.source.type)) : [],
     appImages: [...releaseCandidates.keys()].filter(recipe => recipe.backend === 'appimage'), releaseCandidates, excludedAssets, machine,
-    latestReleaseAt: releaseDate(release), warnings };
+    latestReleaseAt: releaseDate(release), warnings: [...warnings, ...new Set(pluginWarnings)].slice(0, maxPluginCandidates) };
   }
   async function inspectRepo(repo, credential, onRateLimit) {
     const metadata = await request(`/repos/${repo}`, credential);
