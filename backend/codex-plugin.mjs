@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { constants } from 'node:fs';
-import { link, mkdir, mkdtemp, open, readdir, rename, rm, rmdir, writeFile } from 'node:fs/promises';
+import { constants, lstatSync, renameSync } from 'node:fs';
+import { link, mkdir, mkdtemp, open, readdir, readFile, rename, rm, rmdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
@@ -17,19 +17,21 @@ const marketBlock = (market, source) => `${marketHeader(market)}\nsource_type = 
 const pluginBlock = (id, enabled) => `${pluginHeader(id)}\nenabled = ${enabled}\n`;
 const blocks = (market, id, source, enabled) => `${marketBlock(market, source)}\n${pluginBlock(id, enabled)}`;
 
-// ponytail: edit standard tables created by DotCode; refuse reformatted layouts that need a TOML syntax tree.
-function editTable(raw, header, edit, valid) {
-  for (let at = raw.indexOf(header); at !== -1; at = raw.indexOf(header, at + header.length)) {
-    if (at && raw[at - 1] !== '\n') continue;
-    const rest = raw.slice(at + header.length);
-    if (!/^[\t ]*(?:#[^\r\n]*)?\r?\n/.test(rest)) continue;
-    const nextTable = rest.search(/^[\t ]*\[/m);
-    const end = nextTable < 0 ? raw.length : at + header.length + nextTable;
-    const change = edit(raw.slice(at, end));
-    if (change === undefined) continue;
-    const next = raw.slice(0, at) + change + raw.slice(end);
-    // A header lookalike in a multiline string must never be edited.
-    try { if (valid(toml(next))) return next; } catch { /* Try the next matching header. */ }
+// ponytail: edit standard TOML tables; refuse inline tables or dotted assignments rather than reserialize config.
+function editTable(raw, key, name, edit, valid) {
+  const headers = [...raw.matchAll(/^[\t ]*\[[^\r\n]*\][\t ]*(?:#[^\r\n]*)?(?:\r?\n|$)/gm)];
+  for (const [index, header] of headers.entries()) {
+    const start = header.index, body = start + header[0].length;
+    try {
+      const parsed = toml(header[0]);
+      if (!parsed[key] || !Object.hasOwn(parsed[key], name)) continue;
+      const end = headers[index + 1]?.index ?? raw.length;
+      for (const change of edit(header[0], raw.slice(body, end))) {
+        const next = raw.slice(0, start) + change + raw.slice(end);
+        // A header lookalike in a multiline string must never be edited.
+        if (valid(toml(next))) return next;
+      }
+    } catch { /* Try the next matching header. */ }
   }
 }
 
@@ -73,9 +75,13 @@ export function createCodexPlugin({ home, env, checkParents, optionalStat, fromN
       try { await handle.writeFile(next); await handle.chmod(mode); }
       finally { await handle.close(); }
       if ((await readConfig()).stamp !== before.stamp) unsafe();
-      // Match the installer's optimistic concurrency guard; non-cooperating writers have no shared CAS.
-      if (before.info) await rename(temporary, config);
-      else await link(temporary, config).catch(error => { if (error.code === 'EEXIST') unsafe(); throw error; });
+      if (before.info) {
+        // No shared compare-and-swap with Codex; avoid yielding between the final identity check and rename.
+        let latest;
+        try { latest = lstatSync(config); } catch { unsafe(); }
+        if (fileIdentity(latest) !== fileIdentity(before.info) || latest.ctimeMs !== before.info.ctimeMs) unsafe();
+        renameSync(temporary, config);
+      } else await link(temporary, config).catch(error => { if (error.code === 'EEXIST') unsafe(); throw error; });
     } finally { await rm(temporary, { force: true }); }
   }
 
@@ -141,7 +147,8 @@ export function createCodexPlugin({ home, env, checkParents, optionalStat, fromN
       if (added.marketplaceName !== marketplace || added.installedRoot !== receipt.storePath || added.alreadyAdded !== false) conflict(market);
       const installed = await command(staging, ['add', pluginId]);
       const version = installed.version;
-      if (installed.pluginId !== pluginId || !validVersion(version)) conflict(target);
+      const registration = await readFile(path.join(staging, 'config.toml'), 'utf8');
+      if (installed.pluginId !== pluginId || !validVersion(version) || !isDeepStrictEqual(toml(registration), toml(blocks(marketplace, pluginId, receipt.storePath, true)))) conflict(target);
       const stagedMarket = path.join(staging, 'plugins/cache', marketplace);
       const stagedVersion = path.join(stagedMarket, receipt.name, version);
       await checkParents(stagedVersion);
@@ -156,7 +163,7 @@ export function createCodexPlugin({ home, env, checkParents, optionalStat, fromN
       try {
         await rename(path.join(stagedMarket, receipt.name), target);
         moved = true;
-        const next = saved.raw + (saved.raw ? '\n\n' : '') + blocks(marketplace, pluginId, receipt.storePath, true);
+        const next = saved.raw + (saved.raw ? '\n\n' : '') + registration.trimStart();
         const parsed = toml(next);
         if (parsed.plugins?.[pluginId]?.enabled !== true || !isDeepStrictEqual({ ...parsed.marketplaces?.[marketplace] }, marketEntry(receipt.storePath))) unsafe();
         await publish(saved, next);
@@ -171,16 +178,22 @@ export function createCodexPlugin({ home, env, checkParents, optionalStat, fromN
   }
 
   async function setEnabled(receipt, enabled, expected) {
-    const { pluginId } = receipt.activations.plugin;
     const { saved, entry } = await inspectState(receipt);
     checkApproval(expected, saved);
     if (entry.enabled === enabled) return;
     entry.enabled = enabled;
-    const next = editTable(saved.raw, pluginHeader(pluginId), block => block.replace(
-      /^(\s*(?:enabled|"enabled"|'enabled')[\t ]*=[\t ]*)(?:true|false)(?=[\t ]*(?:#.*)?\r?$)/m, `$1${enabled}`),
-    parsed => isDeepStrictEqual(parsed, saved.parsed));
-    if (next === undefined) unsafe();
-    await publish(saved, next);
+    // Validate the whole document: a lookalike in a comment, string, or another plugin cannot pass.
+    let attempts = 0;
+    for (const match of saved.raw.matchAll(/(?:^|[^\w-])((?:enabled|"enabled"|'enabled')[\t ]*=[\t ]*)(true|false)\b/gm)) {
+      // ponytail: cap reparses; use a source-preserving TOML parser for unusually large configs.
+      if (++attempts > 100) break;
+      const at = match.index + match[0].length - match[2].length;
+      const next = saved.raw.slice(0, at) + enabled + saved.raw.slice(at + match[2].length);
+      try { if (!isDeepStrictEqual(toml(next), saved.parsed)) continue; } catch { continue; }
+      await publish(saved, next);
+      return;
+    }
+    unsafe();
   }
 
   async function uninstall(receipt, expected) {
@@ -189,20 +202,20 @@ export function createCodexPlugin({ home, env, checkParents, optionalStat, fromN
     checkApproval(expected, saved);
     if (Object.keys(entry).length !== 1) unsafe();
     const enabled = entry.enabled;
-    const remove = (raw, key, name, header, field) => {
+    const remove = (raw, key, name, field) => {
       delete saved.parsed[key][name];
-      return editTable(raw, header, block => block.replace(/^[^\r\n]*?(#[^\r\n]*)?[\t ]*\r?\n/, '$1\n')
-        .replace(field, (_line, comment) => comment ? `${comment}\n` : ''), parsed => {
+      return editTable(raw, key, name, (header, body) => [header.replace(/^[^\r\n]*?(#[^\r\n]*)?[\t ]*\r?\n/, '$1\n') +
+        body.replace(field, (_line, comment) => comment ? `${comment}\n` : '')], parsed => {
         for (const config of [parsed, saved.parsed]) {
           if (config[key] && !Object.keys(config[key]).length) delete config[key];
         }
         return isDeepStrictEqual(parsed, saved.parsed);
       });
     };
-    const withoutPlugin = remove(saved.raw, 'plugins', pluginId, pluginHeader(pluginId),
-      /^[\t ]*(?:enabled|"enabled"|'enabled')[\t ]*=[\t ]*(?:true|false)[\t ]*(#[^\r\n]*)?\r?\n/gm);
-    const next = withoutPlugin === undefined ? undefined : remove(withoutPlugin, 'marketplaces', marketplace, marketHeader(marketplace),
-      /^[\t ]*(?:source_type|source)[\t ]*=[\t ]*"(?:[^"\\\r\n]|\\.)*"[\t ]*(#[^\r\n]*)?\r?\n/gm);
+    const withoutPlugin = remove(saved.raw, 'plugins', pluginId,
+      /^[\t ]*(?:enabled|"enabled"|'enabled')[\t ]*=[\t ]*(?:true|false)[\t ]*(#[^\r\n]*)?(?:\r?\n|$)/gm);
+    const next = withoutPlugin === undefined ? undefined : remove(withoutPlugin, 'marketplaces', marketplace,
+      /^[\t ]*(?:source_type|source)[\t ]*=[\t ]*"(?:[^"\\\r\n]|\\.)*"[\t ]*(#[^\r\n]*)?(?:\r?\n|$)/gm);
     if (next === undefined) unsafe();
     const staging = await mkdtemp(path.join(tmpdir(), 'dotcode-codex-'));
     try {

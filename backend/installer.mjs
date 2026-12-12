@@ -4,7 +4,7 @@ import { elfInterpreter, linuxInterpreter, variantLabel } from './release.mjs';
 import { createAgentMcp } from './agent-mcp.mjs';
 import { createCodexPlugin } from './codex-plugin.mjs';
 import { maxSubagentBytes, subagentExtensions, subagentFormat, subagentName, subagentRecipe } from './subagent.mjs';
-import { createClaudePlugin, fileIdentity, hasPluginDependencies, localPluginPath, marketplaceManifest, pluginAgentLabel, pluginCheckout, pluginManifest, pluginRecipe, validPluginCandidate, validPluginName } from './plugin.mjs';
+import { createClaudePlugin, fileIdentity, localPluginPath, marketplaceManifest, pinnedPlugin, pluginAgentLabel, pluginCheckout, pluginManifest, pluginRecipe, validPluginCandidate, validPluginName } from './plugin.mjs';
 import { createService, listeningTcpPorts, validServiceArgs, validServicePort } from './service.mjs';
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
@@ -1068,7 +1068,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
           if (entries.length !== 1 || local === undefined || path.join(checkout, marketplacePath, local) !== selected) throw invalid();
           entry = entries[0];
         } else if (definition?.name !== name) throw invalid();
-        if (!definition || (agent === 'claude' || definition.name !== undefined) && !validPluginName(definition.name) || hasPluginDependencies(entry) || hasPluginDependencies(definition)) throw invalid();
+        if (!pinnedPlugin(agent, definition, entry)) throw invalid();
         // ponytail: accept only regular checkout content; validate internal links and submodules when needed.
         await checkTree(checkout, 'Plugin checkout');
         const payload = path.join(temporary, 'marketplace');

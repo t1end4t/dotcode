@@ -95,7 +95,7 @@ test('Detector offers pinned Codex plugins from repositories and marketplaces wi
 test('Codex plugin Plans own the CLI registration and change only its enabled value', async t => {
   const original = '# keep this comment\nmodel = "example"\n\n[plugins."other@user"]\nenabled = true # leave alone\n';
   const files = codexMarketFiles;
-  let config, cachePath, pluginId, marketplace;
+  let config, cachePath, pluginId, marketplace, duringInstall;
   const calls = [];
   const { installer, home } = await fixture(t, files, async (program, args, { cwd, env }) => {
     if (program === 'git') {
@@ -127,6 +127,7 @@ test('Codex plugin Plans own the CLI registration and change only its enabled va
       await mkdir(cachePath, { recursive: true });
       await writeFile(staged, `\n[plugins."${pluginId}"]\nenabled = true\n`, { flag: 'a' });
       result = { marketplaceName: marketplace, pluginId, version: 'local', installedPath: cachePath };
+      await duringInstall?.();
     } else if (args[1] === 'remove') {
       assert.equal(args[2], pluginId);
       await rm(path.join(env.CODEX_HOME, 'plugins/cache', marketplace, 'first'), { recursive: true, force: true });
@@ -158,6 +159,13 @@ test('Codex plugin Plans own the CLI registration and change only its enabled va
   assert.equal(await readFile(managed, 'utf8'), invalid);
   await rm(config);
   await writeFile(config, original);
+  const changed = original + '# changed during CLI install\n';
+  duringInstall = () => writeFile(config, changed);
+  await assert.rejects(installer.execute((await install()).id, 'mcp'), { code: 'CONFLICT' });
+  assert.equal(await readFile(config, 'utf8'), changed);
+  assert.deepEqual(await installer.snapshot(), { receipts: [] });
+  duringInstall = undefined;
+  calls.length = 0;
   const plan = await install();
   assert.match(plan.description, /first.*Codex/);
   assert.deepEqual(calls, []);
@@ -170,7 +178,8 @@ test('Codex plugin Plans own the CLI registration and change only its enabled va
   const change = action => installer.plan({ action, componentId: receipt.id });
   const stale = await change('disable');
   const raw = await readFile(config, 'utf8');
-  const edited = raw.replace(/enabled = true\n$/, '"enabled"\t = true  # keep this too\n') + '# end comment\n';
+  const edited = raw.replace(`[plugins."${pluginId}"]`, ` [ "plugins" . '${pluginId}' ] # keep the header comment`)
+    .replace(/enabled = true\n$/, '"enabled"\t = true  # keep this too\n') + '# end comment\n';
   assert.notEqual(raw, edited);
   await writeFile(config, edited);
   await assert.rejects(installer.execute(stale.id), { code: 'CONFLICT' });

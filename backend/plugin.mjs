@@ -26,8 +26,12 @@ export function localPluginPath(manifest, source, agent) {
   if (validPluginPath(subpath)) return subpath;
 }
 
-export const hasPluginDependencies = manifest => manifest?.dependencies !== undefined &&
+const hasPluginDependencies = manifest => manifest?.dependencies !== undefined &&
   (!Array.isArray(manifest.dependencies) || manifest.dependencies.length > 0);
+
+export const pinnedPlugin = (agent, definition, entry) => Boolean(definition &&
+  (agent === 'codex' && definition.name === undefined || validPluginName(definition.name)) &&
+  !hasPluginDependencies(entry) && !hasPluginDependencies(definition));
 
 export const validPluginCandidate = entry => entry && (entry.agent === undefined || entry.agent === 'codex') && validPluginName(entry.name) && validPluginPath(entry.subpath) &&
   (entry.marketplacePath === undefined || validPluginPath(entry.marketplacePath) &&

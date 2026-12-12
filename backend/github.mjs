@@ -4,7 +4,7 @@ import { promisify } from 'node:util';
 import { assetDigest, miseRecipe, validBinary } from './mise.mjs';
 import { archiveName, assessReleaseAsset, readReleaseMachine, releaseAssetName, validVariant } from './release.mjs';
 import { maxSubagentBytes, maxSubagentCandidates, subagentFormat, subagentName } from './subagent.mjs';
-import { hasPluginDependencies, localPluginPath, maxPluginCandidates, validPluginCandidate, validPluginName, validPluginPath } from './plugin.mjs';
+import { localPluginPath, maxPluginCandidates, pinnedPlugin, validPluginCandidate, validPluginName, validPluginPath } from './plugin.mjs';
 
 // ponytail: recognize literal fields in conventional root manifests; use a TOML parser for workspace/dynamic fields.
 const section = (text, name) => text.split(/^\s*\[/m).find(part => part.startsWith(`${name}]`))?.split('\n').slice(1).join('\n') ?? '';
@@ -267,7 +267,7 @@ export function createGithub({ fetchRemote = globalThis.fetch, run = promisify(e
         const entry = { name: item.name, subpath: prefix.replace(/\/$/, ''), marketplacePath: root.replace(/\/$/, ''), ...(agent === 'codex' && { agent }) };
         if (skillsOnly || !validPluginCandidate(entry) || counts.get(item.name).length !== 1 || plugins.length >= maxPluginCandidates) continue;
         const definition = await pluginDefinition(agent, prefix);
-        if (!definition || (agent === 'claude' || definition.name !== undefined) && !validPluginName(definition.name) || hasPluginDependencies(item) || hasPluginDependencies(definition)) {
+        if (!pinnedPlugin(agent, definition, item)) {
           pluginWarnings.push(`Skipped ${label} plugin ${item.name}: its manifest or dependencies cannot be pinned safely.`);
           continue;
         }
@@ -278,7 +278,7 @@ export function createGithub({ fetchRemote = globalThis.fetch, run = promisify(e
       if (listedRoots.has(agent + ':' + root) || !validPluginPath(root.replace(/\/$/, '')) || plugins.length >= maxPluginCandidates) continue;
       const definition = await pluginDefinition(agent, root);
       const entry = { name: definition?.name, subpath: root.replace(/\/$/, ''), ...(agent === 'codex' && { agent }) };
-      if (validPluginCandidate(entry) && !hasPluginDependencies(definition)) plugins.push(entry);
+      if (validPluginCandidate(entry) && pinnedPlugin(agent, definition)) plugins.push(entry);
     }
     if (plugins.length) badges.push('Plugin');
     const insidePlugin = file => [...pluginRoots].some(root => file.startsWith(root));
