@@ -48,6 +48,12 @@ type SubagentReceipt = ReceiptFields & {
   recipe: { backend: 'files'; source: Source };
   activations: { subagent: Activation };
 };
+type PluginReceipt = ReceiptFields & {
+  kind: 'plugin';
+  agent: 'claude';
+  recipe: { backend: 'plugin'; source: Source; marketplacePath?: string };
+  activations: { plugin: Activation };
+};
 type ServiceStatus = { state: string; enabled?: boolean; autostart?: boolean; port?: number; listening?: boolean; logs?: string[]; logsError?: string; error?: string };
 type ServiceReceipt = Omit<ReceiptFields, 'storePath'> & {
   kind: 'service';
@@ -55,7 +61,7 @@ type ServiceReceipt = Omit<ReceiptFields, 'storePath'> & {
   activations: { unit: Activation };
   service: ServiceStatus;
 };
-export type Receipt = SkillReceipt | CliReceipt | DesktopAppReceipt | McpReceipt | SubagentReceipt | ServiceReceipt;
+export type Receipt = SkillReceipt | CliReceipt | DesktopAppReceipt | McpReceipt | SubagentReceipt | PluginReceipt | ServiceReceipt;
 export type InstallKind = Exclude<Receipt['kind'], 'service'>;
 
 export const displayVersion = (version: string) => /^[a-f\d]{40}$/.test(version) ? version.slice(0, 12) : version;
@@ -213,6 +219,8 @@ export function InstallerControls({ item, onChanged, onInstall, installDisabled 
     !receipts.some(receipt => receipt.kind === 'mcp' && receipt.agent === agent));
   const hasRemainingSubagent = usable && detection.subagents?.some(({ subpath }) =>
     !receipts.some(receipt => receipt.kind === 'subagent' && receipt.recipe.source.subpath === subpath));
+  const hasRemainingPlugin = usable && detection.plugins?.some(({ name, subpath, marketplacePath }) =>
+    !receipts.some(receipt => receipt.kind === 'plugin' && receipt.name === name && receipt.recipe.source.subpath === subpath && receipt.recipe.marketplacePath === marketplacePath));
   const hasRemainingSkill = detection?.skillPaths.some(subpath =>
     !receipts.some(receipt => receipt.kind === 'skill' && receipt.recipe.source.subpath === subpath));
   const installButton = (label: string, kind?: InstallKind) => <button type="button" disabled={working || Boolean(approval) || installDisabled}
@@ -271,11 +279,12 @@ export function InstallerControls({ item, onChanged, onInstall, installDisabled 
       {receipt.error && <p role="alert" className="text-xs text-(--ctp-red)">{receipt.error}</p>}
     </div> : receipt.kind !== 'skill' ? (() => {
       const activation = receipt.kind === 'desktop-app' ? receipt.activations.launcher
-        : receipt.kind === 'subagent' ? receipt.activations.subagent : receipt.activations.mcp;
+        : receipt.kind === 'subagent' ? receipt.activations.subagent : receipt.kind === 'plugin' ? receipt.activations.plugin : receipt.activations.mcp;
+      const kindLabel = { 'desktop-app': 'AppImage', subagent: 'Subagent', plugin: 'Plugin', mcp: 'MCP' }[receipt.kind];
       const label = receipt.kind === 'desktop-app' ? 'Launcher' : receipt.agent === 'codex' ? 'Codex' : 'Claude Code';
       const context = receipt.kind === 'desktop-app' ? 'in the application menu' : `for ${label}`;
       return <div key={receipt.id} className="flex flex-wrap items-center gap-2">
-        <span className="text-xs">{receipt.kind === 'desktop-app' ? 'AppImage' : receipt.kind === 'subagent' ? 'Subagent' : 'MCP'} {receipt.name} · {displayVersion(receipt.version)}{variantText} · {receipt.status}</span>
+        <span className="text-xs">{kindLabel} {receipt.name} · {displayVersion(receipt.version)}{variantText} · {receipt.status}</span>
         {receipt.kind === 'desktop-app' && receipt.unverified && <span className="text-xs" title="The release did not provide a digest">Unverified</span>}
         <code className="text-xs">{activation.path}</code>
         <button type="button" role="switch" aria-label={`Enable ${receipt.name} ${context}`} aria-checked={activation.enabled}
@@ -309,6 +318,7 @@ export function InstallerControls({ item, onChanged, onInstall, installDisabled 
         {!hasDesktopApp && mayHaveDesktopApp && installButton('Install desktop app', 'desktop-app')}
         {mayHaveMcp && installButton('Install MCP server', 'mcp')}
         {hasRemainingSubagent && installButton('Install subagent', 'subagent')}
+        {hasRemainingPlugin && installButton('Install Claude plugin', 'plugin')}
         {hasRemainingSkill && installButton('Install skill', 'skill')}
       </>}
     {approval && <UpdateApproval plan={approval} disabled={working} onCancel={() => setApproval(undefined)}

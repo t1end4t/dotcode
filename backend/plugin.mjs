@@ -1,0 +1,161 @@
+import { constants } from 'node:fs';
+import { mkdtemp, open, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
+
+export const maxPluginCandidates = 100;
+export const pluginManifest = '.claude-plugin/plugin.json';
+export const marketplaceManifest = '.claude-plugin/marketplace.json';
+export const validPluginName = name => typeof name === 'string' && /^[a-z\d][\w.-]{0,99}$/i.test(name) && !name.includes('..');
+export const validPluginPath = value => typeof value === 'string' && value.length <= 1000 &&
+  (value === '' || value.split('/').every(part => /^[\w.-]+$/.test(part) && !['.', '..', '.git'].includes(part)));
+
+export function localPluginPath(manifest, source) {
+  if (typeof source !== 'string') return;
+  if (source === '.' || source === './') return '';
+  const pluginRoot = manifest.metadata?.pluginRoot;
+  if (!source.startsWith('./') && (source.includes('/') || typeof pluginRoot !== 'string')) return;
+  const root = typeof pluginRoot === 'string' ? pluginRoot.replace(/^\.\//, '').replace(/\/$/, '') : '';
+  if (!source.startsWith('./') && (pluginRoot.startsWith('/') || !validPluginPath(root))) return;
+  const subpath = source.startsWith('./') ? source.slice(2).replace(/\/$/, '') : root ? `${root}/${source}` : source;
+  if (validPluginPath(subpath)) return subpath;
+}
+
+export const hasPluginDependencies = manifest => manifest?.dependencies !== undefined &&
+  (!Array.isArray(manifest.dependencies) || manifest.dependencies.length > 0);
+
+export const validPluginCandidate = entry => entry && validPluginName(entry.name) && validPluginPath(entry.subpath) &&
+  (entry.marketplacePath === undefined || validPluginPath(entry.marketplacePath) &&
+    (!entry.marketplacePath || entry.subpath === entry.marketplacePath || entry.subpath.startsWith(entry.marketplacePath + '/')));
+
+export const pluginRecipe = (source, version, { name, subpath, marketplacePath }) => ({
+  backend: 'plugin', source: { ...source, subpath }, version, name,
+  ...(marketplacePath !== undefined && { marketplacePath }),
+});
+
+export function createClaudePlugin({ home, env, checkParents, optionalStat, fromNix, run, conflict, fail }) {
+  const config = env.CLAUDE_CONFIG_DIR || path.join(home, '.claude');
+  const settingsFile = path.join(config, 'settings.json');
+  const knownFile = path.join(config, 'plugins/known_marketplaces.json');
+  const installedFile = path.join(config, 'plugins/installed_plugins.json');
+  const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+  const entry = (map, key) => Object.hasOwn(map ?? {}, key) ? map[key] : undefined;
+
+  async function safeFile(target) {
+    if (!path.isAbsolute(config)) fail('INVALID_INPUT', 'Use an absolute Claude configuration directory.');
+    if (fromNix(target)) conflict(target);
+    await checkParents(target);
+    const info = await optionalStat(target);
+    if (info && (!info.isFile() || info.nlink !== 1 || !(info.mode & 0o222))) conflict(target);
+    return info;
+  }
+
+  async function readConfig(target) {
+    const info = await safeFile(target);
+    if (!info) return {};
+    const handle = await open(target, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+    try {
+      const actual = await handle.stat();
+      if (actual.ino !== info.ino || actual.dev !== info.dev) conflict(target);
+      const value = JSON.parse(await handle.readFile('utf8'));
+      if (!object(value)) conflict(target);
+      return value;
+    } catch { conflict(target); }
+    finally { await handle.close(); }
+  }
+
+  const activation = (name, id, version) => {
+    const marketplace = `dotcode-${id}-${version.slice(0, 12)}`;
+    return { marketplace, pluginId: `${name}@${marketplace}`, path: path.join(config, 'plugins/cache', marketplace, name) };
+  };
+  const marketSource = receipt => ({ source: 'directory', path: receipt.storePath });
+  const validRegistration = (record, target) => record?.scope === 'user' && typeof record.installPath === 'string' &&
+    path.dirname(record.installPath) === target && /^[\w.+-]+$/.test(path.basename(record.installPath)) &&
+    !['.', '..'].includes(path.basename(record.installPath)) && typeof record.installedAt === 'string' && record.installedAt.length > 0;
+
+  async function inspectState(receipt) {
+    const { path: target, marketplace, pluginId } = receipt.activations.plugin;
+    const [settings, known, installed] = await Promise.all([readConfig(settingsFile), readConfig(knownFile), readConfig(installedFile)]);
+    for (const [file, map] of [[settingsFile, settings.extraKnownMarketplaces], [settingsFile, settings.enabledPlugins], [installedFile, installed.plugins]]) {
+      if (map !== undefined && !object(map)) conflict(file);
+    }
+    const declarations = entry(settings.extraKnownMarketplaces, marketplace);
+    const market = entry(known, marketplace);
+    const sibling = id => id !== pluginId && id.endsWith(`@${marketplace}`);
+    if (Object.keys(installed.plugins ?? {}).some(sibling) || Object.keys(settings.enabledPlugins ?? {}).some(sibling)) conflict(knownFile);
+    const records = entry(installed.plugins, pluginId);
+    const enabled = entry(settings.enabledPlugins, pluginId);
+    if (market !== undefined || declarations !== undefined) {
+      const source = marketSource(receipt);
+      if (!isDeepStrictEqual(declarations?.source, source) || !isDeepStrictEqual(market?.source, source) || market.installLocation !== receipt.storePath) conflict(knownFile);
+    }
+    if (records !== undefined && (!Array.isArray(records) || records.length !== 1 || !validRegistration(records[0], target))) conflict(installedFile);
+    if (enabled !== undefined && typeof enabled !== 'boolean') conflict(settingsFile);
+    return { market, declarations, registration: records?.[0], enabled };
+  }
+
+  async function inspect(receipt, installing) {
+    const { path: target } = receipt.activations.plugin;
+    const current = await inspectState(receipt);
+    if (installing ? Object.values(current).some(value => value !== undefined) :
+      !current.market || !isDeepStrictEqual(current.registration, receipt.pluginRegistration) || typeof current.enabled !== 'boolean') conflict(target);
+    return { plugin: { path: target, ...current, enabled: installing ? false : current.enabled } };
+  }
+
+  async function command(args) {
+    // Run outside the checkout: plugin metadata is input, not project-level CLI settings.
+    const cwd = await mkdtemp(path.join(tmpdir(), 'dotcode-claude-'));
+    try {
+      await safeFile(path.join(config, '.claude.json'));
+      await run('claude', ['plugin', ...args.slice(0, -1), '--scope', 'user', args.at(-1)], { cwd, timeout: 60000, maxBuffer: 1024 * 1024, env: {
+        PATH: env.PATH ?? process.env.PATH, HOME: home, CLAUDE_CONFIG_DIR: config,
+        DISABLE_TELEMETRY: '1', DISABLE_NONESSENTIAL_MODEL_CALLS: '1',
+      } });
+    } catch (error) {
+      if (error.code === 'CONFLICT') throw error;
+      fail('SOURCE_ERROR', error.code === 'ENOENT' ? 'Claude Code CLI was not found on PATH.' : `Claude Code could not ${args.join(' ')} the selected plugin or marketplace.`);
+    } finally { await rm(cwd, { recursive: true, force: true }); }
+  }
+
+  async function install(receipt) {
+    const { pluginId, marketplace, path: target } = receipt.activations.plugin;
+    await inspect(receipt, true);
+    try {
+      await command(['marketplace', 'add', receipt.storePath]);
+      const market = await inspectState(receipt);
+      if (!market.market || market.registration || market.enabled !== undefined) conflict(target);
+      await command(['install', pluginId]);
+      const current = await inspectState(receipt);
+      if (!current.registration || current.enabled !== true) conflict(target);
+      receipt.pluginRegistration = current.registration;
+    } catch (error) {
+      const current = await inspectState(receipt);
+      if (current.market && !current.registration && current.enabled === undefined) await command(['marketplace', 'remove', marketplace]);
+      throw error;
+    }
+  }
+
+  async function setEnabled(receipt, enabled) {
+    const { plugin } = await inspect(receipt);
+    if (plugin.enabled === enabled) return;
+    await command([enabled ? 'enable' : 'disable', receipt.activations.plugin.pluginId]);
+    if ((await inspect(receipt)).plugin.enabled !== enabled) conflict(plugin.path);
+  }
+
+  async function uninstall(receipt) {
+    const { plugin } = await inspect(receipt);
+    const { pluginId, marketplace, path: target } = receipt.activations.plugin;
+    await command(['uninstall', '--keep-data', pluginId]);
+    const current = await inspectState(receipt);
+    if (!current.market || current.registration || current.enabled !== undefined) conflict(target);
+    await command(['marketplace', 'remove', marketplace]);
+    await inspect(receipt, true);
+    return async () => {
+      await install(receipt);
+      await setEnabled(receipt, plugin.enabled);
+    };
+  }
+
+  return { activation, install, installedFile, inspect, setEnabled, uninstall, validRegistration };
+}

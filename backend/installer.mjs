@@ -3,6 +3,7 @@ import { assetDigest, miseEnv, miseRecipe, nixpkgs, validBinary } from './mise.m
 import { elfInterpreter, linuxInterpreter, variantLabel } from './release.mjs';
 import { createAgentMcp } from './agent-mcp.mjs';
 import { maxSubagentBytes, subagentExtensions, subagentFormat, subagentName, subagentRecipe } from './subagent.mjs';
+import { createClaudePlugin, hasPluginDependencies, localPluginPath, marketplaceManifest, pluginManifest, pluginRecipe, validPluginCandidate } from './plugin.mjs';
 import { createService, listeningTcpPorts, validServiceArgs, validServicePort } from './service.mjs';
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
@@ -20,7 +21,7 @@ export class InstallerError extends Error {
 
 const conflict = target => { throw new InstallerError('CONFLICT', `Path is not owned by this Component: ${target}`); };
 const optionalStat = target => lstat(target).catch(error => { if (error.code === 'ENOENT') return null; throw error; });
-const installKinds = new Map([['files', 'skill'], ['nix', 'cli'], ['mise', 'cli'], ['appimage', 'desktop-app'], ['mcp', 'mcp']]);
+const installKinds = new Map([['files', 'skill'], ['nix', 'cli'], ['mise', 'cli'], ['appimage', 'desktop-app'], ['mcp', 'mcp'], ['plugin', 'plugin']]);
 const mcpRecipe = ({ source, version, binary, requirements }) => ({ backend: 'mcp', source, version, binary, requirements });
 const versionActions = ['update', 'rollback', 'pin', 'unpin'];
 const runningService = state => ['active', 'activating', 'reloading', 'refreshing'].includes(state);
@@ -205,6 +206,8 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
   }
   const agentMcp = createAgentMcp({ home, env, checkParents, optionalStat, fromNix, executable, run,
     fail: (code, message) => { throw new InstallerError(code, message); } });
+  const claudePlugin = createClaudePlugin({ home, env, checkParents, optionalStat, fromNix, run, conflict,
+    fail: (code, message) => { throw new InstallerError(code, message); } });
   async function isUnmanagedInstallation(item, receipts) {
     if (!item?.installed || typeof item.githubUrl !== 'string') return false;
     const location = installationPath(item);
@@ -288,11 +291,20 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     for (const [agent, folder, extension] of [['claude', '.claude/agents', '.md'], ['codex', '.codex/agents', '.toml']]) {
       for (const target of await entries(path.join(home, folder))) if (target.endsWith(extension) && (await found(target))?.isFile()) items.push({ kind: 'subagent', name: path.basename(target, extension), agent, path: target });
     }
-    const claudePlugins = path.join(home, '.claude/plugins/installed_plugins.json');
+    const claudePlugins = claudePlugin.installedFile;
     try {
+      const managed = new Map();
+      for (const receipt of receipts.filter(item => item.kind === 'plugin')) {
+        try {
+          await checkStore(receipt, kinds.get('plugin'));
+          const { plugin } = await claudePlugin.inspect(receipt);
+          managed.set(receipt.activations.plugin.pluginId, plugin.registration);
+        } catch { /* A conflicting registration is Unmanaged. */ }
+      }
       const config = await readConfig(claudePlugins);
       for (const [name, registrations] of Object.entries(JSON.parse(config || '{}').plugins ?? {})) {
         for (const entry of Array.isArray(registrations) ? registrations : [registrations]) {
+          if (managed.has(name) && isDeepStrictEqual(entry, managed.get(name))) continue;
           const target = entry?.installPath;
           if (typeof target === 'string' && path.isAbsolute(target) && !fromNix(target) && !fromNix(await resolved(target))) {
             items.push({ kind: 'plugin', name, agent: 'claude', path: target });
@@ -379,8 +391,8 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
       // ponytail: bound one approval to 20 skills and one other Recipe; expand when more are needed.
       if (!installing || (subpaths !== undefined && (subpath !== undefined || !Array.isArray(subpaths) || !subpaths.length)) ||
           paths.length > 20 || paths.some(path => typeof path !== 'string') || new Set(paths).size !== paths.length ||
-          (recipe === undefined ? !paths.length : !isSubagentRecipe(recipe) && !['mise', 'nix', 'appimage', 'mcp'].includes(recipe?.backend) || subpath !== undefined)) {
-        throw new InstallerError('INVALID_INPUT', 'Choose distinct skill directories and/or a detected CLI, AppImage, MCP or subagent Recipe for an install Plan.');
+          (recipe === undefined ? !paths.length : !isSubagentRecipe(recipe) && !['mise', 'nix', 'appimage', 'mcp', 'plugin'].includes(recipe?.backend) || subpath !== undefined)) {
+        throw new InstallerError('INVALID_INPUT', 'Choose distinct skill directories and/or a detected CLI, AppImage, MCP, subagent or Claude plugin Recipe for an install Plan.');
       }
       if (pinDetection) {
         requirePinnedDetection(detection);
@@ -442,7 +454,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
       ...(receipt.recipe.variant && { variant: { name: receipt.recipe.variant, asset: receipt.recipe.source.asset } }),
       description: receipt.kind === 'service' ? describeService(action, receipt, autostart)
         : action === 'repair' ? `Restore the menu launcher for ${receipt.name} ${receipt.version} at ${receipt.activations.launcher.path}. Reuse the installed AppImage without downloading it.`
-          : installing && (receipt.recipe.variant || origin === 'mcp' || ['desktop-app', 'mcp', 'subagent'].includes(receipt.kind)) ? describeInstall(receipt) : `${action} ${receipt.name}` }));
+          : installing && (receipt.recipe.variant || origin === 'mcp' || ['desktop-app', 'mcp', 'subagent', 'plugin'].includes(receipt.kind)) ? describeInstall(receipt) : `${action} ${receipt.name}` }));
     const id = randomUUID();
     const proposal = { id, link: `/#plan-${id}`, source: origin, status: 'pending', action,
       ...(components.length === 1 ? components[0] : { components, description: components.map(component => component.description).join(' ') }),
@@ -462,6 +474,9 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     const variant = receipt.recipe.variant ? `${variantLabel(receipt.recipe.variant)}: ${asset}` : asset;
     if (receipt.kind === 'desktop-app') {
       return `Install AppImage ${receipt.name} ${receipt.version} (${variant}) from ${githubUrl} and add a menu launcher.${digest ? '' : ' No source digest; the download will be unverified.'}`;
+    }
+    if (receipt.kind === 'plugin') {
+      return `Install plugin ${receipt.name} from ${githubUrl} (${subpath || 'repository root'}, ${receipt.version}) for Claude Code at user scope via ${receipt.activations.plugin.marketplace}. Bundled components stay together.`;
     }
     if (receipt.kind === 'subagent') {
       const agent = receipt.agent === 'codex' ? 'Codex' : 'Claude Code';
@@ -560,9 +575,9 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     }
     if (action !== 'update') return;
     const selected = receipt.recipe.source;
-    const skillSource = receipt.kind === 'skill' ? await github.repository(selected.githubUrl, selected.ref) : undefined;
-    if (skillSource) requireSkill(selected, skillSource.tree);
-    const version = skillSource?.version ?? (selected.type === 'nixpkgs' ? await nixpkgsVersion(signal)
+    const skillSource = receipt.kind === 'skill' ? await github.detect(selected.githubUrl, { ref: selected.ref, signal, skillsOnly: true }) : undefined;
+    if (skillSource) requireSkill(selected, skillSource.detection);
+    const version = skillSource?.detection.commit ?? (selected.type === 'nixpkgs' ? await nixpkgsVersion(signal)
       : (await github.repository(selected.githubUrl, selected.ref)).version);
     if (version === receipt.version) return;
     const retained = [receipt.previous, ...(receipt.retired ?? [])].find(old => old?.version === version);
@@ -756,7 +771,9 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
       const versions = [receipt, receipt.previous, ...(receipt.retired ?? [])].filter(Boolean);
       const quarantined = [];
       const removed = [];
+      let restoreActivation;
       try {
+        if (kind.uninstallActivation) restoreActivation = await kind.uninstallActivation(receipt);
         for (const version of versions) {
           await checkParents(version.storePath);
           if (version !== receipt && !await optionalStat(version.storePath)) continue;
@@ -766,7 +783,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
           await rename(version.storePath, target);
           quarantined.push({ version, target });
         }
-        for (const agent of kind.activationKeys) if (current[agent].enabled) {
+        for (const agent of kind.activationKeys) if (!kind.uninstallActivation && current[agent].enabled) {
           await deleteActivation(receipt, kind, current[agent].path);
           removed.push(current[agent].path);
         }
@@ -774,6 +791,10 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
       } catch (error) {
         for (const { version, target } of quarantined.reverse()) await rename(target, version.storePath);
         for (const target of removed) await createActivation(receipt, kind, target);
+        if (restoreActivation) {
+          await restoreActivation();
+          await save(receipts);
+        }
         throw error;
       }
       for (const { version, target } of quarantined) await removeStore(version, kind, target);
@@ -785,7 +806,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     if (enabled) await createActivation(receipt, kind, target);
     else await deleteActivation(receipt, kind, target);
     try {
-      receipt.activations = { ...current, [activationKey]: { path: target, enabled } };
+      receipt.activations = { ...receipt.activations, [activationKey]: { ...receipt.activations[activationKey], enabled } };
       await save(receipts.map(item => item.id === receipt.id ? receipt : item));
     } catch (error) {
       if (enabled) await deleteActivation(receipt, kind, target);
@@ -806,7 +827,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
         await activations(receipt, kind, saved.receipts);
         for (const agent of kind.activationKeys) {
           const target = receipt.activations[agent].path;
-          await createActivation(receipt, kind, target);
+          await (kind.installActivation ? kind.installActivation(receipt) : createActivation(receipt, kind, target));
           created.push(target);
           receipt.activations[agent].enabled = true;
         }
@@ -817,7 +838,8 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     } catch (error) {
       for (const { receipt, kind, created } of installed.reverse()) {
         for (const target of created) {
-          if (kind.deleteActivation) await deleteActivation(receipt, kind, target);
+          if (kind.uninstallActivation) await kind.uninstallActivation(receipt);
+          else if (kind.deleteActivation) await deleteActivation(receipt, kind, target);
           else {
             const info = await optionalStat(target);
             if (info && await kind.ownsActivation(receipt, target, info)) await unlink(target);
@@ -840,14 +862,13 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
       if (!detection.skillPaths.includes(value.subpath)) throw new InstallerError('NOT_SKILL', 'No SKILL.md or skill.md in that directory.');
       return detection.commit;
     }
-    const { version, tree } = await github.repository(value.githubUrl, value.ref);
-    requireSkill(value, tree);
-    return version;
+    const { detection: current } = await github.detect(value.githubUrl, { ref: value.ref, skillsOnly: true });
+    requireSkill(value, current);
+    return current.commit;
   }
 
-  function requireSkill(value, tree) {
-    const marker = value.subpath ? `${value.subpath}/` : '';
-    if (!tree.some(entry => [marker + 'SKILL.md', marker + 'skill.md'].includes(entry.path) && entry.type === 'blob' && ['100644', '100755'].includes(entry.mode))) throw new InstallerError('NOT_SKILL', 'No SKILL.md or skill.md in that directory.');
+  function requireSkill(value, detection) {
+    if (!detection.skillPaths.includes(value.subpath)) throw new InstallerError('NOT_SKILL', 'No standalone SKILL.md or skill.md in that directory.');
   }
 
   async function verifySkill(target) {
@@ -874,7 +895,12 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
       await git(['init']);
       await git(['remote', 'add', 'origin', receipt.recipe.source.githubUrl + '.git']);
       await git(['fetch', '--depth=1', '--filter=blob:none', 'origin', receipt.version]);
-      if (receipt.recipe.source.subpath) await git(['sparse-checkout', 'set', '--no-cone', '/' + receipt.recipe.source.subpath + (receipt.kind === 'skill' ? '/' : '')]);
+      if (receipt.recipe.source.subpath) {
+        const paths = ['/' + receipt.recipe.source.subpath + (receipt.kind === 'subagent' ? '' : '/')];
+        const marketplacePath = receipt.recipe.marketplacePath;
+        if (receipt.kind === 'plugin' && marketplacePath !== undefined) paths.push('/' + path.join(marketplacePath, marketplaceManifest));
+        await git(['sparse-checkout', 'set', '--no-cone', ...paths]);
+      }
       await git(['checkout', '--detach', 'FETCH_HEAD']);
       if ((await git(['rev-parse', 'HEAD'])).stdout.trim() !== receipt.version) throw new Error('Checkout does not match the pinned commit.');
       await useCheckout(checkoutDirectory, temporary);
@@ -980,6 +1006,80 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     },
   };
 
+  const pluginId = (value, { name, marketplacePath }) => componentId(value, `plugin\n${marketplacePath ?? '-'}\n${value.subpath}\n${name}`);
+  const pluginStorePath = (id, version) => storeVersionPath('store/plugins', id, version);
+  const plugin = {
+    activationKeys: ['plugin'],
+    activationKey: agent => agent === undefined || agent === 'claude' ? 'plugin' : undefined,
+    validReceipt(receipt, value, ids) {
+      const { recipe, name, id, version, storePath, storeIdentity, agent, pluginRegistration } = receipt;
+      const entry = { name, subpath: value.subpath, marketplacePath: recipe.marketplacePath };
+      const { enabled, ...activation } = receipt.activations?.plugin ?? {};
+      return agent === 'claude' && validPluginCandidate(entry) && validReceiptIdentity(receipt, pluginId(value, entry), ids) &&
+        isDeepStrictEqual(recipe, pluginRecipe(value, version, entry)) && storePath === pluginStorePath(id, version) &&
+        /^\d+:\d+:\d+$/.test(storeIdentity) && typeof enabled === 'boolean' &&
+        isDeepStrictEqual(activation, claudePlugin.activation(name, id, version)) && claudePlugin.validRegistration(pluginRegistration, activation.path);
+    },
+    async planInstall({ value, recipe, agent, receipts, detection, pinDetection, signal }) {
+      const invalid = () => new InstallerError('INVALID_INPUT', 'Choose a detected Claude plugin Recipe without overriding its agent or pin.');
+      if (agent !== undefined || value.subpath || !validPluginCandidate({ ...recipe, subpath: recipe.source?.subpath })) throw invalid();
+      const candidates = (await detect(value, pinDetection ? detection : undefined, signal)).candidates;
+      if (!candidates.some(candidate => candidate.kind === 'plugin' && isDeepStrictEqual(candidate.recipe, recipe))) throw invalid();
+      const { name, version, source } = recipe;
+      const id = availableId(receipts, pluginId(source, recipe));
+      return { id, name, version, kind: 'plugin', agent: 'claude', recipe, storePath: pluginStorePath(id, version),
+        installedAt: new Date(now()).toISOString(), activations: { plugin: claudePlugin.activation(name, id, version) } };
+    },
+    async installStore(receipt) {
+      await withCheckout(receipt, async (checkout, temporary) => {
+        const { name, source: { subpath }, marketplacePath } = receipt.recipe;
+        const selected = path.join(checkout, subpath);
+        const invalid = () => new InstallerError('INVALID_SOURCE', 'Checkout does not match the selected Claude plugin.');
+        async function manifest(root, file) {
+          const target = path.join(root, file);
+          await checkParents(target);
+          const info = await optionalStat(target);
+          if (!info) return undefined;
+          if (!info.isFile() || info.size > 128 * 1024) throw invalid();
+          try { return JSON.parse(await readFile(target, 'utf8')); } catch { throw invalid(); }
+        }
+        const definition = await manifest(selected, pluginManifest);
+        let entry = { name };
+        if (marketplacePath !== undefined) {
+          const catalog = await manifest(path.join(checkout, marketplacePath), marketplaceManifest);
+          const entries = Array.isArray(catalog?.plugins) ? catalog.plugins.filter(item => item?.name === name) : [];
+          const local = localPluginPath(catalog, entries[0]?.source);
+          if (entries.length !== 1 || local === undefined || path.join(checkout, marketplacePath, local) !== selected) throw invalid();
+          entry = entries[0];
+        } else if (definition?.name !== name) throw invalid();
+        if (hasPluginDependencies(entry) || hasPluginDependencies(definition)) throw invalid();
+        await checkParents(path.join(selected, 'plugin'));
+        if (!(await optionalStat(selected))?.isDirectory()) throw invalid();
+        await checkTree(selected);
+        const payload = path.join(temporary, 'marketplace');
+        const pluginDirectory = path.join(payload, 'plugin');
+        await mkdir(path.join(payload, '.claude-plugin'), { recursive: true, mode: 0o700 });
+        await cp(selected, pluginDirectory, { recursive: true, errorOnExist: true, force: false,
+          filter: target => path.basename(target) !== '.git' && target !== path.join(selected, marketplaceManifest) });
+        // A private, single-entry marketplace prevents install/remove from acting on sibling plugins.
+        const market = { name: receipt.activations.plugin.marketplace, owner: { name: 'DotCode' }, plugins: [{ ...entry, source: './plugin' }] };
+        await writeFile(path.join(payload, marketplaceManifest), JSON.stringify(market), { flag: 'wx', mode: 0o600 });
+        await checkStore(receipt, plugin, true);
+        await mkdir(path.dirname(receipt.storePath), { recursive: true, mode: 0o700 });
+        receipt.storeIdentity = skillStoreIdentity(await lstat(payload));
+        await rename(payload, receipt.storePath);
+      });
+    },
+    ownsStore: (receipt, target, info) => info.isDirectory() && receipt.storeIdentity === skillStoreIdentity(info),
+    removeStore: skill.removeStore,
+    inspectActivation: claudePlugin.inspect,
+    installActivation: claudePlugin.install,
+    createActivation: receipt => claudePlugin.setEnabled(receipt, true),
+    deleteActivation: receipt => claudePlugin.setEnabled(receipt, false),
+    uninstallActivation: claudePlugin.uninstall,
+    ownsActivation: () => false, // Configuration records, not the cache directory, establish ownership.
+  };
+
   const cliId = value => componentId(value, `cli\n${value.type}\n${value.attribute}`);
   const cliStorePath = (id, version, outputName) => storeVersionPath('store/nix', id, version, outputName);
   const onPath = target => pathDirectories.includes(target);
@@ -1060,7 +1160,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     const value = source(body);
     if (cardDetection) requirePinnedDetection(cardDetection);
     const commit = cardDetection?.commit;
-    const { detection: { badges, commit: version, error, subagents = [] }, recipes, mcpExecutables, appImages, warnings,
+    const { detection: { badges, commit: version, error, subagents = [], plugins = [] }, recipes, mcpExecutables, appImages, warnings,
       releaseCandidates, excludedAssets, machine } = await github.detect(value.githubUrl, {
       ref: commit ?? value.ref,
       // Inspect the pinned tree and release, not a newer HEAD or a different latest release.
@@ -1081,6 +1181,10 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     for (const entry of subagents) if (!value.subpath || value.subpath === entry.subpath) {
       candidates.push({ kind: 'subagent', recipe: subagentRecipe(value, version, entry),
         reason: `Native ${entry.agent === 'claude' ? 'Claude Code Markdown' : 'Codex TOML'} subagent at ${entry.subpath}.` });
+    }
+    for (const entry of plugins) if (!value.subpath || value.subpath === entry.subpath) {
+      candidates.push({ kind: 'plugin', recipe: pluginRecipe(value, version, entry),
+        reason: `Claude Code plugin at ${entry.subpath || 'repository root'}; install as one Component from the pinned commit.` });
     }
     if (!value.subpath) for (const recipe of mcpExecutables) candidates.push({ kind: 'mcp', recipe: mcpRecipe(recipe),
       reason: `MCP signals and a published executable; register a version-pinned ${recipe.source.type === 'npm' ? 'npx' : 'uvx'} wrapper for the selected agent.` });
@@ -1629,7 +1733,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     return service.status(receipt, logs);
   }
 
-  const kinds = new Map([['skill', skill], ['subagent', subagent], ['cli', cli], ['desktop-app', appImage], ['mcp', mcp], ['service', {
+  const kinds = new Map([['skill', skill], ['subagent', subagent], ['plugin', plugin], ['cli', cli], ['desktop-app', appImage], ['mcp', mcp], ['service', {
     activationKeys: ['unit'], ownsActivation: service.ownsActivation,
     validReceipt(receipt, _value, ids) {
       return !ids.has(receipt.id) && validServiceArgs(receipt.recipe.args) && validServicePort(receipt.recipe.port) &&
