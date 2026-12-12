@@ -146,6 +146,24 @@ test('AppImage updates verify before switching, retain one rollback, and carry i
   assert.equal(builds.length, 3);
 });
 
+test('an update does not reuse a retained AppImage that disagrees with the published digest', async t => {
+  const { installer, publish } = await fixture(t);
+  const { candidates: [{ recipe }] } = await installer.detect({ githubUrl });
+  await installer.execute((await installer.plan({ action: 'install', githubUrl, recipe })).id);
+  const [first] = (await installer.snapshot()).receipts;
+  const plan = action => installer.plan({ action, componentId: first.id });
+  const apply = async action => installer.execute((await plan(action)).id);
+  publish('v2.0.0', digest);
+  await apply('update');
+  await apply('rollback');
+
+  publish('v2.0.0', `sha256:${'0'.repeat(64)}`);
+  await assert.rejects(plan('update'), { code: 'INVALID_SOURCE', message: /metadata changed/ });
+  const [current] = (await installer.snapshot()).receipts;
+  assert.equal(current.version, first.version);
+  assert.equal(current.status, 'enabled');
+});
+
 test('AppImages from different repositories with the same name have independent launchers', async t => {
   const { installer } = await fixture(t);
   for (const url of [githubUrl, otherRepo]) {

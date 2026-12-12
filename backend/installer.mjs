@@ -30,7 +30,7 @@ const supportsVersions = receipt => receipt.kind === 'skill' || ['nix', 'mise', 
 const recipeIdentity = recipe => {
   if (!['mise', 'appimage'].includes(recipe.backend)) return recipe;
   const { backend, binary, variant, source: { githubUrl, ref, subpath, type, package: name } } = recipe;
-  return { backend, binary, variant: backend === 'appimage' ? variant ?? 'cpu' : variant, githubUrl, ref, subpath, type, name };
+  return { backend, binary, variant: backend === 'appimage' || type === 'github' ? variant ?? 'cpu' : variant, githubUrl, ref, subpath, type, name };
 };
 const isSubagentRecipe = recipe => recipe?.backend === 'files' && recipe.kind === 'subagent';
 const versionRecord = ({ previous, pinnedVersion, retired, ...receipt }) => receipt;
@@ -603,6 +603,9 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
       : (await github.repository(selected.githubUrl, selected.ref)).version);
     if (version === receipt.version) return;
     const retained = [receipt.previous, ...(receipt.retired ?? [])].find(old => old?.version === version);
+    if (retained && refreshed?.recipe.source.asset && !isDeepStrictEqual(retained.recipe, refreshed.recipe)) {
+      throw new InstallerError('INVALID_SOURCE', 'Published asset metadata changed for a retained version.');
+    }
     const candidate = retained ?? refreshed ?? (skillSource
       ? { ...versionRecord(receipt), version, storePath: skillStorePath(receipt.id, version), storeIdentity: undefined, installedAt: new Date(now()).toISOString() }
       : await nix.versionReceipt(receipt, selected, version, signal));
@@ -1346,8 +1349,9 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
       if (type === 'github') {
         const { release, compatible, machine } = await github.latestRelease(value.githubUrl, signal);
         if (!release || release.tag_name === receipt.version) return receipt;
+        const command = installed.source.asset ? releaseCommand(installed.source.asset, receipt.version, packageName) : name;
         const { asset, variant } = matchingReleaseAsset(compatible, installed, entry => !entry.appImage &&
-          releaseCommand(entry.asset.name, release.tag_name, packageName) === releaseCommand(installed.source.asset, receipt.version, packageName));
+          releaseCommand(entry.asset.name, release.tag_name, packageName) === command);
         const recipe = miseRecipe(value, type, packageName, release.tag_name, name, { asset: asset.name, variant, digest: asset.digest ?? undefined });
         if (!recipe) throw new InstallerError('INVALID_SOURCE', 'The latest release has invalid CLI asset metadata.');
         return mise.versionReceipt(receipt.id, recipe, release.prerelease, machine);

@@ -196,6 +196,25 @@ for (const type of ['npm', 'github']) test(`mise ${type} updates from its own so
   assert.ok((await readFile(wrapper, 'utf8')).includes(second.storePath.replaceAll("'", "'\\''")));
 });
 
+test('a legacy GitHub mise Receipt can update to a pinned asset and roll back', async t => {
+  const { installer, directory, release } = await fixture(t, 'github');
+  const { candidates: [{ recipe }] } = await installer.detect({ githubUrl });
+  await installer.execute((await installer.plan({ action: 'install', githubUrl, recipe })).id);
+  const file = path.join(directory, 'receipts.json');
+  const saved = JSON.parse(await readFile(file, 'utf8'));
+  const [first] = saved.receipts;
+  delete first.recipe.source.asset;
+  delete first.recipe.variant;
+  await writeFile(file, JSON.stringify(saved));
+
+  const apply = async action => installer.execute((await installer.plan({ action, componentId: first.id })).id);
+  release('v2.0.0');
+  await apply('update');
+  assert.match((await installer.snapshot()).receipts[0].recipe.source.asset, /^hi_2\.0\.0_linux_/);
+  await apply('rollback');
+  assert.equal((await installer.snapshot()).receipts[0].version, first.version);
+});
+
 test('Detector offers CPU and supported GPU builds and explains excluded release assets', async t => {
   const { installer } = await fixture(t, 'github', {
     machine: { platform: 'linux', arch: 'x64', libc: 'glibc', acceleration: { vulkan: true, cuda: '12.8' } },
