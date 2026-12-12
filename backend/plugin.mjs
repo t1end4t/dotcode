@@ -7,6 +7,8 @@ import { isDeepStrictEqual } from 'node:util';
 export const maxPluginCandidates = 100;
 export const pluginManifest = '.claude-plugin/plugin.json';
 export const marketplaceManifest = '.claude-plugin/marketplace.json';
+export const pluginCheckout = 'checkout';
+export const fileIdentity = info => `${info.dev}:${info.ino}:${info.birthtimeMs.toFixed(0)}`;
 export const validPluginName = name => typeof name === 'string' && /^[a-z\d][\w.-]{0,99}$/i.test(name) && !name.includes('..');
 export const validPluginPath = value => typeof value === 'string' && value.length <= 1000 &&
   (value === '' || value.split('/').every(part => /^[\w.-]+$/.test(part) && !['.', '..', '.git'].includes(part)));
@@ -70,7 +72,7 @@ export function createClaudePlugin({ home, env, checkParents, optionalStat, from
     return { marketplace, pluginId: `${name}@${marketplace}`, path: path.join(config, 'plugins/cache', marketplace, name) };
   };
   const marketSource = receipt => ({ source: 'directory', path: receipt.storePath });
-  const validRegistration = (record, target) => record?.scope === 'user' && typeof record.installPath === 'string' &&
+  const validRegistration = (record, target) => record?.scope === 'user' && typeof record.installPath === 'string' && record.installPath === path.normalize(record.installPath) &&
     path.dirname(record.installPath) === target && /^[\w.+-]+$/.test(path.basename(record.installPath)) &&
     !['.', '..'].includes(path.basename(record.installPath)) && typeof record.installedAt === 'string' && record.installedAt.length > 0;
 
@@ -92,14 +94,23 @@ export function createClaudePlugin({ home, env, checkParents, optionalStat, from
     }
     if (records !== undefined && (!Array.isArray(records) || records.length !== 1 || !validRegistration(records[0], target))) conflict(installedFile);
     if (enabled !== undefined && typeof enabled !== 'boolean') conflict(settingsFile);
-    return { market, declarations, registration: records?.[0], enabled };
+    const registration = records?.[0];
+    let cacheIdentity;
+    if (registration) {
+      await checkParents(registration.installPath);
+      const cache = await optionalStat(registration.installPath);
+      if (!cache?.isDirectory() || fromNix(registration.installPath)) conflict(registration.installPath);
+      cacheIdentity = fileIdentity(cache);
+    }
+    return { market, declarations, registration, cacheIdentity, enabled };
   }
 
   async function inspect(receipt, installing) {
     const { path: target } = receipt.activations.plugin;
     const current = await inspectState(receipt);
     if (installing ? Object.values(current).some(value => value !== undefined) :
-      !current.market || !isDeepStrictEqual(current.registration, receipt.pluginRegistration) || typeof current.enabled !== 'boolean') conflict(target);
+      !current.market || !isDeepStrictEqual(current.registration, receipt.pluginRegistration) || current.cacheIdentity !== receipt.pluginCacheIdentity ||
+      typeof current.enabled !== 'boolean') conflict(target);
     return { plugin: { path: target, ...current, enabled: installing ? false : current.enabled } };
   }
 
@@ -129,6 +140,7 @@ export function createClaudePlugin({ home, env, checkParents, optionalStat, from
       const current = await inspectState(receipt);
       if (!current.registration || current.enabled !== true) conflict(target);
       receipt.pluginRegistration = current.registration;
+      receipt.pluginCacheIdentity = current.cacheIdentity;
     } catch (error) {
       const current = await inspectState(receipt);
       if (current.market && !current.registration && current.enabled === undefined) await command(['marketplace', 'remove', marketplace]);

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, rename, rm, rmdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -14,6 +14,7 @@ const marketplace = {
     { name: 'first', source: './plugins/first' },
     { name: 'second', source: './plugins/second' },
     { name: 'external', source: { source: 'github', repo: 'example/elsewhere' } },
+    { name: 'no-claude-manifest', source: './plugins/not-claude' },
   ],
 };
 const marketFiles = {
@@ -21,8 +22,11 @@ const marketFiles = {
   'plugins/first/.claude-plugin/plugin.json': '{"name":"first"}',
   'plugins/first/skills/hello/SKILL.md': skill,
   'plugins/first/agents/reviewer.md': agent,
+  'plugins/second/.claude-plugin/plugin.json': '{"name":"second"}',
   'plugins/second/skills/hello/SKILL.md': skill,
+  'plugins/not-claude/.codex-plugin/plugin.json': '{"name":"no-claude-manifest"}',
   'standalone/SKILL.md': skill,
+  'shared/template.txt': 'Shared repo resource\n',
 };
 
 async function fixture(t, files, run = async () => ({ stdout: '{}' })) {
@@ -94,6 +98,7 @@ async function pluginFixture(t, files = marketFiles) {
         const catalog = JSON.parse(await readFile(path.join(target, '.claude-plugin/marketplace.json'), 'utf8'));
         assert.deepEqual(catalog.plugins.map(plugin => plugin.name), ['first']);
         assert.equal(await readFile(path.join(target, catalog.plugins[0].source, 'skills/hello/SKILL.md'), 'utf8'), skill);
+        assert.equal(await readFile(path.join(target, catalog.plugins[0].source, '../../shared/template.txt'), 'utf8'), 'Shared repo resource\n');
         assert.ok(!known[catalog.name]);
         const source = { source: 'directory', path: target };
         known[catalog.name] = { source, installLocation: target };
@@ -155,6 +160,13 @@ test('approval installs the pinned plugin; lifecycle targets only its recorded r
   assert.equal((await installer.snapshot()).receipts[0].status, 'disabled');
   assert.ok(installed.plugins[id]);
   await installer.execute((await change('enable')).id);
+  const staleCache = await change('uninstall');
+  const cache = installed.plugins[id][0].installPath;
+  await rename(cache, `${cache}-original`);
+  await mkdir(cache);
+  await assert.rejects(installer.execute(staleCache.id), { code: 'CONFLICT' });
+  await rmdir(cache);
+  await rename(`${cache}-original`, cache);
   const stale = await change('uninstall');
   known[market].source = { source: 'directory', path: '/replacement' };
   await persist();

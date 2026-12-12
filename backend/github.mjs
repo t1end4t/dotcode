@@ -4,7 +4,7 @@ import { promisify } from 'node:util';
 import { assetDigest, miseRecipe, validBinary } from './mise.mjs';
 import { archiveName, assessReleaseAsset, readReleaseMachine, releaseAssetName, validVariant } from './release.mjs';
 import { maxSubagentBytes, maxSubagentCandidates, subagentFormat, subagentName } from './subagent.mjs';
-import { hasPluginDependencies, localPluginPath, maxPluginCandidates, validPluginCandidate, validPluginPath } from './plugin.mjs';
+import { hasPluginDependencies, localPluginPath, maxPluginCandidates, validPluginCandidate, validPluginName, validPluginPath } from './plugin.mjs';
 
 // ponytail: recognize literal fields in conventional root manifests; use a TOML parser for workspace/dynamic fields.
 const section = (text, name) => text.split(/^\s*\[/m).find(part => part.startsWith(`${name}]`))?.split('\n').slice(1).join('\n') ?? '';
@@ -256,7 +256,7 @@ export function createGithub({ fetchRemote = globalThis.fetch, run = promisify(e
       for (const item of catalog.plugins) {
         const local = localPluginPath(catalog, agent === 'codex' && typeof item?.source === 'object' ? item.source?.path : item?.source);
         if (local === undefined) {
-          if (agent === 'claude') pluginWarnings.push(`Skipped Claude plugin ${String(item?.name).slice(0, 100)}: the source is not local to this pinned checkout.`);
+          if (agent === 'claude' && validPluginName(item?.name)) pluginWarnings.push(`Skipped Claude plugin ${item.name}: the source is not local to this pinned checkout.`);
           continue;
         }
         const prefix = local ? `${root}${local}/` : root;
@@ -266,7 +266,7 @@ export function createGithub({ fetchRemote = globalThis.fetch, run = promisify(e
         if (skillsOnly || agent !== 'claude' || !validPluginCandidate(entry) || counts.get(item.name).length !== 1 || plugins.length >= maxPluginCandidates ||
             (prefix && !files.some(file => file.path.startsWith(prefix)))) continue;
         const definition = await pluginDefinition(prefix);
-        if (definition === undefined || hasPluginDependencies(item) || hasPluginDependencies(definition)) {
+        if (!validPluginName(definition?.name) || hasPluginDependencies(item) || hasPluginDependencies(definition)) {
           pluginWarnings.push(`Skipped Claude plugin ${item.name}: its manifest or dependencies cannot be pinned safely.`);
           continue;
         }

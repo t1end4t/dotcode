@@ -3,7 +3,7 @@ import { assetDigest, miseEnv, miseRecipe, nixpkgs, validBinary } from './mise.m
 import { elfInterpreter, linuxInterpreter, variantLabel } from './release.mjs';
 import { createAgentMcp } from './agent-mcp.mjs';
 import { maxSubagentBytes, subagentExtensions, subagentFormat, subagentName, subagentRecipe } from './subagent.mjs';
-import { createClaudePlugin, hasPluginDependencies, localPluginPath, marketplaceManifest, pluginManifest, pluginRecipe, validPluginCandidate } from './plugin.mjs';
+import { createClaudePlugin, fileIdentity, hasPluginDependencies, localPluginPath, marketplaceManifest, pluginCheckout, pluginManifest, pluginRecipe, validPluginCandidate, validPluginName } from './plugin.mjs';
 import { createService, listeningTcpPorts, validServiceArgs, validServicePort } from './service.mjs';
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
@@ -853,7 +853,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
 
   const agentNames = ['codex', 'claude'];
   const skillId = value => componentId(value, value.subpath);
-  const skillStoreIdentity = info => `${info.dev}:${info.ino}:${info.birthtimeMs.toFixed(0)}`;
+  const skillStoreIdentity = fileIdentity;
   const skillStorePath = (id, version, outputName) => storeVersionPath('store/skills', id, version, outputName);
   const skillActivationPath = (agent, name) => path.join(home, agent === 'codex' ? '.agents' : '.claude', 'skills', name);
 
@@ -876,11 +876,11 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     if (!(await Promise.all(['SKILL.md', 'skill.md'].map(name => optionalStat(path.join(target, name))))).some(info => info?.isFile())) throw new InstallerError('INVALID_SOURCE', 'Checkout has no skill marker.');
   }
 
-  async function checkTree(target) {
+  async function checkTree(target, label = 'Skill contents') {
     const info = await lstat(target);
-    // ponytail: skills contain regular files and directories; add validated internal symlinks when needed.
-    if (!info.isDirectory() && !info.isFile()) throw new InstallerError('INVALID_SOURCE', 'Skill contents must be regular files and directories.');
-    if (info.isDirectory()) for (const name of await readdir(target)) if (name !== '.git') await checkTree(path.join(target, name));
+    // ponytail: add validated internal symlinks when needed.
+    if (!info.isDirectory() && !info.isFile()) throw new InstallerError('INVALID_SOURCE', `${label} must be regular files and directories.`);
+    if (info.isDirectory()) for (const name of await readdir(target)) if (name !== '.git') await checkTree(path.join(target, name), label);
   }
 
   async function withCheckout(receipt, useCheckout) {
@@ -895,12 +895,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
       await git(['init']);
       await git(['remote', 'add', 'origin', receipt.recipe.source.githubUrl + '.git']);
       await git(['fetch', '--depth=1', '--filter=blob:none', 'origin', receipt.version]);
-      if (receipt.recipe.source.subpath) {
-        const paths = ['/' + receipt.recipe.source.subpath + (receipt.kind === 'subagent' ? '' : '/')];
-        const marketplacePath = receipt.recipe.marketplacePath;
-        if (receipt.kind === 'plugin' && marketplacePath !== undefined) paths.push('/' + path.join(marketplacePath, marketplaceManifest));
-        await git(['sparse-checkout', 'set', '--no-cone', ...paths]);
-      }
+      if (receipt.recipe.source.subpath && receipt.kind !== 'plugin') await git(['sparse-checkout', 'set', '--no-cone', '/' + receipt.recipe.source.subpath + (receipt.kind === 'skill' ? '/' : '')]);
       await git(['checkout', '--detach', 'FETCH_HEAD']);
       if ((await git(['rev-parse', 'HEAD'])).stdout.trim() !== receipt.version) throw new Error('Checkout does not match the pinned commit.');
       await useCheckout(checkoutDirectory, temporary);
@@ -1012,12 +1007,12 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     activationKeys: ['plugin'],
     activationKey: agent => agent === undefined || agent === 'claude' ? 'plugin' : undefined,
     validReceipt(receipt, value, ids) {
-      const { recipe, name, id, version, storePath, storeIdentity, agent, pluginRegistration } = receipt;
+      const { recipe, name, id, version, storePath, storeIdentity, agent, pluginRegistration, pluginCacheIdentity } = receipt;
       const entry = { name, subpath: value.subpath, marketplacePath: recipe.marketplacePath };
       const { enabled, ...activation } = receipt.activations?.plugin ?? {};
       return agent === 'claude' && validPluginCandidate(entry) && validReceiptIdentity(receipt, pluginId(value, entry), ids) &&
         isDeepStrictEqual(recipe, pluginRecipe(value, version, entry)) && storePath === pluginStorePath(id, version) &&
-        /^\d+:\d+:\d+$/.test(storeIdentity) && typeof enabled === 'boolean' &&
+        /^\d+:\d+:\d+$/.test(storeIdentity) && /^\d+:\d+:\d+$/.test(pluginCacheIdentity) && typeof enabled === 'boolean' &&
         isDeepStrictEqual(activation, claudePlugin.activation(name, id, version)) && claudePlugin.validRegistration(pluginRegistration, activation.path);
     },
     async planInstall({ value, recipe, agent, receipts, detection, pinDetection, signal }) {
@@ -1052,17 +1047,14 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
           if (entries.length !== 1 || local === undefined || path.join(checkout, marketplacePath, local) !== selected) throw invalid();
           entry = entries[0];
         } else if (definition?.name !== name) throw invalid();
-        if (hasPluginDependencies(entry) || hasPluginDependencies(definition)) throw invalid();
-        await checkParents(path.join(selected, 'plugin'));
-        if (!(await optionalStat(selected))?.isDirectory()) throw invalid();
-        await checkTree(selected);
+        if (!validPluginName(definition?.name) || hasPluginDependencies(entry) || hasPluginDependencies(definition)) throw invalid();
+        // ponytail: accept only regular checkout content; validate internal links and submodules when needed.
+        await checkTree(checkout, 'Plugin checkout');
         const payload = path.join(temporary, 'marketplace');
-        const pluginDirectory = path.join(payload, 'plugin');
         await mkdir(path.join(payload, '.claude-plugin'), { recursive: true, mode: 0o700 });
-        await cp(selected, pluginDirectory, { recursive: true, errorOnExist: true, force: false,
-          filter: target => path.basename(target) !== '.git' && target !== path.join(selected, marketplaceManifest) });
+        await rename(checkout, path.join(payload, pluginCheckout));
         // A private, single-entry marketplace prevents install/remove from acting on sibling plugins.
-        const market = { name: receipt.activations.plugin.marketplace, owner: { name: 'DotCode' }, plugins: [{ ...entry, source: './plugin' }] };
+        const market = { name: receipt.activations.plugin.marketplace, owner: { name: 'DotCode' }, plugins: [{ ...entry, source: `./${path.join(pluginCheckout, subpath)}` }] };
         await writeFile(path.join(payload, marketplaceManifest), JSON.stringify(market), { flag: 'wx', mode: 0o600 });
         await checkStore(receipt, plugin, true);
         await mkdir(path.dirname(receipt.storePath), { recursive: true, mode: 0o700 });
