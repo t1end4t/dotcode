@@ -19,8 +19,12 @@ const files = {
   'agents/settings.toml': '[agent]\ndeveloper_instructions = "Not a top-level field"\n',
   '.codex/agents/wrong.md': claude,
   '.claude/agents/wrong.toml': codex,
-  'plugins/sample/.claude-plugin/plugin.json': '{}',
+  '.claude-plugin/marketplace.json': '{"plugins":[{"name":"sample","source":"./plugins/sample"}]}',
   'plugins/sample/agents/internal.md': claude,
+  'plugins/other/.codex-plugin/plugin.json': '{}',
+  'plugins/other/agents/internal.toml': codex,
+  'agents/missing-description.toml': 'name = "incomplete"\ndeveloper_instructions = "Not loadable by Codex"\n',
+  'review-tools/triage.md': '---\nname: triage\ndescription: Triage issues\n---\nRead the issue.\n',
 };
 
 async function fixture(t) {
@@ -66,6 +70,7 @@ test('the Detector offers each standalone subagent for its native agent only', a
   assert.deepEqual(candidates.filter(candidate => candidate.kind === 'subagent').map(({ recipe }) => [recipe.source.subpath, recipe.agent, recipe.version]), [
     ['.claude/agents/reviewer.md', 'claude', commit],
     ['.codex/agents/reviewer.toml', 'codex', commit],
+    ['review-tools/triage.md', 'claude', commit],
   ]);
 });
 
@@ -136,7 +141,7 @@ test('a saved Card lets MCP propose a subagent without installing until approval
   const added = await post('/api/catalog/cards', { githubUrl });
   const { item: card, error } = await added.json();
   assert.ok(added.ok, error);
-  assert.equal(card.detection.subagents.length, 2);
+  assert.equal(card.detection.subagents.length, 3);
   const pairing = (await readFile(path.join(directory, 'assistant-token'), 'utf8')).trim();
   const token = (await readFile(path.join(directory, 'mcp-token'), 'utf8')).trim();
   const call = async (name, args) => {

@@ -11,8 +11,8 @@ export function subagentFormat(file) {
   const parts = file.split('/');
   if (parts.some(part => !/^[\w.-]+$/.test(part) || ['.', '..', '.git'].includes(part))) return;
   const name = parts.pop();
-  // ponytail: probe conventional agents directories; expand discovery if repositories ship agents elsewhere.
-  if (!parts.includes('agents') || !name || name.startsWith('.') || /^skill\.md$/i.test(name)) return;
+  if (!name || name.startsWith('.') || /^(?:README|SKILL|CLAUDE|AGENTS|CHANGELOG|CONTRIBUTING|LICENSE)\.md$/i.test(name) ||
+      /^(?:Cargo|pyproject|mise|rustfmt)\.toml$/i.test(name)) return;
   if (name.endsWith('.md') && !parts.includes('.codex')) return 'claude';
   if (name.endsWith('.toml') && !parts.includes('.claude')) return 'codex';
 }

@@ -7,7 +7,7 @@ Two tools manage the machine: `nixos-conf` (NixOS and Home Manager) and DotCode.
 | Kind | Store | Activation |
 |---|---|---|
 | `plugin` | Checkout at a pinned commit | Register through the agent’s CLI: `claude plugin marketplace add <storePath>` plus `install`/`enable`; `codex plugin marketplace add` plus `add`. Codex has no enable or disable command, so DotCode edits only the `[plugins."<name>@<mkt>"] enabled` setting in `~/.codex/config.toml` |
-| `subagent` | Checkout at a pinned commit (`files` backend) | Put `.md` files in `~/.claude/agents/` and `.toml` files in `~/.codex/agents/`. Do not convert between agent formats |
+| `subagent` | Retain the selected file unchanged from a sparse checkout at a pinned commit (`files` backend) | Symlink `.md` files in `~/.claude/agents/` and `.toml` files in `~/.codex/agents/`. Do not convert between agent formats |
 | `service` | An installation of a `cli` Component | A `systemd --user` unit containing `# managed-by: dotcode` |
 
 - **A whole plugin is one Component.** The plugin manages its own skills, agents, hooks, and MCP servers; DotCode does not split them out. In a marketplace with multiple plugins, each plugin is a Component.
