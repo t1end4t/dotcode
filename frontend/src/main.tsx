@@ -87,8 +87,8 @@ const initialCards: Card[] = [
   }
 ];
 const stateLabels = { available: "Not installed", enabled: "Installed · Enabled", disabled: "Installed · Disabled", unmanaged: "Installed · Unmanaged", conflict: "Installed · Conflict" };
-const kindLabels = { cli: "CLI", "desktop-app": "Desktop app", skill: "Skill", mcp: "MCP" };
-const icons = { cli: Terminal, "desktop-app": Monitor, skill: BookOpen, mcp: MessageSquare };
+const kindLabels = { cli: "CLI", "desktop-app": "Desktop app", skill: "Skill", mcp: "MCP", subagent: "Subagent" };
+const icons = { cli: Terminal, "desktop-app": Monitor, skill: BookOpen, mcp: MessageSquare, subagent: MessageSquare };
 const actionLabels = { install: "Install", enable: "Enable", disable: "Disable", uninstall: "Uninstall" };
 const repoLabel = (url: string) => url.slice("https://github.com/".length).replace(/\/$/, "").replace(/\.git$/i, "");
 type PlanComponent = { componentId: string; description: string; version: string };
@@ -108,7 +108,7 @@ function Prototype({ catalog }: { catalog?: ReturnType<typeof useCatalog> }) {
     const badges = item.detection?.badges ?? [];
     const primary = primaryReceipt(item.installedComponents);
     const referenceBadge = !item.installed && badges.length === 1 ? badges.find(badge => badge === "Hook" || badge === "Library") : undefined;
-    const kind = primary?.kind ?? item.kind ?? (badges.includes("Skill") ? "skill" : badges.includes("MCP") ? "mcp" : badges.includes("AppImage") ? "desktop-app" : badges.some(badge => ["CLI", "npm CLI", "Nix flake"].includes(badge)) ? "cli" : undefined);
+    const kind = primary?.kind ?? item.kind ?? (badges.includes("Skill") ? "skill" : badges.includes("MCP") ? "mcp" : badges.includes("AppImage") ? "desktop-app" : badges.some(badge => ["CLI", "npm CLI", "Nix flake"].includes(badge)) ? "cli" : badges.includes("Subagent") ? "subagent" : undefined);
     return { name: item.name, repo: item.repo, description: item.description, kind: referenceBadge ? undefined : kind, referenceBadge, language: item.primaryLanguage, avatar: item.iconUrl ?? `https://github.com/${encodeURIComponent(item.repo.split('/')[0])}.png?size=80`,
       backend: primary?.recipe.backend ?? (item.receipt ? /nix/i.test(item.receipt.method) ? "nix" : /npm/i.test(item.receipt.method) ? "npm" : item.receipt.method : "—"), version: item.currentVersion ?? "—",
       state: installationState(item), source: item };
@@ -279,7 +279,8 @@ function Prototype({ catalog }: { catalog?: ReturnType<typeof useCatalog> }) {
     setPendingInstall(null); setInstallCardId(card.source.id);
     const message = kind === 'skill' ? `Help me choose which remaining skills to install from ${card.name}.` : kind === 'cli' ? `Install a CLI from ${card.name}.`
       : kind === 'desktop-app' ? `Install the AppImage desktop app from ${card.name}.`
-      : kind === 'mcp' ? `Install an MCP server from ${card.name}.` : `Install ${card.name}.`;
+      : kind === 'mcp' ? `Install an MCP server from ${card.name}.`
+      : kind === 'subagent' ? `Help me choose a remaining subagent to install from ${card.name}.` : `Install ${card.name}.`;
     const choiceGeneration = updateChatScope(scope, { installCardId: card.source.id }).choiceGeneration;
     void sendChat({ role: "user", text: `[${card.repo}] ${message}` }, { message, installCardId: card.source.id }, token, choiceGeneration);
   };

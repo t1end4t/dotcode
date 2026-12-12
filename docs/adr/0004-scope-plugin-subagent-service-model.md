@@ -43,5 +43,5 @@ DotCode makes a read-only inventory of PATH, units in `~/.config/systemd/user/`,
 
 ## Consequences
 
-- It is not yet known whether Claude and Codex accept symlinked subagent files. If they do not, Activation is a copy marked with `managed-by: dotcode`.
+- Subagent Activation is a symlink. Claude Code 2.1.333 included a symlinked Markdown agent's prompt in a request captured by a local stub; Codex CLI 0.177.0 listed a symlinked TOML agent in `codex debug prompt-input`. Both checks used isolated user directories, regular-file controls, and no model calls. No copy fallback is needed for these versions.
 - Out of scope for v1: Docker containers, Hugging Face datasets, and global instruction files.

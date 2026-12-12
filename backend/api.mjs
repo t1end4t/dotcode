@@ -8,6 +8,8 @@ import { isDeepStrictEqual } from 'node:util';
 import express from 'express';
 import { createInstaller, InstallerError } from './installer.mjs';
 import { detectorSource, githubKey as catalogKey, githubRepo } from './github.mjs';
+import { maxSubagentCandidates, subagentFormat } from './subagent.mjs';
+import { validBinary } from './mise.mjs';
 import { attachMcp, fileBearer, hasBearer, newBearer } from './mcp.mjs';
 import { answerChat } from './chat.mjs';
 
@@ -18,7 +20,7 @@ function validateCatalog(items, { imported = false } = {}) {
       catalogFields.every(field => typeof item[field] === 'string' && item[field].length <= 16000) && item.id.trim() && item.name.trim() &&
       item.category.trim() && item.category.length <= 80 && /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/?$/.test(item.githubUrl) &&
       Array.isArray(item.tags) && item.tags.length <= 50 && item.tags.every(tag => typeof tag === 'string' && tag.length <= 100) &&
-      (item.kind === undefined || ['cli', 'desktop-app', 'skill', 'mcp'].includes(item.kind)) &&
+      (item.kind === undefined || ['cli', 'desktop-app', 'skill', 'mcp', 'subagent'].includes(item.kind)) &&
       (item.iconUrl === undefined || typeof item.iconUrl === 'string' && item.iconUrl.length <= 2048 && /^https:\/\/(?:avatars|raw)\.githubusercontent\.com\//.test(item.iconUrl)) &&
       (item.stars === undefined || Number.isSafeInteger(item.stars) && item.stars >= 0) &&
       (item.latestReleaseAt == null || typeof item.latestReleaseAt === 'string' && Number.isFinite(Date.parse(item.latestReleaseAt))) &&
@@ -29,7 +31,11 @@ function validateCatalog(items, { imported = false } = {}) {
         (item.detection.nixpkgsCli === undefined || item.detection.source === detectorSource && !item.detection.error && typeof item.detection.nixpkgsCli === 'boolean') &&
         (item.detection.releaseTag === undefined || item.detection.source === detectorSource && typeof item.detection.releaseTag === 'string' &&
           item.detection.releaseTag.length > 0 && item.detection.releaseTag.length <= 200 && !['.', '..'].includes(item.detection.releaseTag)) &&
-        Array.isArray(item.detection.badges) && item.detection.badges.length <= 10 && item.detection.badges.every(badge => ['Skill', 'MCP', 'CLI', 'Nix flake', 'npm CLI', 'AppImage', 'Hook', 'Library', 'Unknown'].includes(badge)) &&
+        Array.isArray(item.detection.badges) && item.detection.badges.length <= 10 && item.detection.badges.every(badge => ['Skill', 'MCP', 'CLI', 'Nix flake', 'npm CLI', 'AppImage', 'Subagent', 'Hook', 'Library', 'Unknown'].includes(badge)) &&
+        (item.detection.subagents === undefined || item.detection.source === detectorSource &&
+          Array.isArray(item.detection.subagents) && item.detection.subagents.length <= maxSubagentCandidates &&
+          item.detection.subagents.every(entry => entry && ['claude', 'codex'].includes(entry.agent) &&
+            subagentFormat(entry.subpath) === entry.agent && validBinary(entry.name) && !entry.name.startsWith('.'))) &&
         Array.isArray(item.detection.skillPaths) && item.detection.skillPaths.length <= 10000 && item.detection.skillPaths.every(value => typeof value === 'string' && value.length <= 1000 && !value.includes('\\') && !value.startsWith('/') && !value.split('/').some(part => ['.', '..'].includes(part)))) ) ||
       new Set(items.map(item => item.id)).size !== items.length ||
       new Set(items.map(item => catalogKey(item.githubUrl))).size !== items.length) throw new Error('Invalid catalog. File unchanged.');
@@ -37,6 +43,7 @@ function validateCatalog(items, { imported = false } = {}) {
     ...(!imported && item.detection && { detection: {
       ...(item.detection.source === detectorSource && { source: detectorSource }),
       checkedAt: item.detection.checkedAt, commit: item.detection.commit, badges: item.detection.badges, skillPaths: item.detection.skillPaths,
+      ...(item.detection.subagents && { subagents: item.detection.subagents.map(({ subpath, agent, name }) => ({ subpath, agent, name })) }),
       ...(item.detection.releaseTag && { releaseTag: item.detection.releaseTag }),
       ...(item.detection.nixpkgsCli !== undefined && { nixpkgsCli: item.detection.nixpkgsCli }), ...(item.detection.error && { error: item.detection.error }),
     } }),
@@ -291,7 +298,7 @@ export function attachApi(app, {
         subpath: { type: 'string', description: 'Legacy single-skill selection. Omit if using subpaths or recipe.' },
         subpaths: { type: 'array', minItems: 1, maxItems: 20, uniqueItems: true, items: { type: 'string' },
           description: 'Selected skill directories from Detector skillPaths. Use an empty string entry for a root skill.' },
-        recipe: { type: 'object', description: 'Optional CLI, AppImage or MCP Recipe exactly as returned in detect candidates[].recipe. May be used with subpaths.' },
+        recipe: { type: 'object', description: 'Optional CLI, AppImage, MCP or subagent Recipe exactly as returned in detect candidates[].recipe. May be used with subpaths. Do not supply a separate agent for a subagent Recipe.' },
         agent: { type: 'string', enum: ['codex', 'claude'], description: 'Required for an MCP Recipe. The coding agent whose user config will be changed.' },
       }, required: ['action'] },
       call: exclusive(async (args, scope, req) => {
@@ -444,7 +451,7 @@ export function attachApi(app, {
           const refreshed = await installer.refreshDetection(card);
           if (refreshed !== card) await save(validateCatalog(cards.map(entry => entry === card ? refreshed : entry)), catalogPath);
           detection = refreshed.detection;
-          if ((!body.recipe || body.recipe.backend === 'files') && body.subpath === undefined && detection?.source === detectorSource && detection.skillPaths.length === 1) {
+          if ((!body.recipe || body.recipe.backend === 'files' && body.recipe.kind !== 'subagent') && body.subpath === undefined && detection?.source === detectorSource && detection.skillPaths.length === 1) {
             body = { ...body, subpath: detection.skillPaths[0] };
           }
         }

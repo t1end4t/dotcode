@@ -206,6 +206,18 @@ folders cause a conflict; DotCode leaves them untouched. Skills currently
 support regular files and directories. Repositories without a skill marker
 cannot be installed as skills.
 
+### GitHub subagents
+
+Click **Install** on a Library Card to choose a subagent in chat, then approve
+its Plan. The Detector checks Markdown and TOML in `agents/` directories,
+excluding plugin contents. Each file is a separate Component.
+
+DotCode stores the file unchanged from the pinned commit and symlinks it to
+`~/.claude/agents/<name>.md` for Claude Code or `~/.codex/agents/<name>.toml`
+for Codex. The switch changes only the recorded symlink; uninstall removes
+that symlink and Store file. A replacement or existing user file blocks the
+operation and stays untouched.
+
 ### CLI installation on NixOS
 
 Click **Install** on a Library Card. The Assistant proposes a versioned Plan;

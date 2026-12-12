@@ -3,6 +3,7 @@ import { posix } from 'node:path';
 import { promisify } from 'node:util';
 import { assetDigest, miseRecipe, validBinary } from './mise.mjs';
 import { archiveName, assessReleaseAsset, readReleaseMachine, releaseAssetName, validVariant } from './release.mjs';
+import { maxSubagentBytes, maxSubagentCandidates, subagentFormat, subagentName } from './subagent.mjs';
 
 // ponytail: recognize literal fields in conventional root manifests; use a TOML parser for workspace/dynamic fields.
 const section = (text, name) => text.split(/^\s*\[/m).find(part => part.startsWith(`${name}]`))?.split('\n').slice(1).join('\n') ?? '';
@@ -218,6 +219,25 @@ export function createGithub({ fetchRemote = globalThis.fetch, run = promisify(e
     const skillPaths = [...paths].filter(file => /(^|\/)(SKILL|skill)\.md$/.test(file)).map(file => file.includes('/') ? file.slice(0, file.lastIndexOf('/')) : '');
     const badges = [];
     if (skillPaths.length) badges.push('Skill');
+    const pluginRoots = new Set([...paths].flatMap(file => {
+      const manifest = /^(.*?)\.(?:claude|codex)-plugin\/(?:plugin|marketplace)\.json$/.exec(file);
+      return manifest && (!manifest[1] || manifest[1].endsWith('/')) ? [manifest[1]] : [];
+    }));
+    const standalone = files.flatMap(({ path: file, size }) => {
+      const agent = subagentFormat(file);
+      if (!agent || size > maxSubagentBytes || [...pluginRoots].some(root => file.startsWith(root))) return [];
+      return [{ subpath: file, agent }];
+    });
+    const subagents = [];
+    for (let offset = 0; offset < Math.min(standalone.length, maxSubagentCandidates); offset += 5) {
+      const batch = await Promise.all(standalone.slice(offset, offset + 5).map(async entry => {
+        const contents = await probe(text(entry.subpath.split('/').map(encodeURIComponent).join('/')), entry.subpath);
+        const name = contents && subagentName(entry.agent, contents);
+        return name ? { ...entry, name } : null;
+      }));
+      subagents.push(...batch.filter(Boolean));
+    }
+    if (subagents.length) badges.push('Subagent');
     const flakeCli = paths.has('flake.nix') && await probe(probeFlakeCli(repo, version, signal), 'a default package in the repository flake');
     if (flakeCli === true) badges.push('Nix flake');
     if (appImage || (Array.isArray(release?.assets) && release.assets.some(asset => /\.appimage$/i.test(asset?.name)))) badges.push('AppImage');
@@ -326,7 +346,7 @@ export function createGithub({ fetchRemote = globalThis.fetch, run = promisify(e
     signal?.throwIfAborted();
     const error = warnings.join(' ');
     return { detection: { source: detectorSource, checkedAt: new Date(now()).toISOString(), commit: version, badges: badges.length ? badges : ['Unknown'], skillPaths,
-      ...(releaseTagValid(release?.tag_name) && { releaseTag: release.tag_name }), ...(error && { error }) },
+      ...(subagents.length && { subagents }), ...(releaseTagValid(release?.tag_name) && { releaseTag: release.tag_name }), ...(error && { error }) },
     recipes, mcpExecutables: !plugin && badges.includes('MCP') ? recipes.filter(recipe => ['npm', 'pipx'].includes(recipe.source.type)) : [],
     appImages: [...releaseCandidates.keys()].filter(recipe => recipe.backend === 'appimage'), releaseCandidates, excludedAssets, machine,
     latestReleaseAt: releaseDate(release), warnings };
