@@ -175,8 +175,10 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
       try {
         await checkStore(receipt, kind);
         const current = await activations(receipt, kind);
-        return { ...receipt, ...kind.snapshotFields?.(receipt), activations: current, status: kind.activationKeys.some(agent => current[agent].enabled) ? 'enabled' : 'disabled' };
-      } catch (error) { return { ...receipt, activations: Object.fromEntries(kind.activationKeys.map(agent => [agent, { path: receipt.activations[agent].path, enabled: false }])), status: 'conflict', error: error.message }; }
+        const publicActivations = receipt.kind === 'plugin'
+          ? { plugin: { ...receipt.activations.plugin, enabled: current.plugin.enabled } } : current;
+        return { ...receipt, ...kind.snapshotFields?.(receipt), activations: publicActivations, status: kind.activationKeys.some(agent => current[agent].enabled) ? 'enabled' : 'disabled' };
+      } catch (error) { return { ...receipt, activations: Object.fromEntries(kind.activationKeys.map(agent => [agent, { ...receipt.activations[agent], enabled: false }])), status: 'conflict', error: error.message }; }
     })) };
   }
 

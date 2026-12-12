@@ -151,8 +151,8 @@ test('approval installs the pinned plugin; lifecycle targets only its recorded r
   assert.equal(receipt.kind, 'plugin');
   assert.equal(receipt.version, commit);
   assert.equal(receipt.status, 'enabled');
-  const id = Object.keys(installed.plugins).find(id => id !== unrelated);
-  const market = id.split('@')[1];
+  const { pluginId: id, marketplace: market } = receipt.activations.plugin;
+  assert.ok(installed.plugins[id]);
   assert.equal(known[market].installLocation, receipt.storePath);
   assert.deepEqual((await installer.unmanaged()).items.filter(item => item.kind === 'plugin').map(item => item.name), [unrelated]);
   const change = action => installer.plan({ action, componentId: receipt.id });
