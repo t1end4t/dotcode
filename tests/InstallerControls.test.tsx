@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { InstallerControls, UpdateApproval, installationState, mergeInstallerReceipts, executeInstallerAction, type CliReceipt, type SkillReceipt } from '../frontend/src/installer';
+import { InstallerControls, ModelList, UpdateApproval, installationState, mergeInstallerReceipts, executeInstallerAction, type CliReceipt, type SkillReceipt } from '../frontend/src/installer';
 import { INITIAL_ITEMS } from '../frontend/src/data/items';
 
 test('AppImage Receipts show an unverified badge and a menu launcher switch', () => {
@@ -224,4 +224,26 @@ test('explicit installer actions execute only the returned plan ID and surface t
   ]);
   globalThis.fetch = async () => new Response(JSON.stringify({ code: 'CONFLICT', error: 'Foreign directory.' }), { status: 409 });
   await assert.rejects(executeInstallerAction({ action: 'uninstall', componentId: 'review' }), { code: 'CONFLICT', message: 'Foreign directory.' });
+});
+
+test('model actions require review and models render without services', async t => {
+  const previous = globalThis.fetch;
+  t.after(() => { globalThis.fetch = previous; });
+  const calls: unknown[] = [];
+  globalThis.fetch = async (url, options) => {
+    calls.push([url, JSON.parse(options?.body as string)]);
+    return Response.json({ id: 'model-plan', description: 'Review model change' });
+  };
+  for (const body of [{ action: 'attach-model', componentId: 'service', modelPath: '/models/a.gguf' }, { action: 'delete-model', modelPath: '/models/a.gguf' }]) {
+    const result = await executeInstallerAction(body);
+    assert.equal(result.approval?.id, 'model-plan');
+    assert.equal(result.approval?.action, body.action);
+  }
+  assert.equal(calls.length, 2);
+  assert.ok(calls.every(call => (call as string[])[0] === '/api/installer/plan'));
+  const html = renderToStaticMarkup(<ModelList models={[{ path: '/models/a.gguf', name: 'a.gguf', size: 42, quant: 'Q4', mmproj: { path: '/models/mmproj-a.gguf', name: 'mmproj-a.gguf', size: 7 } }]} services={[]} locked={false} onAction={() => {}} />);
+  assert.match(html, /a.gguf/);
+  assert.match(html, /Q4/);
+  assert.match(html, /mmproj/);
+  assert.match(html, /Delete a.gguf/);
 });
