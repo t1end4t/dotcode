@@ -1784,7 +1784,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     const { source } = cli.recipe;
     const name = service.unitName(cli);
     return { id: componentId(source, `service\n${cli.id}`), kind: 'service', name, version: '1', installedAt,
-      recipe: { backend: 'systemd', source, cliId: cli.id, args, ...(port !== undefined && { port }), ...(secretKeys?.length && { secretKeys: [...secretKeys] }) },
+      recipe: { backend: 'systemd', source, cliId: cli.id, args, ...(port !== undefined && { port }), ...(secretKeys !== undefined && { secretKeys: [...secretKeys] }) },
       command: [cli.activations.cli.path, ...args], activations: { unit: { path: service.unitPath(cli) } } };
   }
 
@@ -1806,7 +1806,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
         fail('INVALID_INPUT', 'Use literal CLI arguments and an optional TCP port from 1 to 65535.');
       }
       if (!validSecretKeys(secretKeys)) fail('INVALID_INPUT', 'Supply distinct environment variable names only, not secret values.');
-      receipt = serviceReceipt(receipt, { args, port, secretKeys });
+      receipt = serviceReceipt(receipt, { args, port, secretKeys: secretKeys ?? [] });
       availableId(receipts, receipt.id);
       if (receipts.some(item => item.kind === 'service' && item.name === receipt.name)) conflict(receipt.activations.unit.path);
     } else if (!['enable', 'disable', 'uninstall', 'start', 'stop', 'autostart'].includes(action) ||

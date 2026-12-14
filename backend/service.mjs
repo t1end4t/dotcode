@@ -62,9 +62,10 @@ export function createService({ home, run, optionalStat, checkParents, conflict,
 
   function unitText(receipt) {
     const file = secretFile(receipt);
+    const { secretKeys = [] } = receipt.recipe;
     let secrets = '';
+    let command = receipt.command;
     if (file) {
-      const { secretKeys } = receipt.recipe;
       // EnvironmentFile paths are unquoted and can be globs. Refuse paths systemd would interpret.
       if (!validServiceArgs([file]) || /[\\*?\[]/.test(file)) fail('INVALID_INPUT', 'Unsupported path for the service environment file.');
       // Check login starts too. Empty defaults prevent inheriting missing keys from the user manager.
@@ -73,9 +74,19 @@ export function createService({ home, run, optionalStat, checkParents, conflict,
         // Read the initial environment without expanding values or depending on shell-managed variables.
         `test "$(command -p grep -zcE '^(${secretKeys.join('|')})=.' /proc/$$/environ)" = ${secretKeys.length}`;
       secrets = `Environment=${secretKeys.map(key => `${key}=`).join(' ')}\nEnvironmentFile=${file.replaceAll('%', '%%')}\n` +
-        `ExecCondition=:/bin/sh -c ${quote(check)} ${quote(file)}\n`;
+        `ExecCondition=:${['/bin/sh', '-pc', check, file].map(quote).join(' ')}\n`;
     }
-    return `# managed-by: dotcode\n# component: ${receipt.id}\n[Unit]\nDescription=DotCode ${receipt.name}\n\n[Service]\n${secrets}ExecStart=:${receipt.command.map(quote).join(' ')}\n\n[Install]\nWantedBy=default.target\n`;
+    // Older Receipts had no secretKeys field and must still match the unit already on disk.
+    if (receipt.recipe.secretKeys !== undefined) {
+      // GNU env passes the retained variables without putting their values in argv.
+      const allowed = [...new Set(['HOME', 'PATH', 'USER', 'LOGNAME', 'SHELL', 'LANG', 'LC_ALL', 'XDG_RUNTIME_DIR', ...secretKeys])];
+      const filter = `BEGIN { RS = "\\0" } match($0,/^[A-Za-z_][A-Za-z_0-9]*=/) { key=substr($0,1,RLENGTH-1); ` +
+        `if (key !~ /^(${allowed.join('|')})$/) print "--unset=" key }`;
+      const launch = `unset IFS; set -f; drop=$(command -p awk '${filter}' /proc/$$/environ) || exit 1; ` +
+        `exec "$(command -p -v env)" $drop -- "$0" "$@"`;
+      command = ['/bin/sh', '-pc', launch, ...receipt.command];
+    }
+    return `# managed-by: dotcode\n# component: ${receipt.id}\n[Unit]\nDescription=DotCode ${receipt.name}\n\n[Service]\n${secrets}ExecStart=:${command.map(quote).join(' ')}\n\n[Install]\nWantedBy=default.target\n`;
   }
 
   async function secretInfo(file) {
@@ -230,12 +241,8 @@ export function createService({ home, run, optionalStat, checkParents, conflict,
       try { result.missingKeys = await missingKeys(receipt); }
       catch (error) { result.secretError = error.message; }
     }
-    // Services may log old or transformed secrets. Never import their journal into DotCode.
-    if (logs && result.secretFile) result.logsError = 'Journal output is hidden for services with secrets. View it locally with journalctl.';
-    else if (logs) try {
-      const { stdout } = await run('journalctl', ['--user', `--user-unit=${receipt.name}`, '--lines=50', '--no-pager', '--quiet', '--output=cat'], { timeout: 5000, maxBuffer: 1024 * 1024 });
-      result.logs = stdout ? stdout.replace(/\n$/, '').split('\n').slice(-50) : [];
-    } catch { result.logsError = 'Could not read the user service journal.'; }
+    // Services can print credentials even when no keys are declared. Keep raw journals local.
+    if (logs) result.logsError = 'Journal output is hidden in DotCode. View it locally with journalctl.';
     return result;
   }
 

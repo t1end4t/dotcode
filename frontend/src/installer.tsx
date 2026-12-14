@@ -54,7 +54,7 @@ type PluginReceipt = ReceiptFields & {
   recipe: { backend: 'plugin'; source: Source; marketplacePath?: string; agent?: 'codex' };
   activations: { plugin: Activation };
 };
-type ServiceStatus = { state: string; enabled?: boolean; autostart?: boolean; port?: number; listening?: boolean; logs?: string[]; logsError?: string; error?: string;
+type ServiceStatus = { state: string; enabled?: boolean; autostart?: boolean; port?: number; listening?: boolean; error?: string;
   secretFile?: string; missingKeys?: string[]; secretError?: string };
 type ServiceReceipt = Omit<ReceiptFields, 'storePath'> & {
   kind: 'service';
@@ -172,12 +172,11 @@ function NewService({ cli, locked, act }: { cli: CliReceipt; locked: boolean; ac
 function ServiceControls({ receipt, locked, act }: { receipt: ServiceReceipt; locked: boolean; act: (body: Record<string, unknown>) => Promise<void> }) {
   const [details, setDetails] = useState<ServiceStatus>();
   const [readError, setReadError] = useState('');
-  const [showLogs, setShowLogs] = useState(false);
   const [refresh, setRefresh] = useState(0);
   useEffect(() => {
     if (locked) return;
     const controller = new AbortController();
-    const url = `/api/installer/services/${receipt.id}${showLogs ? '?logs=1' : ''}`;
+    const url = `/api/installer/services/${receipt.id}`;
     const load = async () => {
       try {
         const response = await fetch(url, { signal: controller.signal });
@@ -194,7 +193,7 @@ function ServiceControls({ receipt, locked, act }: { receipt: ServiceReceipt; lo
     // ponytail: poll visible Cards; add streaming only if live journal output is needed.
     const timer = window.setInterval(() => { if (!document.hidden) void load(); }, 10000);
     return () => { controller.abort(); window.clearInterval(timer); };
-  }, [receipt.id, locked, showLogs, refresh]);
+  }, [receipt.id, locked, refresh]);
   const info = details ?? receipt.service;
   const enabled = info.enabled ?? receipt.activations.unit.enabled;
   const running = ['active', 'activating', 'reloading', 'refreshing'].includes(info.state);
@@ -220,11 +219,10 @@ function ServiceControls({ receipt, locked, act }: { receipt: ServiceReceipt; lo
     {info.secretFile && <p className="break-all text-xs">Secrets file: <code>{info.secretFile}</code></p>}
     {Boolean(info.missingKeys?.length) && <p role="status" className="break-words text-xs">Fill in before starting: <code>{info.missingKeys?.join(', ')}</code></p>}
     {(readError || error || info.secretError) && <p role="alert" className="text-xs text-(--ctp-red)">{readError || error || info.secretError}</p>}
-    <details className="text-xs" onToggle={event => setShowLogs(event.currentTarget.open)}>
-      <summary className="cursor-pointer">Recent logs (last 50 lines)</summary>
-      {showLogs && (info.logsError ? <p>{info.logsError}</p> : info.logs?.length ?
-        <pre tabIndex={0} className="mt-2 max-h-48 overflow-auto whitespace-pre-wrap wrap-anywhere rounded bg-(--ctp-base) p-2">{info.logs.join('\n')}</pre>
-        : <p>{error || readError ? 'Logs unavailable.' : info.logs ? 'No journal entries.' : 'Loading logs…'}</p>)}
+    <details className="text-xs">
+      <summary className="cursor-pointer">View recent logs locally</summary>
+      <p>Service logs may contain secrets, so DotCode does not load them.</p>
+      <code className="break-all">journalctl --user -u {receipt.name} -n 50</code>
     </details>
   </section>;
 }
