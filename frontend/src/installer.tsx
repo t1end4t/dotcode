@@ -58,7 +58,7 @@ type ServiceStatus = { state: string; enabled?: boolean; autostart?: boolean; po
   secretFile?: string; missingKeys?: string[]; secretError?: string };
 type ServiceReceipt = Omit<ReceiptFields, 'storePath'> & {
   kind: 'service';
-  recipe: { backend: 'systemd'; source: Source; cliId: string };
+  recipe: { backend: 'systemd'; source: Source; cliId: string; modelPath?: string };
   activations: { unit: Activation };
   service: ServiceStatus;
 };
@@ -93,7 +93,8 @@ export function installationState(item: ManageableItem) {
 
 type UpdatePlan = { id: string; action?: 'update' | 'rollback'; componentName: string; currentVersion: string; version: string; removedFiles?: string[] };
 type UninstallPlan = { id: string; action: 'uninstall'; description: string; dataPaths: string[] };
-type InstallerResult = { approval?: UpdatePlan | UninstallPlan; message?: string; warnings?: string[] };
+type ModelPlan = { id: string; action: 'attach-model' | 'delete-model'; description?: string; modelPath?: string; componentId?: string };
+type InstallerResult = { approval?: UpdatePlan | UninstallPlan | ModelPlan; message?: string; warnings?: string[] };
 
 async function postInstaller(route: string, value: Record<string, unknown>) {
   const response = await fetch(`/api/installer/${route}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(value) });
@@ -104,6 +105,7 @@ async function postInstaller(route: string, value: Record<string, unknown>) {
 
 export async function executeInstallerAction(body: Record<string, unknown>): Promise<InstallerResult> {
   const plan = await postInstaller('plan', body);
+  if (body.action === 'attach-model' || body.action === 'delete-model') return { approval: { ...plan, action: body.action, modelPath: body.modelPath, componentId: body.componentId } };
   if (body.action === 'update') return plan.componentName ? { approval: plan } : { message: 'Already up to date.' };
   if (body.action === 'rollback' && plan.removedFiles?.length || body.action === 'uninstall' && plan.dataPaths?.length) return { approval: plan };
   return postInstaller('execute', { planId: plan.id });
@@ -227,6 +229,67 @@ function ServiceControls({ receipt, locked, act }: { receipt: ServiceReceipt; lo
   </section>;
 }
 
+export type Model = { path: string; name: string; size: number; quant: string | null; mmproj: { path: string; name: string; size: number } | null };
+
+export function ModelList({ models, services, locked, onAction }: { models: Model[]; services: ServiceReceipt[]; locked: boolean; onAction: (body: Record<string, unknown>) => void }) {
+  return models.length ? <ul aria-label="Models">{models.map(model => {
+    const attached = services.filter(service => service.recipe.modelPath === model.path);
+    return <li key={model.path} className="mb-3 break-all">
+      <strong>{model.name}</strong> · {model.size.toLocaleString()} bytes{model.quant && ` · ${model.quant}`}{model.mmproj && ` · mmproj: ${model.mmproj.name} (${model.mmproj.size.toLocaleString()} bytes)`}<br /><code>{model.path}</code>
+      {attached.length > 0 && <p>Attached to {attached.map(service => service.name).join(', ')}. Replace the Model or remove the service before deleting.</p>}
+      <div className="flex flex-wrap gap-2 mt-2">
+        {services.filter(service => !attached.includes(service) && service.status !== 'conflict').map(service => <button key={service.id} type="button" className="rt-button" disabled={locked} onClick={() => onAction({ action: 'attach-model', componentId: service.id, modelPath: model.path })}>{service.recipe.modelPath ? 'Replace Model for' : 'Attach to'} {service.name}</button>)}
+        <button type="button" className="rt-button" disabled={locked || attached.length > 0} onClick={() => onAction({ action: 'delete-model', modelPath: model.path })}>Delete {model.name}</button>
+      </div>
+    </li>;
+  })}</ul> : <p>No models found.</p>;
+}
+
+export function Models({ items, onChanged }: { items: ManageableItem[]; onChanged: () => Promise<void> }) {
+  const [models, setModels] = useState<Model[]>();
+  const [error, setError] = useState('');
+  const [working, setWorking] = useState(false);
+  const [approval, setApproval] = useState<ModelPlan>();
+  const [refresh, setRefresh] = useState(0);
+  useEffect(() => {
+    const controller = new AbortController();
+    fetch('/api/installer/models', { signal: controller.signal }).then(async response => {
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || 'Could not load models.');
+      if (!controller.signal.aborted) { setModels(data.models); setError(''); }
+    }).catch(failure => { if (!controller.signal.aborted) setError(failure instanceof Error ? failure.message : 'Could not load models.'); });
+    return () => controller.abort();
+  }, [refresh]);
+  const services = items.flatMap(item => (item.installedComponents ?? []).filter((receipt): receipt is ServiceReceipt => receipt.kind === 'service'));
+  const action = async (body: Record<string, unknown>) => {
+    setWorking(true); setError('');
+    try {
+      const result = await executeInstallerAction(body);
+      if (result.approval && (result.approval.action === 'attach-model' || result.approval.action === 'delete-model')) setApproval(result.approval);
+    } catch (failure) { setError(failure instanceof Error ? failure.message : 'Installer request failed.'); }
+    finally { setWorking(false); }
+  };
+  const approve = async () => {
+    if (!approval) return;
+    setWorking(true); setError('');
+    try { await postInstaller('execute', { planId: approval.id }); setApproval(undefined); setRefresh(value => value + 1); await onChanged(); }
+    catch (failure) { setError(failure instanceof Error ? failure.message : 'Installer request failed.'); }
+    finally { setWorking(false); }
+  };
+  return <section className="unmanaged-inventory" aria-labelledby="models-heading">
+    <h2 id="models-heading">Models</h2>
+    {error && <p role="alert" className="library-error">{error}</p>}
+    {models ? <ModelList models={models} services={services} locked={working || Boolean(approval)} onAction={body => void action(body)} /> : !error && <p role="status">Loading models…</p>}
+    {approval && <section className="update-approval" aria-label="Review model action">
+      <strong>{approval.action === 'delete-model' ? 'Delete model' : 'Attach model'}</strong>
+      {approval.description && <p>{approval.description}</p>}<p><code className="break-all">{approval.modelPath}</code></p>
+      {approval.componentId && <p>Service: {services.find(service => service.id === approval.componentId)?.name ?? approval.componentId}</p>}
+      <div className="flex flex-wrap gap-2"><button type="button" className="rt-button rt-primary" disabled={working} onClick={() => void approve()}>Approve {approval.action === 'delete-model' ? 'deletion' : 'attachment'}</button>
+      <button type="button" className="rt-button" disabled={working} onClick={() => setApproval(undefined)}>Cancel</button></div>
+    </section>}
+  </section>;
+}
+
 export function InstallerControls({ item, onChanged, onInstall, installDisabled }: { item: ManageableItem; onChanged: () => Promise<void>; onInstall: (kind?: InstallKind) => void; installDisabled?: boolean }) {
   const [working, setWorking] = useState(false);
   const [error, setError] = useState('');
@@ -258,7 +321,7 @@ export function InstallerControls({ item, onChanged, onInstall, installDisabled 
     setApproval(undefined);
     try {
       const result = await operation();
-      if (result.approval) setApproval(result.approval);
+      if (result.approval && ('componentName' in result.approval || 'dataPaths' in result.approval)) setApproval(result.approval);
       else if (!result.message) await onChanged();
       setNotice([result.message, ...result.warnings ?? []].filter(Boolean).join(' '));
     } catch (failure) {

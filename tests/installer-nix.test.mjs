@@ -651,3 +651,65 @@ test('failed builds preserve a foreign symlink substituted for the expected out-
   assert.equal(await readlink(target), home);
   assert.deepEqual((await installer.snapshot()).receipts, []);
 });
+
+test('local models can be attached by approval and referenced files cannot be deleted', async t => {
+  const { installer, install, home } = await fixture(t, { serviceCommand: userManager() });
+  const models = path.join(home, 'LOCAL-AI-MODELS');
+  await mkdir(models, { recursive: true });
+  const model = path.join(models, 'example-Q4_K_M.gguf');
+  await writeFile(model, 'weights');
+  const projector = path.join(models, 'mmproj-example-F16.gguf');
+  await writeFile(projector, 'projector');
+  await writeFile(path.join(models, 'mmproj-other.gguf'), 'another projector');
+  await writeFile(path.join(models, 'plain-Q8_0.gguf'), 'other weights');
+  const listed = await installer.listModels();
+  assert.equal(listed.models.length, 2);
+  assert.equal(listed.models[0].path, model);
+  assert.equal(listed.models[0].size, 7);
+  assert.equal(listed.models[0].quant, 'Q4_K_M');
+  assert.equal(listed.models[0].mmproj.path, projector);
+  assert.equal(listed.models[1].mmproj, null);
+  await install();
+  const [cli] = (await installer.snapshot()).receipts;
+  await act(installer, { action: 'create-service', componentId: cli.id, args: ['serve'] });
+  const service = (await installer.snapshot()).receipts.find(item => item.kind === 'service');
+  const proposal = await installer.plan({ action: 'attach-model', componentId: service.id, modelPath: model });
+  assert.match(proposal.description, /example-Q4_K_M/);
+  assert.match(proposal.description, /mmproj-example-F16/);
+  assert.deepEqual((await installer.snapshot()).receipts.find(item => item.id === service.id), service);
+  await installer.execute(proposal.id);
+  const attached = (await installer.snapshot()).receipts.find(item => item.kind === 'service');
+  assert.deepEqual(attached.command.slice(1), ['serve', '--model', model, '--mmproj', projector]);
+  assert.equal(await readFile(model, 'utf8'), 'weights');
+  await writeFile(path.join(models, 'mmproj-example-Q4_K_M.gguf'), 'new exact match');
+  await assert.rejects(installer.plan({ action: 'delete-model', modelPath: model }), { code: 'CONFLICT' });
+  await assert.rejects(installer.plan({ action: 'delete-model', modelPath: projector }), { code: 'CONFLICT' });
+  await act(installer, { action: 'uninstall', componentId: service.id });
+  const deletion = await installer.plan({ action: 'delete-model', modelPath: model });
+  await writeFile(model, 'changed weights');
+  await assert.rejects(installer.execute(deletion.id), { code: 'CONFLICT' });
+  await act(installer, { action: 'delete-model', modelPath: model });
+  await assert.rejects(stat(model), { code: 'ENOENT' });
+});
+
+
+test('model attachment preserves running and disabled service states and rejects changed files', async t => {
+  const { installer, install, home } = await fixture(t, { serviceCommand: userManager(), executable: '#!/bin/sh\nfor arg do last=$arg; done\nprintf "%s\\n" "$last"\n' });
+  const dir = path.join(home, 'LOCAL-AI-MODELS');
+  await mkdir(dir, { recursive: true });
+  const model = path.join(dir, 'model-Q8_0.gguf');
+  await writeFile(model, 'first');
+  await install();
+  const [cli] = (await installer.snapshot()).receipts;
+  await act(installer, { action: 'create-service', componentId: cli.id, args: ['serve'] });
+  const service = (await installer.snapshot()).receipts.find(item => item.kind === 'service');
+  await act(installer, { action: 'start', componentId: service.id });
+  const stale = await installer.plan({ action: 'attach-model', componentId: service.id, modelPath: model });
+  await writeFile(model, 'second');
+  await assert.rejects(installer.execute(stale.id), { code: 'CONFLICT' });
+  await act(installer, { action: 'attach-model', componentId: service.id, modelPath: model });
+  assert.equal((await installer.serviceStatus(service.id)).state, 'active');
+  await act(installer, { action: 'disable', componentId: service.id });
+  await act(installer, { action: 'attach-model', componentId: service.id, modelPath: model });
+  assert.equal((await installer.serviceStatus(service.id)).enabled, false);
+});

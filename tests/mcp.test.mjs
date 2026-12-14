@@ -85,7 +85,7 @@ test('MCP answers read-only questions only with the owner-only bearer token', as
   assert.equal((await call(1, 'initialize', initialize.params)).protocolVersion, '2025-06-18');
   assert.equal((await post(base, auth, { jsonrpc: '2.0', method: 'notifications/initialized' })).status, 202);
   const tools = (await call(2, 'tools/list')).tools;
-  assert.deepEqual(tools.map(tool => tool.name), ['search', 'repo_info', 'detect', 'list_components', 'list_unmanaged', 'service_status', 'plan', 'plan_status']);
+  assert.deepEqual(tools.map(tool => tool.name), ['search', 'repo_info', 'detect', 'list_components', 'list_models', 'list_unmanaged', 'service_status', 'plan', 'plan_status']);
   assert.ok(tools.every(tool => tool.annotations.readOnlyHint === (tool.name !== 'plan')));
 
   const tool = async (name, args) => {
@@ -101,6 +101,9 @@ test('MCP answers read-only questions only with the owner-only bearer token', as
   assert.equal(info.card.id, 'Example--Tool', 'matches the Card even when another Card has an owner githubRepo() rejects');
   assert.deepEqual((await tool('detect', { githubUrl: 'https://github.com/example/tool' })).version, commit);
   assert.deepEqual(await tool('list_components', {}), { receipts: [] });
+  const models = await tool('list_models', {});
+  assert.deepEqual(models, { models: [] });
+  assert.deepEqual(await (await fetch(`http://127.0.0.1:${port}/api/installer/models`)).json(), models);
   const unmanaged = { items: [{ kind: 'app', name: 'Old Tool', path: '/fixture/old-tool' }], warnings: [] };
   assert.deepEqual(await tool('list_unmanaged', {}), unmanaged);
   assert.deepEqual(await (await fetch(`http://127.0.0.1:${port}/api/installer/unmanaged`)).json(), unmanaged);

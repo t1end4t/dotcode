@@ -402,8 +402,9 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
 
   async function plan(body, detection, origin = 'ui', pinDetection = false, signal, scopedGithubUrl) {
     signal?.throwIfAborted();
-    if (!body || !['install', 'enable', 'disable', 'uninstall', 'repair', ...versionActions, ...serviceActions].includes(body.action)) throw new InstallerError('INVALID_INPUT', 'Invalid installer action.');
+    if (!body || !['install', 'enable', 'disable', 'uninstall', 'repair', ...versionActions, ...serviceActions, 'delete-model'].includes(body.action)) throw new InstallerError('INVALID_INPUT', 'Invalid installer action.');
     const { action, githubUrl, subpath, subpaths, recipe, ref, agent } = body;
+    if (action === 'delete-model') return planDeleteModel(body, origin);
     const installing = action === 'install';
     let selections = [body];
     if (origin === 'mcp' && installing) {
@@ -470,9 +471,9 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
       entries.push({ receipt, activationKey, current, ...versionPlan });
     }
     signal?.throwIfAborted();
-    const components = entries.map(({ receipt, candidate, autostart }) => ({ componentId: receipt.id, version: candidate?.version ?? receipt.version,
+    const components = entries.map(({ receipt, candidate, autostart, updated }) => ({ componentId: receipt.id, version: candidate?.version ?? receipt.version,
       ...(receipt.recipe.variant && { variant: { name: receipt.recipe.variant, asset: receipt.recipe.source.asset } }),
-      description: receipt.kind === 'service' ? describeService(action, receipt, autostart)
+      description: receipt.kind === 'service' ? action === 'attach-model' ? `Attach model ${updated.recipe.modelPath} to ${receipt.name}. Command: ${JSON.stringify(updated.command)}. The service is stopped and restarted if running.` : describeService(action, receipt, autostart)
         : action === 'repair' ? `Restore the menu launcher for ${receipt.name} ${receipt.version} at ${receipt.activations.launcher.path}. Reuse the installed AppImage without downloading it.`
           : installing && (receipt.recipe.variant || origin === 'mcp' || ['desktop-app', 'mcp', 'subagent', 'plugin'].includes(receipt.kind)) ? describeInstall(receipt) : `${action} ${receipt.name}` }));
     const id = randomUUID();
@@ -576,6 +577,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     const { entries, public: { action } } = approved;
     const saved = await state();
     if (saved.raw !== approved.raw) throw new InstallerError('CONFLICT', 'Receipts changed. Create a new plan.');
+    if (action === 'delete-model') return deleteModel(entries[0], saved.receipts);
     if (entries[0].receipt.kind === 'service') return applyService(entries[0], action, saved.receipts, removeData);
     for (const { receipt, current } of entries) {
       const kind = kinds.get(receipt.kind);
@@ -1770,7 +1772,64 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     ownsActivation: async () => false, // A whole config file is never an owned path.
   };
 
-  const serviceActions = ['create-service', 'start', 'stop', 'autostart'];
+  const modelsRoot = path.resolve(env.DOTCODE_MODELS || path.join(home, 'LOCAL-AI-MODELS'));
+  const isProjector = name => /^mmproj-/i.test(name);
+  const quantSuffix = /[-_.]((?:I?Q\d+(?:_[A-Z0-9]+)*|BF16|F16|F32))(?=\.gguf$)/i;
+  const pairingKey = file => file.replace(quantSuffix, '').toLowerCase();
+  async function listModels() {
+    const models = [];
+    await checkParents(path.join(modelsRoot, '_'));
+    async function walk(dir) {
+      const entries = await readdir(dir, { withFileTypes: true }).catch(error => { if (error.code === 'ENOENT') return []; throw error; });
+      const weights = [], projectors = [];
+      for (const entry of entries) {
+        const target = path.join(dir, entry.name);
+        if (entry.isDirectory()) await walk(target);
+        else if (entry.isFile() && /\.gguf$/i.test(entry.name)) {
+          const info = await optionalStat(target);
+          if (info?.isFile()) (isProjector(entry.name) ? projectors : weights).push({ path: target, name: entry.name, size: info.size });
+        }
+      }
+      // ponytail: pair by filename in the same directory; leave ambiguous pairs unset.
+      for (const item of weights) {
+        const exact = projectors.find(other => other.name.slice(7) === item.name);
+        const pairs = projectors.filter(other => pairingKey(other.name.slice(7)) === pairingKey(item.name));
+        models.push({ ...item, quant: item.name.match(quantSuffix)?.[1] ?? null, mmproj: exact ?? (pairs.length === 1 ? pairs[0] : null) });
+      }
+    }
+    await walk(modelsRoot);
+    return { models: models.sort((a, b) => a.path.localeCompare(b.path)) };
+  }
+  const validModelPath = target => validServiceArgs([target]) && path.isAbsolute(target) && path.normalize(target) === target && /\.gguf$/i.test(target);
+  async function modelFile(target) {
+    if (!validModelPath(target) || !contains(modelsRoot, target)) fail('INVALID_INPUT', 'Choose a local GGUF model.');
+    await checkParents(target);
+    const info = await optionalStat(target);
+    if (!info?.isFile()) fail('INVALID_INPUT', 'Choose an existing regular GGUF model.');
+    return { dev: info.dev, ino: info.ino, size: info.size, mtimeMs: info.mtimeMs, ctimeMs: info.ctimeMs };
+  }
+  function checkModelReferences(target, receipts) {
+    if (receipts.some(({ kind, recipe }) => kind === 'service' && (recipe.modelPath === target || recipe.mmprojPath === target))) {
+      fail('CONFLICT', 'Model file is referenced by a service.');
+    }
+  }
+  async function planDeleteModel(body, origin) {
+    const saved = await state();
+    const identity = await modelFile(body.modelPath);
+    checkModelReferences(body.modelPath, saved.receipts);
+    const id = randomUUID();
+    const proposal = { id, link: `/#plan-${id}`, source: origin, status: 'pending', action: 'delete-model', description: `Delete model file ${body.modelPath}.`, expiresAt: now() + planLifetime[origin] };
+    plans.set(id, { public: proposal, entries: [{ modelPath: body.modelPath, identity }], raw: saved.raw });
+    return planStatus(id);
+  }
+  async function deleteModel(entry, receipts) {
+    checkModelReferences(entry.modelPath, receipts);
+    if (!isDeepStrictEqual(await modelFile(entry.modelPath), entry.identity)) fail('CONFLICT', 'Model changed. Create a new plan.');
+    await unlink(entry.modelPath);
+    return { ok: true };
+  }
+
+  const serviceActions = ['create-service', 'start', 'stop', 'autostart', 'attach-model'];
   const fail = (code, message) => { throw new InstallerError(code, message); };
   const service = createService({ home, run, optionalStat, checkParents, conflict, fail });
   const serviceDependents = (cli, receipts) => receipts.filter(item => item.kind === 'service' && item.recipe.cliId === cli.id);
@@ -1780,12 +1839,15 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     if (dependents.length) fail('CONFLICT', `Remove ${dependents.map(item => item.name).join(', ')} before you ${action} CLI ${receipt.name}.`);
   }
 
-  function serviceReceipt(cli, { args, port, secretKeys }, installedAt = new Date(now()).toISOString()) {
+  function serviceReceipt(cli, { args, port, secretKeys, modelPath, mmprojPath }, installedAt = new Date(now()).toISOString()) {
     const { source } = cli.recipe;
     const name = service.unitName(cli);
+    // ponytail: llama.cpp flags; add per-runtime arguments when supporting another runtime.
     return { id: componentId(source, `service\n${cli.id}`), kind: 'service', name, version: '1', installedAt,
-      recipe: { backend: 'systemd', source, cliId: cli.id, args, ...(port !== undefined && { port }), ...(secretKeys !== undefined && { secretKeys: [...secretKeys] }) },
-      command: [cli.activations.cli.path, ...args], activations: { unit: { path: service.unitPath(cli) } } };
+      recipe: { backend: 'systemd', source, cliId: cli.id, args, ...(port !== undefined && { port }), ...(secretKeys !== undefined && { secretKeys: [...secretKeys] }),
+        ...(modelPath !== undefined && { modelPath }), ...(mmprojPath !== undefined && { mmprojPath }) },
+      command: [cli.activations.cli.path, ...args, ...(modelPath ? ['--model', modelPath] : []), ...(mmprojPath ? ['--mmproj', mmprojPath] : [])],
+      activations: { unit: { path: service.unitPath(cli) } } };
   }
 
   async function checkServiceCli(receipt, receipts) {
@@ -1794,7 +1856,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     if (!(await activations(dependency, cli)).cli.enabled) fail('CONFLICT', `Enable CLI ${dependency.name} before using its service.`);
   }
 
-  async function planService({ action, componentId, args, port, autostart, secretKeys }, receipts, scopedGithubUrl, origin) {
+  async function planService({ action, componentId, args, port, autostart, secretKeys, modelPath }, receipts, scopedGithubUrl, origin) {
     let receipt = receipts.find(item => item.id === componentId);
     if (scopedGithubUrl && (!receipt || githubKey(receipt.recipe.source.githubUrl) !== githubKey(scopedGithubUrl))) {
       fail('INVALID_INPUT', 'Choose a Component from the selected Card.');
@@ -1809,15 +1871,26 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
       receipt = serviceReceipt(receipt, { args, port, secretKeys: secretKeys ?? [] });
       availableId(receipts, receipt.id);
       if (receipts.some(item => item.kind === 'service' && item.name === receipt.name)) conflict(receipt.activations.unit.path);
-    } else if (!['enable', 'disable', 'uninstall', 'start', 'stop', 'autostart'].includes(action) ||
+    } else if (!['enable', 'disable', 'uninstall', 'start', 'stop', 'autostart', 'attach-model'].includes(action) ||
         action === 'autostart' && typeof autostart !== 'boolean') fail('INVALID_INPUT', 'Choose a valid service operation.');
     if (creating || ['enable', 'start', 'autostart'].includes(action)) await checkServiceCli(receipt, receipts);
     const current = await service.inspect(receipt, creating);
     if (['start', 'autostart'].includes(action) && !current.enabled) fail('CONFLICT', 'Enable the service unit first.');
+    let updated, modelFiles;
+    if (action === 'attach-model') {
+      const identity = await modelFile(modelPath);
+      const model = (await listModels()).models.find(item => item.path === modelPath);
+      if (!model) fail('INVALID_INPUT', 'Choose a model from the inventory.');
+      const mmprojPath = model.mmproj?.path;
+      modelFiles = [{ path: modelPath, identity }];
+      if (mmprojPath) modelFiles.push({ path: mmprojPath, identity: await modelFile(mmprojPath) });
+      const cli = receipts.find(item => item.id === receipt.recipe.cliId);
+      updated = serviceReceipt(cli, { ...receipt.recipe, modelPath, mmprojPath }, receipt.installedAt);
+    }
     const file = action === 'uninstall' && origin === 'ui' && service.secretFile(receipt);
     const info = file && await service.secretInfo(file).catch(() => null); // An unsafe file is never offered for deletion.
     const dataFile = info ? { path: file, dev: info.dev, ino: info.ino, ctimeMs: info.ctimeMs } : undefined;
-    return { receipt, current, autostart, dataFile };
+    return { receipt, current, autostart, dataFile, updated, modelFiles };
   }
 
   function describeService(action, receipt, autostart) {
@@ -1829,12 +1902,32 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     return `${action === 'start' ? 'Start' : 'Stop'} ${receipt.name}.`;
   }
 
-  async function applyService({ receipt, current, autostart, dataFile }, action, receipts, removeData) {
+  async function applyService({ receipt, current, autostart, dataFile, updated, modelFiles }, action, receipts, removeData) {
     const creating = action === 'create-service';
     const latest = await service.inspect(receipt, creating);
     if (latest.enabled !== current.enabled || latest.autostart !== current.autostart) fail('CONFLICT', 'Service Activation changed. Create a new plan.');
     if (creating || ['enable', 'start', 'autostart'].includes(action)) await checkServiceCli(receipt, receipts);
-    if (creating || action === 'enable' && !latest.enabled) {
+    if (action === 'attach-model') {
+      if (latest.state !== current.state) fail('CONFLICT', 'Service state changed. Create a new plan.');
+      for (const file of modelFiles) {
+        if (!isDeepStrictEqual(await modelFile(file.path), file.identity)) fail('CONFLICT', 'Model changed. Create a new plan.');
+      }
+      if (latest.enabled) await checkServiceCli(receipt, receipts);
+      if (latest.enabled) await service.disable(receipt, latest);
+      try {
+        if (latest.enabled) await service.enable(updated, latest.autostart, { createSecrets: false });
+        if (runningService(latest.state)) await service.start(updated);
+        await save(receipts.map(item => item.id === receipt.id ? updated : item));
+      } catch (error) {
+        if (latest.enabled) {
+          const currentUpdated = await service.inspect(updated);
+          if (currentUpdated.enabled) await service.disable(updated, currentUpdated);
+          await service.enable(receipt, latest.autostart, { createSecrets: false });
+          if (runningService(latest.state)) await service.start(receipt);
+        }
+        throw error;
+      }
+    } else if (creating || action === 'enable' && !latest.enabled) {
       await service.enable(receipt);
       if (creating) try { await save([...receipts, receipt]); }
       catch (error) { await service.disable(receipt, await service.inspect(receipt)); throw error; }
@@ -1873,11 +1966,14 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
   const kinds = new Map([['skill', skill], ['subagent', subagent], ['plugin', plugin], ['cli', cli], ['desktop-app', appImage], ['mcp', mcp], ['service', {
     activationKeys: ['unit'], ownsActivation: service.ownsActivation,
     validReceipt(receipt, _value, ids) {
-      return !ids.has(receipt.id) && validServiceArgs(receipt.recipe.args) && validServicePort(receipt.recipe.port) && validSecretKeys(receipt.recipe.secretKeys) &&
+      const { args, port, secretKeys, modelPath, mmprojPath } = receipt.recipe;
+      return !ids.has(receipt.id) && validServiceArgs(args) && validServicePort(port) && validSecretKeys(secretKeys) &&
+        (modelPath === undefined || validModelPath(modelPath) && !isProjector(path.basename(modelPath))) &&
+        (mmprojPath === undefined || modelPath !== undefined && validModelPath(mmprojPath) && isProjector(path.basename(mmprojPath)) && path.dirname(mmprojPath) === path.dirname(modelPath)) &&
         Array.isArray(receipt.command) && validServiceArgs(receipt.command.slice(0, 1)) && typeof receipt.installedAt === 'string';
     },
   }]]);
-  return { snapshot, plan, planStatus, listPlans, reject, execute, retryCleanup, serviceStatus, unmanaged, inventory, info: github.info, detect,
+  return { listModels, snapshot, plan, planStatus, listPlans, reject, execute, retryCleanup, serviceStatus, unmanaged, inventory, info: github.info, detect,
     search: async query => {
       const { results, warning } = await github.search(query);
       return { results: await Promise.all(results.map(card => withNixpkgsCli(card))), warning };

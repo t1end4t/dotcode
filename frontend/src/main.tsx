@@ -5,7 +5,7 @@ import { createRoot } from "react-dom/client";
 import { ArrowRight, ArrowUpRight, BookOpen, Check, ChevronDown, Download, Github, Library, MessageSquare, Monitor, PanelRightClose, PanelRightOpen, Plus, Search, Star, Loader2, Terminal, X, Zap } from "lucide-react";
 import "./index.css";
 import { readApiJson, useCatalog } from "./useCatalog";
-import { InstallerControls, displayVersion, installationState, primaryReceipt, type InstallKind } from "./installer";
+import { InstallerControls, Models, displayVersion, installationState, primaryReceipt, type InstallKind } from "./installer";
 import { AttachRepoButton, GitHubSearch, RepoDropTarget, repoDrag, repoDrop, repoKey } from "./components/GitHubSearch";
 import { attachToChat, chatScope, updateChatScope } from "./chatScope";
 import type { ManageableItem } from "./data/items";
@@ -384,6 +384,7 @@ function Prototype({ catalog }: { catalog?: ReturnType<typeof useCatalog> }) {
           <div className="card-installation"><span className={`status ${card.state}`}><span className="status-dot" />{card.referenceBadge ? "Not installable" : stateLabels[card.state]}</span><span className="version">{card.state !== "available" ? <><code>{card.version}</code><span>{card.backend}</span></> : card.language || "Details unavailable"}</span></div>
           <footer className="card-actions"><AttachRepoButton repo={card.repo} onClick={() => attachRepo(url)} />{!card.referenceBadge && <div>{card.source && catalog ? <InstallerControls item={card.source} onChanged={catalog.refreshCatalog} onInstall={kind => startInstall(card, kind)} installDisabled={chatPending} /> : card.state === "available" ? <button className="button install-button" disabled={card.backend === "—"} title={card.backend === "—" ? "Installation details are unavailable in this prototype" : undefined} aria-label={`Install ${card.name}`} onClick={() => act(card, "install")}><Download size={14} />Install</button> : <><button className="text-button uninstall-button" aria-label={`Uninstall ${card.name}`} onClick={event => requestUninstall(card, event.currentTarget)}>Uninstall</button><button className="enable-switch" role="switch" aria-checked={card.state === "enabled"} aria-label={`Enable ${card.name}`} onClick={() => act(card, card.state === "enabled" ? "disable" : "enable")}><span className="sr-only">{card.state === "enabled" ? "Enabled" : "Disabled"}</span><span className="switch-track"><span /></span></button></>}</div>}</footer>
         </article>; })}</div> : <div className="empty"><Search size={24} /><h2>{cards.length ? "No matching repositories" : "Your Library is empty"}</h2><p>{cards.length ? "Try another search or clear your filters." : "Use Add repository to search GitHub and save your first Card."}</p>{cards.length > 0 && <button className="button" onClick={() => { setQuery(""); setKind("all"); setStatus("all"); }}>Clear filters</button>}</div>}
+        {catalog && <Models items={catalog.items} onChanged={catalog.refreshCatalog} />}
         {catalog && <section className="unmanaged-inventory pending-plans" aria-labelledby="plans-heading">
           <h2 id="plans-heading" ref={plansHeading} tabIndex={-1}>Pending Plans</h2>
           <p>Proposed by the Assistant or another MCP client. Nothing changes until you approve.</p>

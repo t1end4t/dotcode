@@ -259,8 +259,8 @@ export function attachApi(app, {
   const mcpPlan = ({ id, link, ...plan }, req) => ({ planId: id, ...plan, link: (localOrigin(req) || '') + link });
   // Opt in by name on both sides of MCP so the Assistant bearer cannot reach other tools.
   let assistant;
-  const readTools = ['search', 'repo_info', 'detect', 'list_components', 'service_status'];
-  const serviceActions = ['create-service', 'start', 'stop', 'enable', 'disable', 'autostart', 'uninstall'];
+  const readTools = ['search', 'repo_info', 'detect', 'list_components', 'list_models', 'service_status'];
+  const serviceActions = ['create-service', 'start', 'stop', 'enable', 'disable', 'autostart', 'uninstall', 'attach-model'];
   attachMcp(app, { isLocal: isLocalRequest, token, assistant: () => assistant, tools: [
     { name: 'search', description: 'Search GitHub repositories (or inspect one URL / owner/repo) with Detector badges, like DotCode Search.',
       inputSchema: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] },
@@ -286,6 +286,9 @@ export function attachApi(app, {
     { name: 'list_components', description: 'List installed Components from their Receipts with current Activation status.',
       inputSchema: { type: 'object', properties: {} },
       call: whenIdle(() => installer.snapshot()) },
+    { name: 'list_models', description: 'List local GGUF Models with size, quantization and paired mmproj files.',
+      inputSchema: { type: 'object', properties: {} },
+      call: whenIdle(() => installer.listModels()) },
     { name: 'list_unmanaged', description: 'List Unmanaged CLIs, skills, subagents, plugins, user units and older apps with name and port conflict warnings. Display only.',
       inputSchema: { type: 'object', properties: {} },
       call: whenIdle(() => installer.unmanaged()) },
@@ -301,6 +304,7 @@ export function attachApi(app, {
         secretKeys: { type: 'array', maxItems: 64, uniqueItems: true, items: { type: 'string', pattern: '^[A-Za-z_][A-Za-z0-9_]{0,127}$' },
           description: 'Optional required environment variable names for create-service. Never pass values.' },
         autostart: { type: 'boolean', description: 'Required for the autostart action; enable or disable login autostart.' },
+        modelPath: { type: 'string', description: 'Model path returned by list_models for attach-model.' },
         subpath: { type: 'string', description: 'Legacy single-skill selection. Omit if using subpaths or recipe.' },
         subpaths: { type: 'array', minItems: 1, maxItems: 20, uniqueItems: true, items: { type: 'string' },
           description: 'Selected skill directories from Detector skillPaths. Use an empty string entry for a root skill.' },
@@ -310,7 +314,7 @@ export function attachApi(app, {
       call: exclusive(async (args, scope, req) => {
         const { action, githubUrl, recipe } = args;
         if (action === 'repair' || serviceActions.includes(action)) {
-          const fields = ['action', 'componentId', ...(action === 'create-service' ? ['args', 'port', 'secretKeys'] : action === 'autostart' ? ['autostart'] : [])];
+          const fields = ['action', 'componentId', ...(action === 'create-service' ? ['args', 'port', 'secretKeys'] : action === 'autostart' ? ['autostart'] : action === 'attach-model' ? ['modelPath'] : [])];
           if (Object.keys(args).some(key => !fields.includes(key))) throw new InstallerError('INVALID_INPUT', 'Only supply fields for the selected operation.');
           const proposal = await installer.plan(args, undefined, 'mcp', false, scope?.signal, scope?.card?.githubUrl);
           scope?.planIds.add(proposal.id);
@@ -428,6 +432,10 @@ export function attachApi(app, {
   });
   app.get('/api/installer', async (_req, res) => {
     try { res.json(await installer.snapshot()); }
+    catch (error) { installerFailure(res, error); }
+  });
+  app.get('/api/installer/models', async (_req, res) => {
+    try { res.json(await installer.listModels()); }
     catch (error) { installerFailure(res, error); }
   });
   app.get('/api/installer/services/:id', async (req, res) => {

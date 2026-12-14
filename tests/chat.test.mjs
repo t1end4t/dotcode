@@ -82,27 +82,36 @@ test('chat requires the owner-only pairing token before starting Codex', async t
   assert.ok(result.tools.some(tool => tool.name === 'list_unmanaged'));
 });
 
-test('ordinary chat reads service status without journal output and only proposes service changes', async t => {
+test('ordinary chat lists the same Models as the UI and proposes attachment without changing the service', async t => {
   const home = await mkdtemp(path.join(tmpdir(), 'dotcode-service-chat-'));
   t.after(() => rm(home, { recursive: true, force: true }));
   const output = path.join(home, 'nix-store/tool');
+  const modelDirectory = path.join(home, 'models');
+  const model = { path: path.join(modelDirectory, 'vision-Q4_K_M.gguf'), name: 'vision-Q4_K_M.gguf', size: 7, quant: 'Q4_K_M',
+    mmproj: { path: path.join(modelDirectory, 'mmproj-vision-F16.gguf'), name: 'mmproj-vision-F16.gguf', size: 9 } };
+  await mkdir(modelDirectory);
+  await writeFile(model.path, 'weights');
+  await writeFile(model.mmproj.path, 'projector');
   let service, proposal, starts = 0;
   const send = (route, body, token) => fetch(`${origin}/api/installer/${route}`, { method: 'POST',
     headers: { 'content-type': 'application/json', ...(token && { authorization: `Bearer ${token}` }) }, body: JSON.stringify(body) });
   const { origin, directory, post, assistantToken } = await serve(t, ({ config, env }) => ({ startThread: () => ({ run: async () => {
     const token = env.DOTCODE_MCP_TOKEN;
     const { url, enabled_tools } = config.mcp_servers.dotcode;
-    assert.ok(enabled_tools.includes('service_status') && enabled_tools.includes('plan'));
+    assert.ok(enabled_tools.includes('service_status') && enabled_tools.includes('list_models') && enabled_tools.includes('plan'));
     const call = async (name, args) => (await (await fetch(url, { method: 'POST',
       headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }) })).json());
     const value = result => JSON.parse(result.result.content[0].text);
+    const models = value(await call('list_models', {}));
+    assert.deepEqual(models, { models: [model] });
+    assert.deepEqual(await (await fetch(`${origin}/api/installer/models`)).json(), models);
     const status = value(await call('service_status', { componentId: service.id }));
     assert.equal(status.state, 'inactive');
     assert.equal(status.autostart, true);
     assert.ok(!('logs' in status));
     assert.equal(value(await call('plan', { action: 'install', githubUrl, subpath: '' })).code, 'INVALID_INPUT');
-    proposal = value(await call('plan', { action: 'start', componentId: service.id }));
+    proposal = value(await call('plan', { action: 'attach-model', componentId: service.id, modelPath: model.path }));
     assert.equal(proposal.status, 'pending');
     assert.equal((await call('approve', { planId: proposal.planId })).error.code, -32602);
     assert.equal((await send('approve', { planId: proposal.planId }, token)).status, 401);
@@ -110,7 +119,7 @@ test('ordinary chat reads service status without journal output and only propose
     assert.equal(starts, 0);
     return { finalResponse: 'Review the service Plan.' };
   } }) }), '127.0.0.1', {
-    home, nixRoots: [path.dirname(output)],
+    home, env: { DOTCODE_MODELS: modelDirectory }, nixRoots: [path.dirname(output)],
     fetchRemote: async url => Response.json(url.includes('/commits/') ? { sha: 'e'.repeat(40) } :
       { tree: [{ path: 'flake.nix', type: 'blob', mode: '100644' }] }),
     run: async (program, args) => {
@@ -146,11 +155,14 @@ test('ordinary chat reads service status without journal output and only propose
   const [cli] = await receipts();
   await act({ action: 'create-service', componentId: cli.id, args: [] });
   service = (await receipts()).find(item => item.kind === 'service');
-  const response = await post({ message: 'Start the service.' });
+  const response = await post({ message: 'Attach the vision Model to the service.' });
   assert.equal(response.status, 200);
   assert.equal((await response.json()).plans[0].id, proposal.planId);
+  const currentService = async () => (await receipts()).find(item => item.id === service.id);
+  assert.deepEqual(await currentService(), service);
   assert.equal((await send('approve', { planId: proposal.planId }, await assistantToken())).status, 200);
-  assert.equal(starts, 1);
+  assert.deepEqual((await currentService()).command.slice(1), ['--model', model.path, '--mmproj', model.mmproj.path]);
+  assert.equal(starts, 0);
 });
 
 test('Card Install hands fresh server-owned context to Codex and only proposes a skill Plan', async t => {
