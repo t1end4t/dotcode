@@ -3,7 +3,7 @@ import { ArrowDownToLine, ArrowRight, Box, Check, ChevronDown, Cpu, FileCode2, H
 import { workspaceDrag, type WorkspaceAttachment } from '../workspaceAttachment';
 
 type Attach = (item: WorkspaceAttachment) => void;
-function AttachReference({ item, onAttach }: { item: WorkspaceAttachment; onAttach: Attach }) {
+export function AttachReference({ item, onAttach }: { item: WorkspaceAttachment; onAttach: Attach }) {
   return <button type="button" className="text-button reference-attach" aria-label={`Attach ${item.label} to chat`} onClick={() => onAttach(item)}><Paperclip size={14} aria-hidden="true" />Attach to chat</button>;
 }
 
@@ -32,9 +32,11 @@ export const sampleServices: PreviewService[] = [
 ];
 export function PreviewServices({ clis, services, setServices, onAttach }: { clis: string[]; services: PreviewService[]; setServices: React.Dispatch<React.SetStateAction<PreviewService[]>>; onAttach: Attach }) {
   const dialog = useRef<HTMLDialogElement>(null);
+  const removalDialog = useRef<HTMLDialogElement>(null);
   const latestError = useRef<HTMLLIElement>(null);
   const [configuring, setConfiguring] = useState(false);
   const [logService, setLogService] = useState<PreviewService>();
+  const [removeService, setRemoveService] = useState<string>();
   const [error, setError] = useState('');
   const available = clis.filter(cli => !services.some(service => service.cli === cli));
   useLayoutEffect(() => { if (logService?.failed) latestError.current?.scrollIntoView({ block: 'nearest' }); }, [logService]);
@@ -51,7 +53,7 @@ export function PreviewServices({ clis, services, setServices, onAttach }: { cli
         {service.failed && <p className="service-failure">{[...service.logs].reverse().find(line => line.level === 'Error')?.text}</p>}
         {(!!service.args?.length || !!service.secretKeys?.length) && <details className="workspace-disclosure"><summary>Configuration</summary>{service.args?.length ? <p><code>{service.args.join(' · ')}</code></p> : null}{service.secretKeys?.length ? <p>Required secrets: {service.secretKeys.join(', ')}</p> : null}</details>}
         <div className="service-login"><span>Start at login</span><button type="button" className="enable-switch" role="switch" aria-label={`Start ${service.cli} at login`} aria-checked={service.autostart} onClick={() => update(service.cli, entry => ({ ...entry, autostart: !entry.autostart }))}><span className="switch-track"><span /></span></button></div>
-        <footer><AttachReference item={attachment} onAttach={onAttach} /><div className="row-actions"><button className="button" aria-label={`Logs for ${service.cli}`} onClick={() => { setLogService(service); dialog.current?.showModal(); }}><Terminal size={14} />Logs</button>
+        <footer><AttachReference item={attachment} onAttach={onAttach} /><div className="row-actions"><button type="button" className="text-button" aria-label={`Remove ${unit}`} onClick={() => { setRemoveService(service.cli); removalDialog.current?.showModal(); }}>Remove</button><button className="button" aria-label={`Logs for ${service.cli}`} onClick={() => { setLogService(service); dialog.current?.showModal(); }}><Terminal size={14} />Logs</button>
           <button className={`button${service.running ? '' : ' primary'}`} aria-label={`${service.running ? 'Stop' : 'Start'} ${service.cli}`} onClick={() => update(service.cli, entry => {
             const running = !entry.running && !entry.failed;
             const log: LogLine = entry.failed ? { level: 'Error', text: `Could not listen on TCP ${entry.port}: address already in use.` } : { level: 'Info', text: running ? 'Service started.' : 'Service stopped.' };
@@ -59,6 +61,9 @@ export function PreviewServices({ clis, services, setServices, onAttach }: { cli
           })}><RunningIcon size={14} />{service.running ? 'Stop' : 'Start'}</button></div></footer>
       </article>;
     })}</section> : <div className="empty workspace-empty"><Server size={22} /><h2>No services configured</h2><p>Create a service from an enabled CLI.</p></div>}
+    <WorkspaceDialog title={`Remove ${removeService ?? ''}.service?`} dialogRef={removalDialog}>
+      <div className="workspace-form"><p>This removes the sample service only. The CLI stays installed.</p><footer><button type="button" className="button" onClick={() => removalDialog.current?.close()}>Cancel</button><button type="button" className="button danger" onClick={() => { setServices(previous => previous.filter(service => service.cli !== removeService)); removalDialog.current?.close(); }}>Remove service</button></footer></div>
+    </WorkspaceDialog>
     <WorkspaceDialog title={configuring ? 'Create service' : `Logs${logService ? ` · ${logService.cli}` : ''}`} dialogRef={dialog} onClose={() => { setConfiguring(false); setLogService(undefined); setError(''); }}>
       {configuring ? available.length ? <form className="workspace-form" onSubmit={event => {
         event.preventDefault();
@@ -178,8 +183,8 @@ export function PreviewModels({ files, setFiles, services, onAttach }: { files: 
   </>;
 }
 
-const kinds = { service: 'Service', cli: 'CLI', 'desktop-app': 'Desktop app', skill: 'Skill', subagent: 'Subagent', plugin: 'Plugin', mcp: 'MCP' };
-const kindIcons = { service: Server, cli: Terminal, 'desktop-app': Monitor, skill: FileCode2, subagent: FileCode2, plugin: Box, mcp: Cpu };
+const kinds = { service: 'Service', cli: 'CLI', app: 'Desktop app', 'desktop-app': 'Desktop app', skill: 'Skill', subagent: 'Subagent', plugin: 'Plugin', mcp: 'MCP' };
+const kindIcons = { service: Server, cli: Terminal, app: Monitor, 'desktop-app': Monitor, skill: FileCode2, subagent: FileCode2, plugin: Box, mcp: Cpu };
 export type DetectedItem = { kind: string; name: string; path: string; agent?: string; ports?: number[]; source?: string; conflict?: string; preserve?: string; nix?: boolean };
 export const sampleDetected: DetectedItem[] = [
   { kind: 'service', name: '9router', path: '~/.config/systemd/user/dotcode-9router.service', ports: [20128], conflict: 'TCP 20128 is claimed by the existing service. Stop it only at cutover, before starting the replacement.', preserve: 'Keep the old unit and its environment file. Reuse the data directory only after checking compatibility.' },
@@ -187,9 +192,9 @@ export const sampleDetected: DetectedItem[] = [
   { kind: 'desktop-app', name: 'Obsidian', path: '~/.local/share/applications/obsidian.desktop', conflict: 'Check for duplicate launcher entries.', preserve: 'Keep vaults and app settings outside the installation.' },
   { kind: 'skill', name: 'ui-taste', path: '~/.agents/skills/ui-taste', agent: 'Codex', conflict: 'Avoid loading two copies of the same skill.', preserve: 'Keep a copy of local skill edits before switching.' },
 ];
-export type MigrationDraft = { path: string; source: string };
+export type MigrationDraft = { id: string; source: string };
 const validSource = (value: string) => /^https:\/\/github\.com\/[a-z\d][a-z\d-]{0,38}\/[\w.-]{1,100}\/?$/i.test(value) && !/^\.{1,2}(?:\.git)?$/i.test(value.replace(/\/$/, '').split('/').at(-1) ?? '') || /^(?:npm:(?:@[\w-]+\/)?|nixpkgs#)[a-z\d][\w.-]{0,127}$/i.test(value);
-export function PreviewUnmanaged({ drafts, setDrafts, onAttach }: { drafts: MigrationDraft[]; setDrafts: React.Dispatch<React.SetStateAction<MigrationDraft[]>>; onAttach: Attach }) {
+export function Unmanaged({ items = sampleDetected, warnings = [], drafts, setDrafts, onAttach, onRefresh }: { items?: DetectedItem[]; warnings?: string[]; drafts: MigrationDraft[]; setDrafts: React.Dispatch<React.SetStateAction<MigrationDraft[]>>; onAttach: Attach; onRefresh?: () => void }) {
   const [query, setQuery] = useState('');
   const [kind, setKind] = useState('all');
   const [item, setItem] = useState<DetectedItem>();
@@ -197,32 +202,35 @@ export function PreviewUnmanaged({ drafts, setDrafts, onAttach }: { drafts: Migr
   const [error, setError] = useState('');
   const [review, setReview] = useState(false);
   const dialog = useRef<HTMLDialogElement>(null);
-  const visible = sampleDetected.filter(item => (kind === 'all' || item.kind === kind) && matches(query, item.name, item.path, item.kind));
-  const draftFor = (entry: DetectedItem) => drafts.find(draft => draft.path === entry.path);
+  const visible = items.filter(item => (kind === 'all' || item.kind === kind) && matches(query, item.name, item.path, item.kind, item.agent ?? ''));
+  const itemId = (entry: DetectedItem) => JSON.stringify([entry.kind, entry.agent ?? '', entry.name, entry.path]);
+  const draftFor = (entry: DetectedItem) => drafts.find(draft => draft.id === itemId(entry));
   return <>
-    <div className="library-heading"><div><h1>Unmanaged</h1><p>{sampleDetected.length} detected · {drafts.length} migration {drafts.length === 1 ? 'draft' : 'drafts'}</p></div></div>
-    <div className="toolbar workspace-toolbar"><SearchField label="Search detected installations" query={query} setQuery={setQuery} /><label className="kind-filter"><span className="sr-only">Installation kind</span><select value={kind} onChange={event => setKind(event.target.value)}><option value="all">All kinds</option>{Object.entries(kinds).filter(([key]) => sampleDetected.some(item => item.kind === key)).map(([key, label]) => <option key={key} value={key}>{label}</option>)}</select><ChevronDown size={13} /></label></div>
+    <div className="library-heading"><div><h1>Unmanaged</h1><p>{items.length} detected · {drafts.length} migration {drafts.length === 1 ? 'draft' : 'drafts'}</p></div>{onRefresh && <button className="button" onClick={onRefresh}>Rescan</button>}</div>
+    {warnings.length > 0 && <ul className="unmanaged-warnings" aria-label="Conflict warnings">{warnings.map(warning => <li key={warning}>{warning}</li>)}</ul>}
+    <div className="toolbar workspace-toolbar"><SearchField label="Search detected installations" query={query} setQuery={setQuery} /><label className="kind-filter"><span className="sr-only">Installation kind</span><select value={kind} onChange={event => setKind(event.target.value)}><option value="all">All kinds</option>{Object.entries(kinds).filter(([key]) => items.some(item => item.kind === key)).map(([key, label]) => <option key={key} value={key}>{label}</option>)}</select><ChevronDown size={13} /></label></div>
     {visible.length ? <section className="workspace-section" aria-label="Detected installations"><ul className="workspace-list">{visible.map(entry => {
       const Icon = kindIcons[entry.kind as keyof typeof kindIcons] ?? Box;
       const draft = draftFor(entry);
-      const attachment: WorkspaceAttachment = { kind: 'unmanaged', id: `${entry.kind}:${entry.agent ?? ''}:${entry.path}`, label: entry.name };
-      return <Row key={entry.path} attachment={attachment} title={entry.name} icon={<Icon size={18} />} detail={<>{kinds[entry.kind as keyof typeof kinds] ?? entry.kind}{entry.agent && ` · ${entry.agent}`}{entry.ports?.length ? ` · TCP ${entry.ports.join(', ')}` : ''}<br /><code>{entry.path}</code></>}>
+      const attachment: WorkspaceAttachment = { kind: 'unmanaged', id: itemId(entry), label: entry.name };
+      return <Row key={attachment.id} attachment={attachment} title={entry.name} icon={<Icon size={18} />} detail={<>{kinds[entry.kind as keyof typeof kinds] ?? entry.kind}{entry.agent && ` · ${entry.agent}`}{entry.ports?.length ? ` · TCP ${entry.ports.join(', ')}` : ''}<br /><code>{entry.path}</code></>}>
         <AttachReference item={attachment} onAttach={onAttach} />
-        {entry.ports?.length ? <span className="status unmanaged"><TriangleAlert size={13} />Port in use</span> : null}
+        {entry.ports?.length ? <span className="status unmanaged"><TriangleAlert size={13} />{onRefresh ? 'Check port conflicts' : 'Port in use'}</span> : null}
         {entry.nix ? <span className="status">Managed by Nix</span> : <button className="button" onClick={() => { setItem(entry); setSource(draft?.source ?? entry.source ?? ''); setReview(!!draft); dialog.current?.showModal(); }}>{draft ? 'View draft' : 'Migrate…'}</button>}
       </Row>;
-    })}</ul></section> : <div className="empty workspace-empty"><Search size={22} /><h2>No matching installations</h2><p>Try a different name or kind.</p></div>}
+    })}</ul></section> : <div className="empty workspace-empty"><Search size={22} /><h2>{items.length ? 'No matching installations' : 'No Unmanaged installations found'}</h2>{items.length > 0 && <p>Try a different name or kind.</p>}</div>}
     <WorkspaceDialog title={item ? `Migrate ${item.name}` : 'Migrate installation'} dialogRef={dialog} onClose={() => { setItem(undefined); setError(''); setReview(false); }}>
       {item && <form className="workspace-form" onSubmit={event => {
         event.preventDefault();
         if (!review) { if (!validSource(source.trim())) { setError('Use a GitHub repository URL, npm:package or nixpkgs#attribute.'); return; } setSource(source.trim()); setReview(true); return; }
-        setDrafts(previous => [...previous.filter(draft => draft.path !== item.path), { path: item.path, source }]);
+        const id = itemId(item);
+        setDrafts(previous => [...previous.filter(draft => draft.id !== id), { id, source }]);
         dialog.current?.close();
       }}>
         {!review ? <><p>Choose the source for the replacement. DotCode will not take over the existing installation.</p><label>Replacement source<input name="source" required value={source} maxLength={256} placeholder="https://github.com/owner/repo" aria-invalid={Boolean(error)} aria-describedby={error ? 'migration-error' : undefined} onChange={event => { setSource(event.target.value); setError(''); }} /></label>{error && <p id="migration-error" className="library-error" role="alert">{error}</p>}</> : <>
           <dl className="workspace-facts"><dt>Replacement source</dt><dd>{source}</dd><dt>Existing location</dt><dd><code>{item.path}</code></dd></dl>
-          <section className="workspace-subsection"><h3>Before switching</h3><p>{item.conflict}</p><h3>Keep and roll back</h3><p>{item.preserve} If the replacement fails verification, switch back to the existing installation.</p></section>
-          <p>Saving a draft does not change this machine.</p>
+          <section className="workspace-subsection"><h3>Before switching</h3><p>{item.conflict ?? (item.ports?.length ? `Check whether TCP ${item.ports.join(', ')} is available before starting the replacement.` : 'Check for path or name conflicts before installing the replacement.')}</p><h3>Keep and roll back</h3><p>{item.preserve ?? 'Keep the original installation, configuration, and data.'} If the replacement fails verification, switch back to the existing installation.</p></section>
+          <p>Saving a draft does not change this machine. The draft is kept for this session.</p>
         </>}
         <footer><button type="button" className="button" onClick={() => review ? setReview(false) : dialog.current?.close()}>{review ? 'Back' : 'Cancel'}</button><button className="button primary">{review ? <><Check size={15} />Save draft</> : 'Review migration'}</button></footer>
       </form>}

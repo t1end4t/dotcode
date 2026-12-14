@@ -4,7 +4,7 @@ export type SetupEntry = { repo: string; components: { kind: Kind; name: string;
 export const setupFormat = 'dotcode-setup-preview-1';
 export const setupFileLimit = 256 * 1024;
 const record = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
-const identifier = (value: unknown): value is string => typeof value === 'string' && /^[a-z\d][\w.@+-]{0,127}$/i.test(value);
+const identifier = (value: unknown): value is string => typeof value === 'string' && /^[\w.@+-]{1,128}$/.test(value) && value !== '.' && value !== '..';
 
 export function readSetup(text: string): SetupEntry[] {
   let data: unknown;

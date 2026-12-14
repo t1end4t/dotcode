@@ -5,9 +5,9 @@ import { createRoot } from "react-dom/client";
 import { ArrowRight, ArrowUpRight, BookOpen, Check, ChevronDown, Download, Github, HardDrive, Library, MessageSquare, Monitor, PanelRightClose, PanelRightOpen, Plus, Search, Settings, Star, Terminal, Upload, X, Zap } from "lucide-react";
 import "./index.css";
 import { readApiJson, useCatalog } from "./useCatalog";
-import { InstallerControls, Models, displayVersion, installationState, primaryReceipt, type InstallKind } from "./installer";
-import { PreviewServices, PreviewModels, PreviewUnmanaged, WorkspaceDialog, sampleServices, sampleModels, type MigrationDraft } from "./components/LocalWorkspace";
-import { attachmentKey, attachmentKinds, workspaceDrop, type WorkspaceAttachment } from "./workspaceAttachment";
+import { InstallerControls, Models, Services, displayVersion, installationState, primaryReceipt, type InstallKind } from "./installer";
+import { PreviewServices, PreviewModels, Unmanaged, WorkspaceDialog, sampleServices, sampleModels, type MigrationDraft } from "./components/LocalWorkspace";
+import { attachmentKey, attachmentKinds, workspaceAttachmentLimit, workspaceDrop, type WorkspaceAttachment } from "./workspaceAttachment";
 import { readSetup, writeSetup, setupFileLimit, type SetupEntry } from "./setup";
 import { AttachRepoButton, GitHubSearch, repoDrag, repoDrop, repoKey } from "./components/GitHubSearch";
 import { attachToChat, chatScope, updateChatScope } from "./chatScope";
@@ -100,7 +100,7 @@ const repoLabel = (url: string) => url.slice("https://github.com/".length).repla
 type PlanComponent = { componentId: string; description: string; version: string };
 type Plan = { id: string; action: string; expiresAt: number } & (PlanComponent | { description: string; components: PlanComponent[] });
 type Choice = { label: string; description: string };
-type ChatRequest = { message: string; githubUrls?: string[]; installCardId?: string };
+type ChatRequest = { message: string; githubUrls?: string[]; installCardId?: string; workspace?: Pick<WorkspaceAttachment, 'id' | 'kind'>[] };
 type Message = { role: "user" | "assistant"; text: string; planIds?: string[]; choices?: Choice[]; scope?: string; choiceGeneration?: number };
 
 function ConnectedLibrary() {
@@ -126,10 +126,9 @@ function Prototype({ catalog }: { catalog?: ReturnType<typeof useCatalog> }) {
   const [kind, setKind] = useState("all");
   const [status, setStatus] = useState("all");
   const [chatOpen, setChatOpen] = useState(() => !catalog && matchMedia('(min-width: 801px)').matches);
-  const [workspaceAttachments, setWorkspaceAttachments] = useState<WorkspaceAttachment[]>([]);
   const [contextRepo, setContextRepo] = useState<string | null>(null);
-  const [scope, setScope] = useState({ githubUrls: [] as string[], installCardId: null as string | null, choiceGeneration: 0 });
-  const { githubUrls: attachments, installCardId } = scope;
+  const [scope, setScope] = useState<Parameters<typeof updateChatScope>[0]>({ githubUrls: [], installCardId: null, choiceGeneration: 0 });
+  const { githubUrls: attachments, installCardId, workspace: workspaceAttachments = [] } = scope;
   const setAttachments = (change: (previous: string[]) => string[]) =>
     setScope(previous => updateChatScope(previous, { githubUrls: change(previous.githubUrls) }));
   const didAttachInDiscovery = useRef(false);
@@ -155,7 +154,10 @@ function Prototype({ catalog }: { catalog?: ReturnType<typeof useCatalog> }) {
   const [previewModels, setPreviewModels] = useState(sampleModels);
   const [migrationDrafts, setMigrationDrafts] = useState<MigrationDraft[]>([]);
   const [setupPreview, setSetupPreview] = useState<SetupEntry[] | null>(null);
-  const [importedSetup, setImportedSetup] = useState<SetupEntry[]>([]);
+  const [importedSetup, setImportedSetup] = useState<SetupEntry[]>(() => {
+    if (!catalog) return [];
+    try { return readSetup(localStorage.getItem('dotcode_restore_list') ?? ''); } catch { return []; }
+  });
   const restoreCount = (count: number, noun: string, plural = `${noun}s`) => `${count} ${count === 1 ? noun : plural}`;
   const [setupError, setSetupError] = useState("");
   const setupRequest = useRef(0);
@@ -231,9 +233,19 @@ function Prototype({ catalog }: { catalog?: ReturnType<typeof useCatalog> }) {
       if (request === setupRequest.current) setSetupPreview(entries);
     } catch (error) { if (request === setupRequest.current) setSetupError(error instanceof Error ? error.message : 'Could not read this file.'); }
   };
+  const saveRestoreList = () => {
+    if (!setupPreview) return;
+    try {
+      if (catalog) localStorage.setItem('dotcode_restore_list', writeSetup(setupPreview));
+      setImportedSetup(setupPreview); setSetupPreview(null); setSetupError('');
+    } catch { setSetupError('Could not save the restore list in this browser.'); }
+  };
   const exportSetup = () => {
     try {
-      const entries: SetupEntry[] = demoCards.map(card => {
+      const entries: SetupEntry[] = catalog ? [...new Set([
+        ...catalog.items.map(item => repoKey(item.githubUrl)), ...catalog.receipts.map(receipt => repoKey(receipt.recipe.source.githubUrl)),
+      ])].map(url => ({ repo: repoLabel(url), components: catalog.receipts.filter(receipt => repoKey(receipt.recipe.source.githubUrl) === url)
+        .map(({ kind, name, version }) => ({ kind, name, version })) })) : demoCards.map(card => {
         const components: SetupEntry['components'] = card.kind && ['enabled', 'disabled'].includes(card.state)
           ? [{ kind: card.kind, name: card.repo.split('/')[1], version: card.version }] : [];
         const cli = card.repo === 'ggml-org/llama.cpp' ? 'llama-server' : card.name.toLowerCase();
@@ -241,7 +253,8 @@ function Prototype({ catalog }: { catalog?: ReturnType<typeof useCatalog> }) {
         return { repo: card.repo, components };
       });
       const url = URL.createObjectURL(new Blob([writeSetup(entries)], { type: 'application/json' }));
-      const link = document.createElement('a'); link.href = url; link.download = 'dotcode-setup-preview.json'; link.click();
+      const link = document.createElement('a'); link.href = url; link.download = catalog ? 'dotcode-setup.json' : 'dotcode-setup-preview.json'; link.click();
+      setSetupError('');
       setTimeout(() => URL.revokeObjectURL(url), 1000);
     } catch (error) { setSetupError(error instanceof Error ? error.message : 'Could not export setup.'); }
   };
@@ -297,12 +310,16 @@ function Prototype({ catalog }: { catalog?: ReturnType<typeof useCatalog> }) {
     else if (chatOpen) focusComposer();
   };
   const attachWorkspace = (item: WorkspaceAttachment) => {
-    if (catalog) return;
-    setWorkspaceAttachments(previous => previous.some(entry => attachmentKey(entry) === attachmentKey(item)) ? previous : [...previous, item]);
+    if (chatPending || catalog && !['service', 'model', 'unmanaged'].includes(item.kind)) return;
+    if (workspaceAttachments.some(entry => attachmentKey(entry) === attachmentKey(item))) { setChatOpen(true); if (chatOpen) focusComposer(); return; }
+    if (workspaceAttachments.length >= workspaceAttachmentLimit) { setAnnouncement(`Attach up to ${workspaceAttachmentLimit} workspace items at a time.`); return; }
+    setScope(previous => updateChatScope(previous, { workspace: [...(previous.workspace ?? []), item], installCardId: null }));
+    setContextRepo(null);
+    setPendingInstall(null);
     setChatOpen(true);
     if (chatOpen) focusComposer();
   };
-  const assistantDrop = catalog ? repoDrop(attachRepo) : workspaceDrop(attachWorkspace, repoDrop(attachRepo));
+  const assistantDrop = workspaceDrop(attachWorkspace, repoDrop(attachRepo));
   const closeChat = () => { setChatOpen(false); chatToggle.current?.focus(); };
   const requestUninstall = (card: Card, trigger: HTMLButtonElement) => { uninstallTrigger.current = trigger; setUninstallRepo(card.repo); };
   const closeUninstall = () => { uninstallDialog.current?.close(); setUninstallRepo(null); if (uninstallTrigger.current?.isConnected) uninstallTrigger.current.focus(); else chatToggle.current?.focus(); };
@@ -324,9 +341,10 @@ function Prototype({ catalog }: { catalog?: ReturnType<typeof useCatalog> }) {
     }
     if (await sendChat(user, followUp(message))) setDraft("");
   };
-  const activeScope = installCardId ? { installCardId } : { githubUrls: attachments };
+  const activeScope = installCardId ? { installCardId } : { githubUrls: attachments,
+    ...(workspaceAttachments.length && { workspace: workspaceAttachments.map(({ kind, id }) => ({ kind, id })) }) };
   const chatRepos = context ? [context.repo] : attachments.map(repoLabel);
-  const chatReferences = [...chatRepos, ...workspaceAttachments.map(item => `${attachmentKinds[item.kind]}: ${item.label}`)];
+  const chatReferences = [...chatRepos, ...(!installCardId ? workspaceAttachments.map(item => `${attachmentKinds[item.kind]}: ${item.label}`) : [])];
   const chatPrefix = chatReferences.length ? `[${chatReferences.join(", ")}] ` : "";
   const followUp = (message: string) => ({ message, ...activeScope });
   // A choice is the same as typing its label: it continues the conversation and never approves a Plan.
@@ -414,7 +432,6 @@ function Prototype({ catalog }: { catalog?: ReturnType<typeof useCatalog> }) {
     setAnnouncement(`Added ${repo.repo} to Library. Not installed.`);
   };
 
-  const serviceItems = catalog?.items.filter(item => item.installedComponents?.some(receipt => receipt.kind === "service")) ?? [];
   const previewClis = demoCards.filter(card => card.kind === 'cli' && card.state === 'enabled').map(card => card.repo === 'ggml-org/llama.cpp' ? 'llama-server' : card.name.toLowerCase());
   const existingRepos = new Set(cards.map(card => card.repo.toLowerCase()));
   return <div className={`prototype ${catalog ? "" : "preview-workspace"} ${chatOpen ? "chat-open" : ""}`}>
@@ -454,30 +471,13 @@ function Prototype({ catalog }: { catalog?: ReturnType<typeof useCatalog> }) {
         </>}
         {!catalog && view === "services" && <PreviewServices clis={previewClis} services={previewServices} setServices={setPreviewServices} onAttach={attachWorkspace} />}
         {!catalog && view === "models" && <PreviewModels files={previewModels} setFiles={setPreviewModels} services={previewServices} onAttach={attachWorkspace} />}
-        {!catalog && view === "unmanaged" && <PreviewUnmanaged drafts={migrationDrafts} setDrafts={setMigrationDrafts} onAttach={attachWorkspace} />}
-        {catalog && view === "services" && <>
-          <div className="library-heading"><div><h1>Services</h1><p>Manage services created from installed CLIs.</p></div></div>
-          {!catalog.inventoryLoaded ? (!catalog.inventoryError && <p role="status">Loading services…</p>) : serviceItems.length ? <div className="service-list">{serviceItems.map(item => <article className="tool-card service-card" key={item.id}>
-            <h2>{item.name}</h2>
-            <InstallerControls item={item} onChanged={catalog.refreshInventory} serviceView />
-          </article>)}</div> : <div className="empty workspace-empty"><Terminal size={24} /><h2>No managed services</h2><p>Open an installed, enabled CLI in Library and choose “Run as a service”.</p><a className="button" href="#library">Go to Library</a></div>}
-        </>}
-        {catalog && view === "models" && <Models items={catalog.items} onChanged={catalog.refreshCatalog} />}
-        {catalog && view === "unmanaged" && <>
-          <div className="library-heading"><div><h1>Unmanaged</h1><p>Found on this machine, not managed by DotCode. Display only.</p></div></div>
-          <section className="unmanaged-inventory" aria-label="Detected inventory">
-          {!catalog.unmanaged ? <p role="status">Scanning…</p> : "error" in catalog.unmanaged ? <p role="alert" className="library-error">Unmanaged scan unavailable: {catalog.unmanaged.error}</p> : <>
-            {catalog.unmanaged.warnings.length > 0 && <ul className="unmanaged-warnings" aria-label="Conflict warnings">{catalog.unmanaged.warnings.map(warning => <li key={warning}>{warning}</li>)}</ul>}
-            {catalog.unmanaged.items.length ? <details>
-              <summary>{catalog.unmanaged.items.length} detected</summary>
-              <ul aria-label="Detected items">{catalog.unmanaged.items.map(item => <li key={JSON.stringify([item.kind, item.agent, item.name, item.path])}>
-                <strong>{item.name}</strong> · {item.kind === "cli" ? "CLI" : item.kind}{item.agent && ` · ${item.agent}`}{!!item.ports?.length && ` · Port ${item.ports.join(", ")}`}
-                <br /><code>{item.path}</code>
-              </li>)}</ul>
-            </details> : <p>No Unmanaged items found.</p>}
-          </>}
-          </section>
-        </>}
+        {catalog && view === "services" && <Services receipts={catalog.receipts} loaded={catalog.inventoryLoaded} onChanged={catalog.refreshInventory} onAttach={attachWorkspace} />}
+        {catalog && view === "models" && <Models receipts={catalog.receipts} onChanged={catalog.refreshInventory} onAttach={attachWorkspace} />}
+        {view === "unmanaged" && (catalog && (!catalog.unmanaged || 'error' in catalog.unmanaged) ? <>
+          <div className="library-heading"><h1>Unmanaged</h1><button className="button" onClick={() => void catalog.refreshUnmanaged()}>Rescan</button></div>
+          {catalog.unmanaged ? <p role="alert" className="library-error">Unmanaged scan unavailable: {catalog.unmanaged.error}</p> : <p role="status">Scanning…</p>}
+        </> : <Unmanaged items={catalog?.unmanaged && 'items' in catalog.unmanaged ? catalog.unmanaged.items : undefined} warnings={catalog?.unmanaged && 'warnings' in catalog.unmanaged ? catalog.unmanaged.warnings : undefined}
+          drafts={migrationDrafts} setDrafts={setMigrationDrafts} onAttach={attachWorkspace} onRefresh={catalog?.refreshUnmanaged} />)}
       </main>
       <div ref={assistantDock} className="assistant-dock" />
       {createPortal(<aside id="assistant" className="assistant" aria-label="Assistant" hidden={!chatOpen} {...assistantDrop} onKeyDown={event => { if (event.key === "Escape" && !discoveryOpen) closeChat(); }}>
@@ -491,8 +491,8 @@ function Prototype({ catalog }: { catalog?: ReturnType<typeof useCatalog> }) {
             focusComposer();
           }}><X size={13} aria-hidden="true" /></button>
         </li>)}</ul>}
-        {workspaceAttachments.length > 0 && <ul className="chat-context chat-attachments workspace-attachments" aria-label="Attached workspace items">{workspaceAttachments.map(item => <li key={attachmentKey(item)} title={item.id}>
-          <span><small>{attachmentKinds[item.kind]}</small>{item.label}</span><button type="button" className="icon-button" aria-label={`Remove ${item.label} (${attachmentKinds[item.kind]}) from chat`} onClick={() => { setWorkspaceAttachments(previous => previous.filter(entry => attachmentKey(entry) !== attachmentKey(item))); focusComposer(); }}><X size={13} aria-hidden="true" /></button>
+        {!installCardId && workspaceAttachments.length > 0 && <ul className="chat-context chat-attachments workspace-attachments" aria-label="Attached workspace items">{workspaceAttachments.map(item => <li key={attachmentKey(item)} title={item.id}>
+          <span><small>{attachmentKinds[item.kind]}</small>{item.label}</span><button type="button" className="icon-button" disabled={chatPending} aria-label={`Remove ${item.label} (${attachmentKinds[item.kind]}) from chat`} onClick={() => { setScope(previous => updateChatScope(previous, { workspace: previous.workspace?.filter(entry => attachmentKey(entry) !== attachmentKey(item)) })); focusComposer(); }}><X size={13} aria-hidden="true" /></button>
         </li>)}</ul>}
         {catalog && !pairingToken ? <div className="chat-composer chat-connect"><p>Connect Assistant to send messages.</p><button ref={chatSettings} className="button" onClick={() => openSettings(true)}><Settings size={15} />Open Settings</button></div> :
         <form className="chat-composer" onSubmit={submitChat}><label className="sr-only" htmlFor="chat-input">Message assistant</label><textarea ref={chatInput} id="chat-input" value={draft} onChange={event => setDraft(event.target.value)} placeholder="Ask about your tools…" rows={3} maxLength={4000} readOnly={chatPending} onKeyDown={event => { if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); event.currentTarget.form?.requestSubmit(); } }} /><div><span>{catalog ? "" : "Sample workspace · no AI connected"}</span><button className="send-button" type="submit" disabled={!draft.trim() || chatPending} aria-label="Send message"><ArrowRight size={16} /></button></div></form>}
@@ -511,15 +511,15 @@ function Prototype({ catalog }: { catalog?: ReturnType<typeof useCatalog> }) {
             if (pendingInstall) startInstall(pendingInstall.card, pendingInstall.kind, value);
           }}><label htmlFor="assistant-token">Pairing token<input id="assistant-token" type="password" autoComplete="off" spellCheck={false} value={pairingDraft} onChange={event => { setPairingDraft(event.target.value); setPairingError(''); }} aria-invalid={Boolean(pairingError)} aria-describedby="assistant-token-help" /></label><p id="assistant-token-help">Paste the token from <code>DOTCODE_HOME/assistant-token</code> (default <code>~/.dotcode</code>). It stays in this page until you reload.</p>{pairingError && <p role="alert" className="library-error">{pairingError}</p>}<footer><button className="button primary" disabled={!pairingDraft.trim()}>Pair</button></footer></form></details> : <p>No AI provider connected in this preview.</p>}
       </section>
-      {!catalog && <section className="settings-section" aria-labelledby="transfer-settings">
+      <section className="settings-section" aria-labelledby="transfer-settings">
         <h3 id="transfer-settings"><HardDrive size={16} />Transfer setup</h3>
-        <div className="settings-row"><div><strong>Move to another machine</strong><p>Repository and Component references. No secrets or local files.</p></div><div className="row-actions"><button className="button" onClick={exportSetup}><Download size={15} />Export setup</button><label className="button file-trigger"><Upload size={15} />Import data<input type="file" accept=".json,application/json" onChange={event => { void previewSetup(event.target.files?.[0]); event.target.value = ''; }} /></label></div></div>
+        <div className="settings-row"><div><strong>Move to another machine</strong><p>Repository and Component references. No secrets or local files.</p></div><div className="row-actions"><button className="button" disabled={Boolean(catalog && (!catalog.catalogLoaded || !catalog.inventoryLoaded || catalog.inventoryError))} onClick={exportSetup}><Download size={15} />Export setup</button><label className="button file-trigger"><Upload size={15} />Import data<input type="file" accept=".json,application/json" onChange={event => { void previewSetup(event.target.files?.[0]); event.target.value = ''; }} /></label></div></div>
         {setupError && <p role="alert" className="library-error">{setupError}</p>}
         {setupPreview && <section className="workspace-subsection setup-preview" aria-label="Import preview"><h3>Import preview</h3><p>{restoreCount(setupPreview.length, "repository", "repositories")} · {restoreCount(setupPreview.reduce((sum, entry) => sum + entry.components.length, 0), "Component")} to review. Nothing will be installed.</p><ul>{setupPreview.map(entry => <li key={entry.repo}><strong>{entry.repo}</strong><span>{existingRepos.has(entry.repo.toLowerCase()) ? 'In Library' : 'New repository'}</span>{!!entry.components.length && <p>{entry.components.map(part => `${part.name} (${part.kind}${part.version ? ` · ${part.version}` : ''})`).join(', ')}</p>}</li>)}</ul>
-          <div className="row-actions"><button className="button" onClick={() => setSetupPreview(null)}>Discard preview</button><button className="button primary" onClick={() => { setImportedSetup(setupPreview); setSetupPreview(null); }}>Save restore list</button></div>
+          <div className="row-actions"><button className="button" onClick={() => setSetupPreview(null)}>Discard preview</button><button className="button primary" onClick={saveRestoreList}>Save restore list</button></div>
         </section>}
-        {importedSetup.length > 0 && <details className="workspace-disclosure"><summary>Restore list · {restoreCount(importedSetup.length, "repository", "repositories")}</summary><ul>{importedSetup.map(entry => <li key={entry.repo}>{entry.repo}{entry.components.length > 0 && ` · ${restoreCount(entry.components.length, "Component")}`}</li>)}</ul><p>Saved for this session. No installations started.</p></details>}
-      </section>}
+        {importedSetup.length > 0 && <details className="workspace-disclosure"><summary>Restore list · {restoreCount(importedSetup.length, "repository", "repositories")}</summary><ul>{importedSetup.map(entry => <li key={entry.repo}>{entry.repo}{entry.components.length > 0 && ` · ${entry.components.map(part => `${part.name} (${part.kind}${part.version ? ` · ${part.version}` : ''})`).join(', ')}`}</li>)}</ul><p>{catalog ? 'Saved in this browser.' : 'Saved for this session.'} No installations started.</p></details>}
+      </section>
     </WorkspaceDialog>
     <div className="action-announcement" role="status">{announcement && <><Check size={15} />{announcement}<button className="icon-button" onClick={() => setAnnouncement("")} aria-label="Dismiss notification"><X size={14} /></button></>}</div>
     <dialog ref={uninstallDialog} className="dialog" onCancel={closeUninstall}><form method="dialog"><header><h2>Uninstall {uninstallCard?.name}?</h2><button type="button" className="icon-button" onClick={closeUninstall} aria-label="Close dialog"><X size={18} /></button></header><p>The installation will be removed. The repository stays in your Library so you can install it again.</p><p className="dialog-note">Your data and configuration are kept. This is a simulated action.</p><footer><button type="button" className="button" onClick={closeUninstall}>Cancel</button><button className="button danger" onClick={() => { if (uninstallCard) act(uninstallCard, "uninstall"); closeUninstall(); }}>Uninstall</button></footer></form></dialog>

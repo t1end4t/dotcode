@@ -110,6 +110,12 @@ click(`${modal} button.primary`, 'Create service');
 assert.match(text('.service-preview-card[aria-label="ripgrep.service"]'), /ripgrep.*Stopped.*8081/s);
 click('[aria-label="Start ripgrep"]');
 assert.ok(exists('[aria-label="Stop ripgrep"]'));
+click('[aria-label="Remove ripgrep.service"]');
+click(`${modal} footer button`, 'Cancel');
+assert.ok(exists('[aria-label="Stop ripgrep"]'));
+click('[aria-label="Remove caddy.service"]');
+click(`${modal} footer button`, 'Remove service');
+assert.equal(exists('[aria-label="caddy.service"]'), false);
 
 navigate('models', 'Models');
 assert.match(text('.running-model'), /Qwen.*8K tokens.*Not measured/s);

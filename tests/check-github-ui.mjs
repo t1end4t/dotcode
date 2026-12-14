@@ -41,6 +41,7 @@ evaluate(`
   window.__installRequests = [];
   window.__chatRequests = [];
   window.__pendingPlans = [];
+  window.__serviceRequests = [];
   const receipts = [];
   const planReceipts = new Map();
   window.__slowSearch = null;
@@ -128,6 +129,27 @@ evaluate(`
     if (url.pathname === '/api/installer/plans') return Response.json({ plans: window.__pendingPlans });
     if (['plan', 'execute', 'approve', 'reject'].some(route => url.pathname === '/api/installer/' + route)) {
       const body = JSON.parse(options.body);
+      if (url.pathname.endsWith('/plan') && body.action === 'create-service') {
+        window.__serviceRequests.push(body);
+        return Response.json({ id: 'create-service-fixture' });
+      }
+      if (url.pathname.endsWith('/execute') && body.planId === 'create-service-fixture') {
+        const create = window.__serviceRequests[0];
+        window.__createdService = { id: 'created-service', name: 'review-library.service', kind: 'service', status: 'enabled', version: '1',
+          recipe: { backend: 'systemd', cliId: create.componentId, args: create.args, source: miseReceipt.recipe.source },
+          activations: { unit: { enabled: true } }, service: { state: 'inactive', port: create.port, listening: false, autostart: true } };
+        window.__serviceRequests.push(body);
+        return Response.json({ ok: true });
+      }
+      if (url.pathname.endsWith('/plan') && body.action === 'uninstall' && body.componentId === 'created-service') {
+        window.__serviceRequests.push(body);
+        return Response.json({ id: 'remove-service-fixture', action: 'uninstall', description: 'Keep the CLI and service data.' });
+      }
+      if (url.pathname.endsWith('/execute') && body.planId === 'remove-service-fixture') {
+        window.__serviceRequests.push(body);
+        window.__createdService = undefined;
+        return Response.json({ ok: true });
+      }
       window.__installRequests.push([url.pathname, body]);
       if (options.headers.authorization !== 'Bearer ' + 'p'.repeat(43)) throw new Error('Decisions must send the pairing token.');
       window.__pendingPlans = window.__pendingPlans.filter(plan => plan.id !== body.planId);
@@ -146,8 +168,9 @@ evaluate(`
       window.__catalogReads++;
       return Response.json({ items: window.__savedCards });
     }
-    if (url.pathname === '/api/installer') return Response.json({ receipts: [...receipts, ...(window.__service ? [window.__service] : [])] });
-    if (url.pathname === '/api/installer/services/review-service') return Response.json(window.__service.service);
+    const services = [window.__service, window.__createdService].filter(Boolean);
+    if (url.pathname === '/api/installer') return Response.json({ receipts: [...receipts, ...services] });
+    if (url.pathname === '/api/installer/services') return Response.json({ services: services.map(service => ({ componentId: service.id, ...service.service })) });
     if (url.pathname === '/api/installer/models') return Response.json({ models: [] });
     if (url.pathname === '/api/inventory') {
       return Response.json({ installations: [{ githubUrl: legacy.githubUrl, installed: true, version: '1.2.3', method: 'legacy', location: '/fixture/review' }] });
@@ -350,15 +373,14 @@ try {
     assert.equal(evaluate('return document.querySelector(".workspace-nav [aria-current=page]").hash;'), `#${view}`);
   };
   navigate('services', 'Services');
-  command('wait', '--text', 'No managed services');
+  command('wait', '--text', 'No services configured');
   navigate('models', 'Models');
-  command('wait', '--selector', '[aria-labelledby="models-heading"]');
+  command('wait', '--selector', '[aria-labelledby="model-files"]');
   navigate('unmanaged', 'Unmanaged');
-  command('wait', '--selector', '.unmanaged-inventory .unmanaged-warnings');
+  command('wait', '--selector', '.unmanaged-warnings');
   assert.match(evaluate('return document.querySelector(".unmanaged-warnings").textContent;'), /Port 20128 is declared by/);
-  click('.unmanaged-inventory summary');
-  assert.match(evaluate('return document.querySelector(".unmanaged-inventory details[open]").textContent;'), /dotcode-9router\.service.*20128/s);
-  evaluate('document.querySelector(".unmanaged-inventory").scrollIntoView({ block: "end" }); return true;');
+  assert.match(evaluate('return document.querySelector(".workspace-row").textContent;'), /dotcode-9router\.service.*20128/s);
+  evaluate('document.querySelector(".workspace-list").scrollIntoView({ block: "end" }); return true;');
   capture('unmanaged', ['service and declared port', 'port conflict warning']);
   navigate('library', 'Library');
   assert.ok(evaluate('return Array.from(document.querySelectorAll(".kind-filter option"), option => option.value).includes("desktop-app");'));
@@ -490,9 +512,42 @@ try {
   open(); input('verified'); submit(); command('wait', '--selector', refreshReview);
   click(refreshReview); command('wait', '--selector', '[aria-label="example/review is in Library"]'); close();
   navigate('services', 'Services');
-  command('wait', '--selector', '[aria-label="Service review.service"]');
-  assert.match(evaluate('return document.querySelector(".service-card").textContent;'), /TCP 20128 · listening.*Stop.*Remove service/s);
-  assert.equal(evaluate('return !!document.querySelector(".service-card [aria-label$=\'on PATH\']");'), false);
+  const service = '[aria-label="review.service"]';
+  command('wait', '--selector', service);
+  assert.match(evaluate(`return document.querySelector(${JSON.stringify(service)}).textContent;`), /TCP 20128 · listening.*Remove.*Stop/s);
+  click('[aria-label="Logs for review.service"]');
+  assert.match(evaluate('return document.querySelector("dialog:modal").textContent;'), /journalctl --user -u review\.service/);
+  click('dialog:modal header button');
+  click('[aria-label="Attach review.service to chat"]');
+  command('wait', '--text', 'review.service');
+  assert.match(evaluate('return document.querySelector(".workspace-attachments").textContent;'), /Service.*review\.service/s);
+  click('[aria-label="Close assistant"]');
+  click('main .library-heading .primary');
+  evaluate(`const form = document.querySelector('dialog:modal form');
+    form.elements.cli.value = 'library-cli'; form.elements.port.value = '8123';
+    form.elements.args.value = 'serve'; form.elements.secretKeys.value = 'APP_KEY';
+    form.requestSubmit(); return true;`);
+  command('wait', '--selector', '[aria-label="review-library.service"]');
+  assert.deepEqual(evaluate('return window.__serviceRequests;'), [
+    { action: 'create-service', componentId: 'library-cli', args: ['serve'], secretKeys: ['APP_KEY'], port: 8123 },
+    { planId: 'create-service-fixture' },
+  ]);
+  assert.match(evaluate('return document.querySelector(\'[aria-label="review-library.service"]\').textContent;'), /Stopped.*TCP 8123/s);
+  const remove = '[aria-label="Remove review-library.service"]';
+  assert.ok(evaluate(`return document.querySelector(${JSON.stringify(remove)}).getClientRects().length;`), 'Remove must be visible without opening Configuration');
+  click(remove);
+  const approval = '[aria-label="Review service removal"]';
+  command('wait', '--selector', approval);
+  assert.deepEqual(evaluate('return window.__serviceRequests.slice(2);'), [{ action: 'uninstall', componentId: 'created-service' }]);
+  click(`${approval} button[type="submit"]`);
+  assert.equal(evaluate(`
+    for (let attempt = 0; attempt < 30; attempt++) {
+      if (!document.querySelector(${JSON.stringify(remove)})) return true;
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    return false;
+  `), true, 'Confirmed removal must remove the service card');
+  assert.deepEqual(evaluate('return window.__serviceRequests.at(-1);'), { planId: 'remove-service-fixture', approvedRemovals: [] });
   console.log('GitHub and workspace UI checks passed.');
 } finally {
   evaluate('window.fetch = window.__searchOriginalFetch; return true;');

@@ -39,11 +39,11 @@ async function fixture(t, options = {}) {
     const output = outputFor(args);
     if (args[0] === 'eval') {
       if (options.metadataError && args.some(arg => arg.startsWith('nixpkgs#'))) throw new Error('package evaluation failed');
-      return { stdout: JSON.stringify({ homepage: githubUrl, mainProgram: 'hello', pname: 'hello', outputName: options.outputName ?? 'out', outputPath: output, ...options.metadata }) };
+      return { stdout: JSON.stringify({ homepage: githubUrl, mainProgram: 'hello', pname: 'hello', outputName: options.outputName ?? 'out', outputPath: output, ...options.metadata, ...options.metadataFor?.(args) }) };
     }
     if (args[0] === 'build') {
       await mkdir(path.join(output, 'bin'), { recursive: true });
-      await writeFile(path.join(output, 'bin/hello'), options.executable ?? '#!/bin/sh\nprintf "%s\\n" "$@"\n', { mode: 0o755 });
+      await writeFile(path.join(output, 'bin', options.metadataFor?.(args)?.mainProgram ?? 'hello'), options.executable ?? '#!/bin/sh\nprintf "%s\\n" "$@"\n', { mode: 0o755 });
       const suffix = options.outputName && options.outputName !== 'out' ? `-${options.outputName}` : '';
       const outLink = args[args.indexOf('--out-link') + 1] + suffix;
       await symlink(output, outLink);
@@ -121,11 +121,14 @@ test('a service of a Nix CLI autostarts by default, starts and stops separately,
   await act(installer, { action: 'start', componentId: service.id });
   assert.equal((await status()).state, 'active');
   assert.match((await status()).logsError, /hidden/);
-  await act(installer, { action: 'stop', componentId: service.id });
-  assert.equal((await status()).state, 'inactive');
-  assert.equal((await status()).autostart, true);
   await act(installer, { action: 'autostart', componentId: service.id, autostart: false });
   assert.equal((await status()).autostart, false);
+  assert.equal((await status()).state, 'active');
+  await act(installer, { action: 'stop', componentId: service.id });
+  assert.equal((await status()).state, 'inactive');
+  await act(installer, { action: 'autostart', componentId: service.id, autostart: true });
+  assert.equal((await status()).autostart, true);
+  assert.equal((await status()).state, 'inactive');
   await act(installer, { action: 'disable', componentId: service.id });
   await assert.rejects(readFile(service.activations.unit.path), { code: 'ENOENT' });
   await assert.rejects(installer.plan({ action: 'uninstall', componentId: cli.id }), { code: 'CONFLICT' });
@@ -221,10 +224,13 @@ test('Nix update and rollback stop the service on the old wrapper and start it o
   assert.deepEqual(seen, [['start', commit], ['stop', commit], ['start', newer], ['stop', newer], ['start', commit]]);
 });
 
-test('service setup preserves a competing unit and start reports an occupied TCP port', async t => {
-  const { installer, install, home } = await fixture(t, { serviceCommand: userManager() });
+test('service setup refuses duplicate monitored ports and preserves a competing unit', async t => {
+  let second = false;
+  const { installer, install, home } = await fixture(t, { serviceCommand: userManager(), metadataFor: () => ({ mainProgram: second ? 'other' : 'hello' }) });
   await install();
-  const [cli] = (await installer.snapshot()).receipts;
+  second = true;
+  await install('nixpkgs');
+  const [cli, otherCli] = (await installer.snapshot()).receipts;
   const server = createServer().listen(0, '127.0.0.1');
   t.after(() => new Promise(resolve => server.close(resolve)));
   await once(server, 'listening');
@@ -239,6 +245,7 @@ test('service setup preserves a competing unit and start reports an occupied TCP
   assert.match(await readFile(file, 'utf8'), /ExecStart=\/bin\/false/);
   await rm(file);
   await act(installer, body);
+  await assert.rejects(installer.plan({ ...body, componentId: otherCli.id }), { code: 'CONFLICT', message: new RegExp(`TCP ${port} is already configured`) });
   const { id } = (await installer.snapshot()).receipts.find(item => item.kind === 'service');
   await assert.rejects(act(installer, { action: 'start', componentId: id }), { code: 'CONFLICT', message: new RegExp(`TCP port ${port} is already listening`) });
   const status = await installer.serviceStatus(id);

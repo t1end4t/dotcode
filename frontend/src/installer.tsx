@@ -1,5 +1,10 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
+import { Cpu, Plus, Server, Terminal } from 'lucide-react';
+import { AttachReference, WorkspaceDialog } from './components/LocalWorkspace';
+import { workspaceDrag, type WorkspaceAttachment } from './workspaceAttachment';
 import type { ManageableItem } from './data/items';
+
+type Attach = (item: WorkspaceAttachment) => void;
 
 type ReceiptFields = {
   id: string;
@@ -56,9 +61,10 @@ type PluginReceipt = ReceiptFields & {
 };
 type ServiceStatus = { state: string; enabled?: boolean; autostart?: boolean; port?: number; listening?: boolean; error?: string;
   secretFile?: string; missingKeys?: string[]; secretError?: string };
-type ServiceReceipt = Omit<ReceiptFields, 'storePath'> & {
+export const serviceRunning = (state: string) => ['active', 'activating', 'reloading', 'refreshing'].includes(state);
+export type ServiceReceipt = Omit<ReceiptFields, 'storePath'> & {
   kind: 'service';
-  recipe: { backend: 'systemd'; source: Source; cliId: string; modelPath?: string };
+  recipe: { backend: 'systemd'; source: Source; cliId: string; args: string[]; secretKeys?: string[]; modelPath?: string };
   activations: { unit: Activation };
   service: ServiceStatus;
 };
@@ -144,109 +150,142 @@ function UninstallApproval({ plan, disabled, onApprove, onCancel }: { plan: Unin
   </form>;
 }
 
-function NewService({ cli, locked, act }: { cli: CliReceipt; locked: boolean; act: (body: Record<string, unknown>) => Promise<void> }) {
-  return <details className="w-full text-xs">
-    <summary className="cursor-pointer">Run {cli.name} as a service</summary>
-    <form className="mt-2 flex flex-col items-start gap-2" onSubmit={event => {
-      event.preventDefault();
-      const fields = new FormData(event.currentTarget);
-      const args = String(fields.get('args') ?? '').split(/\r?\n/).filter(line => line.length);
-      const port = String(fields.get('port') ?? '');
-      const secretKeys = String(fields.get('secretKeys') ?? '').split(/\s+/).filter(Boolean);
-      void act({ action: 'create-service', componentId: cli.id, args, ...(port && { port: Number(port) }), ...(secretKeys.length && { secretKeys }) });
-    }}>
-      <label className="w-full">CLI arguments (one per line, no shell or secrets)
-        <textarea className="block w-full rounded border border-(--ctp-surface2) bg-(--ctp-base) p-2" name="args" rows={3} disabled={locked} />
-      </label>
-      <label>TCP port to monitor (optional)
-        <input className="ml-2 rounded border border-(--ctp-surface2) bg-(--ctp-base) p-1" type="number" min={1} max={65535} name="port" disabled={locked} />
-      </label>
-      <label className="w-full">Required secret key names (optional, one per line)
-        <textarea className="block w-full rounded border border-(--ctp-surface2) bg-(--ctp-base) p-2" name="secretKeys" rows={2} disabled={locked} />
-        <span>Names only. Enter values in the local file after creation.</span>
-      </label>
-      <p>Configure the listener in the CLI arguments. Login autostart is on by default; creating the unit does not start it now.</p>
-      <button type="submit" className="rt-button rt-primary" disabled={locked}>Create service</button>
-    </form>
-  </details>;
-}
-
-function ServiceControls({ receipt, locked, act }: { receipt: ServiceReceipt; locked: boolean; act: (body: Record<string, unknown>) => Promise<void> }) {
-  const [details, setDetails] = useState<ServiceStatus>();
-  const [readError, setReadError] = useState('');
-  const [refresh, setRefresh] = useState(0);
+function useServiceStates(receipts: Receipt[]) {
+  const [read, setRead] = useState<{ receipts: Receipt[]; states?: Record<string, ServiceStatus>; error?: string }>();
   useEffect(() => {
-    if (locked) return;
+    if (!receipts.some(receipt => receipt.kind === 'service')) return;
     const controller = new AbortController();
-    const url = `/api/installer/services/${receipt.id}`;
     const load = async () => {
       try {
-        const response = await fetch(url, { signal: controller.signal });
+        const response = await fetch('/api/installer/services', { signal: controller.signal });
         const data = await response.json();
-        if (controller.signal.aborted) return;
         if (!response.ok) throw new Error(data.error || 'Could not read service status.');
-        setDetails(data);
-        setReadError('');
+        if (!controller.signal.aborted) setRead({ receipts, states: Object.fromEntries(data.services.map((status: ServiceStatus & { componentId: string }) => [status.componentId, status])) });
       } catch (error) {
-        if (!controller.signal.aborted) setReadError(error instanceof Error ? error.message : 'Could not read service status.');
+        if (!controller.signal.aborted) setRead(previous => ({ receipts, states: previous?.receipts === receipts ? previous.states : undefined, error: error instanceof Error ? error.message : 'Could not read service status.' }));
       }
     };
     void load();
-    // ponytail: poll visible services; add streaming only if live journal output is needed.
+    // ponytail: poll visible service states; use events if state needs to update instantly.
     const timer = window.setInterval(() => { if (!document.hidden) void load(); }, 10000);
     return () => { controller.abort(); window.clearInterval(timer); };
-  }, [receipt.id, locked, refresh]);
-  const info = details ?? receipt.service;
-  const enabled = info.enabled ?? receipt.activations.unit.enabled;
-  const running = ['active', 'activating', 'reloading', 'refreshing'].includes(info.state);
-  const error = info.error;
-  const change = (action: string, fields = {}) => {
-    void act({ action, componentId: receipt.id, ...fields }).then(() => setRefresh(value => value + 1));
+  }, [receipts]);
+  const states = read?.receipts === receipts ? read.states : undefined;
+  return { services: receipts.filter(receipt => receipt.kind === 'service').map(receipt => ({ ...receipt, service: states?.[receipt.id] ?? receipt.service })), error: read?.receipts === receipts ? read.error : undefined };
+}
+
+export function Services({ receipts, loaded, onChanged, onAttach }: { receipts: Receipt[]; loaded: boolean; onChanged: () => Promise<void>; onAttach: Attach }) {
+  const { services, error: readError } = useServiceStates(receipts);
+  const clis = receipts.filter(receipt => receipt.kind === 'cli');
+  const available = clis.filter(cli => cli.status === 'enabled' && !services.some(service => service.recipe.cliId === cli.id));
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [working, setWorking] = useState(false);
+  const [error, setError] = useState('');
+  const create = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (working) return;
+    const fields = new FormData(event.currentTarget);
+    const args = String(fields.get('args')).split(/\r?\n/).filter(Boolean);
+    const port = String(fields.get('port'));
+    const secretKeys = String(fields.get('secretKeys')).split(/\s+/).filter(Boolean);
+    setWorking(true); setError('');
+    try {
+      await executeInstallerAction({ action: 'create-service', componentId: fields.get('cli'), args, secretKeys, ...(port && { port: Number(port) }) });
+      dialog.current?.close();
+      await onChanged();
+    } catch (failure) { setError(failure instanceof Error ? failure.message : 'Could not create service.'); }
+    finally { setWorking(false); }
   };
-  return <section className="service-controls" aria-label={`Service ${receipt.name}`}>
-    <div className="service-meta">
-      <strong>{receipt.name}</strong><span>{info.state}</span>
-      {info.port !== undefined && <span>TCP {info.port} · {info.listening === undefined ? 'unknown' : info.listening ? 'listening' : 'not listening'}</span>}
-    </div>
-    <div className="flex flex-wrap gap-2">
-      <button type="button" role="switch" aria-label={`Enable ${receipt.name}`} aria-checked={enabled} disabled={locked || Boolean(error)}
-        className="rt-button" onClick={() => change(enabled ? 'disable' : 'enable')}>Unit: {enabled ? 'On' : 'Off'}</button>
-      <button type="button" role="switch" aria-label={`Autostart ${receipt.name} on login`} aria-checked={Boolean(info.autostart)} disabled={locked || !enabled || Boolean(error)}
-        className="rt-button" onClick={() => change('autostart', { autostart: !info.autostart })}>Login autostart: {info.autostart ? 'On' : 'Off'}</button>
-      <button type="button" disabled={locked || !enabled || Boolean(error) || info.state === 'deactivating' ||
-        !running && Boolean(info.secretError || info.missingKeys?.length)} className="rt-button"
-        onClick={() => change(running ? 'stop' : 'start')}>{running ? 'Stop' : 'Start'}</button>
-      <button type="button" disabled={locked || Boolean(error)} className="rt-button" onClick={() => change('uninstall')}>Remove service</button>
-    </div>
-    {info.secretFile && <p className="break-all text-xs">Secrets file: <code>{info.secretFile}</code></p>}
-    {Boolean(info.missingKeys?.length) && <p role="status" className="break-words text-xs">Fill in before starting: <code>{info.missingKeys?.join(', ')}</code></p>}
-    {(readError || error || info.secretError) && <p role="alert" className="text-xs text-(--ctp-red)">{readError || error || info.secretError}</p>}
-    <details className="text-xs">
-      <summary className="cursor-pointer">View recent logs locally</summary>
-      <p>Service logs may contain secrets, so DotCode does not load them.</p>
-      <code className="break-all">journalctl --user -u {receipt.name} -n 50</code>
+  return <>
+    <div className="library-heading"><div><h1>Services</h1><p>{loaded ? `${services.filter(receipt => serviceRunning(receipt.service.state)).length} running · ${services.length} configured` : 'Manage services created from installed CLIs.'}</p></div><button className="button primary" disabled={!loaded || working} onClick={() => { setError(''); dialog.current?.querySelector('form')?.reset(); dialog.current?.showModal(); }}><Plus size={16} />Create service</button></div>
+    {readError && <p role="alert" className="library-error">{readError}</p>}
+    {loaded && (services.length ? <section className="card-grid service-grid" aria-label="Managed services">{services.map(receipt => <ServiceControls key={receipt.id} receipt={receipt} cli={clis.find(cli => cli.id === receipt.recipe.cliId)} onChanged={onChanged} onAttach={onAttach} />)}</section> : <div className="empty workspace-empty"><Server size={22} /><h2>No services configured</h2><p>Create a service from an enabled CLI.</p></div>)}
+    <WorkspaceDialog title="Create service" dialogRef={dialog}>
+      {available.length ? <form className="workspace-form" onSubmit={event => void create(event)}>
+        <label>Enabled CLI<select name="cli" required defaultValue="" disabled={working}><option value="" disabled>Choose a CLI</option>{available.map(cli => <option value={cli.id} key={cli.id}>{cli.name}</option>)}</select></label>
+        <label>TCP port to monitor <span>(optional)</span><input type="number" name="port" min={1} max={65535} placeholder="8080" disabled={working} /></label>
+        <details className="workspace-disclosure"><summary>Arguments and secret names</summary><label>Arguments <span>(one per line)</span><textarea name="args" rows={3} disabled={working} placeholder="No shell commands or secrets" /></label><label>Required environment variable names <span>(no values)</span><textarea name="secretKeys" rows={2} disabled={working} placeholder="API_KEY" /></label></details>
+        <p>Configure the listener in the CLI arguments. Login autostart is on by default; creating the unit does not start it now.</p>
+        {error && <p role="alert" className="library-error">{error}</p>}
+        <footer><button type="button" className="button" onClick={() => dialog.current?.close()}>Cancel</button><button className="button primary" disabled={working}>Create service</button></footer>
+      </form> : <div className="workspace-form"><p>No enabled CLI is available. Enable a CLI in Library or choose one that does not already have a service.</p><footer><a className="button primary" href="#library" onClick={() => dialog.current?.close()}>Go to Library</a></footer></div>}
+    </WorkspaceDialog>
+  </>;
+}
+
+function ServiceControls({ receipt, cli, onChanged, onAttach }: { receipt: ServiceReceipt; cli?: CliReceipt; onChanged: () => Promise<void>; onAttach: Attach }) {
+  const [working, setWorking] = useState(false);
+  const [actionError, setActionError] = useState('');
+  const [notice, setNotice] = useState('');
+  const [approval, setApproval] = useState<UninstallPlan>();
+  const locked = working || Boolean(approval);
+  const dialog = useRef<HTMLDialogElement>(null);
+  const info = receipt.service;
+  const enabled = info.enabled ?? receipt.activations.unit.enabled;
+  const running = serviceRunning(info.state);
+  const failed = info.state === 'failed';
+  const blocked = locked || Boolean(info.error);
+  const attachment: WorkspaceAttachment = { kind: 'service', id: receipt.id, label: receipt.name };
+  const apply = async (operation: () => Promise<InstallerResult>) => {
+    setWorking(true); setActionError(''); setNotice(''); setApproval(undefined);
+    try {
+      const result = await operation();
+      if (result.approval && 'dataPaths' in result.approval) setApproval(result.approval);
+      else await onChanged();
+      setNotice(result.warnings?.join(' ') ?? '');
+    } catch (error) { setActionError(error instanceof Error ? error.message : 'Service action failed.'); }
+    finally { setWorking(false); }
+  };
+  const change = (action: string, fields = {}) => void apply(() => executeInstallerAction({ action, componentId: receipt.id, ...fields }));
+  const planRemoval = () => void apply(async () => {
+    const plan = await postInstaller('plan', { action: 'uninstall', componentId: receipt.id });
+    return { approval: { ...plan, dataPaths: plan.dataPaths ?? [] } };
+  });
+  return <article className="tool-card service-preview-card" aria-label={receipt.name} {...workspaceDrag(attachment)}>
+    <header><span className="row-icon"><Server size={18} aria-hidden="true" /></span><h2>{receipt.name}</h2><span className={`status ${failed || info.error ? 'conflict' : running ? 'enabled' : 'available'}`}><span className="status-dot" />{info.error ? 'Unavailable' : failed ? 'Failed' : running ? 'Running' : info.state === 'inactive' ? 'Stopped' : info.state}</span></header>
+    <dl className="workspace-facts"><dt>CLI</dt><dd><code>{cli?.name ?? 'Unavailable'}</code></dd><dt>Monitored port</dt><dd>{info.port === undefined ? 'None' : <>TCP {info.port}{info.listening !== undefined && (info.listening ? ' · listening' : ' · not listening')}</>}</dd>{receipt.recipe.modelPath && <><dt>Model</dt><dd title={receipt.recipe.modelPath}>{receipt.recipe.modelPath.split('/').at(-1)}</dd></>}</dl>
+    <details className="workspace-disclosure"><summary>Configuration</summary>
+      {receipt.recipe.args?.length > 0 && <p><code>{receipt.recipe.args.join(' · ')}</code></p>}
+      {info.secretFile && <p className="break-all text-xs">Secrets file: <code>{info.secretFile}</code></p>}
+      <button type="button" role="switch" aria-label={`Enable ${receipt.name}`} aria-checked={enabled} disabled={blocked} className="button" onClick={() => change(enabled ? 'disable' : 'enable')}>Unit: {enabled ? 'On' : 'Off'}</button>
     </details>
-  </section>;
+    {Boolean(info.missingKeys?.length) && <p role="status" className="text-xs">Fill in before starting: <code>{info.missingKeys?.join(', ')}</code></p>}
+    {(actionError || info.error || info.secretError) && <p role="alert" className="library-error">{actionError || info.error || info.secretError}</p>}
+    {notice && <p role="status" className="text-xs">{notice}</p>}
+    <div className="service-login"><span>Start at login</span><button type="button" role="switch" aria-label={`Start ${receipt.name} at login`} aria-checked={Boolean(info.autostart)} disabled={blocked || !enabled} className="enable-switch" onClick={() => change('autostart', { autostart: !info.autostart })}><span className="switch-track"><span /></span></button></div>
+    {approval && <UninstallApproval plan={approval} disabled={working} onCancel={() => setApproval(undefined)} onApprove={paths => void apply(() => postInstaller('execute', { planId: approval.id, approvedRemovals: paths }))} />}
+    <footer><AttachReference item={attachment} onAttach={onAttach} /><div className="row-actions">
+      <button type="button" className="text-button" aria-label={`Remove ${receipt.name}`} disabled={blocked} onClick={planRemoval}>Remove</button>
+      <button className="button" aria-label={`Logs for ${receipt.name}`} onClick={() => dialog.current?.showModal()}><Terminal size={14} />Logs</button>
+      <button type="button" aria-label={`${running ? 'Stop' : 'Start'} ${receipt.name}`} disabled={blocked || !enabled || info.state === 'deactivating' || !running && Boolean(info.secretError || info.missingKeys?.length)} className={`button${running ? '' : ' primary'}`} onClick={() => change(running ? 'stop' : 'start')}>{running ? 'Stop' : 'Start'}</button>
+    </div></footer>
+    <WorkspaceDialog title={`Logs · ${receipt.name}`} dialogRef={dialog}><div className="workspace-form"><p>Logs may contain secrets. View them locally:</p><code className="break-all">journalctl --user -u {receipt.name} -n 50</code></div></WorkspaceDialog>
+  </article>;
 }
 
 export type Model = { path: string; name: string; size: number; quant: string | null; mmproj: { path: string; name: string; size: number } | null; mmprojConflict?: boolean };
 
-export function ModelList({ models, services, locked, onAction }: { models: Model[]; services: ServiceReceipt[]; locked: boolean; onAction: (body: Record<string, unknown>) => void }) {
+const modelAttachment = (path: string, name: string): WorkspaceAttachment => ({ kind: 'model', id: path, label: name });
+export function ModelList({ models, services, locked, onAction, onAttach }: { models: Model[]; services: ServiceReceipt[]; locked: boolean; onAction: (body: Record<string, unknown>) => void; onAttach?: Attach }) {
   return models.length ? <ul aria-label="Models">{models.map(model => {
     const attached = services.filter(service => service.recipe.modelPath === model.path);
-    return <li key={model.path} className="mb-3 break-all">
-      <strong>{model.name}</strong> · {model.size.toLocaleString()} bytes{model.quant && ` · ${model.quant}`}{model.mmproj && ` · mmproj: ${model.mmproj.name} (${model.mmproj.size.toLocaleString()} bytes)`}<br /><code>{model.path}</code>
-      {attached.length > 0 && <p>Attached to {attached.map(service => service.name).join(', ')}. Replace the Model or remove the service before deleting.</p>}
-      {model.mmprojConflict && <p>Multiple mmproj files match. Keep one match or use an exact filename match before attaching.</p>}
-      <div className="flex flex-wrap gap-2 mt-2">
-        {services.filter(service => !attached.includes(service) && service.status !== 'conflict').map(service => <button key={service.id} type="button" className="rt-button" disabled={locked || model.mmprojConflict} onClick={() => onAction({ action: 'attach-model', componentId: service.id, modelPath: model.path })}>{service.recipe.modelPath ? 'Replace Model for' : 'Attach to'} {service.name}</button>)}
-        <button type="button" className="rt-button" disabled={locked || attached.length > 0} onClick={() => onAction({ action: 'delete-model', modelPath: model.path })}>Delete {model.name}</button>
-      </div>
-    </li>;
+    const reference = modelAttachment(model.path, model.name);
+    return <li key={model.path} {...workspaceDrag(reference)}><Cpu size={16} aria-hidden="true" /><div>
+      <h3>{model.name}</h3><p>{model.size.toLocaleString()} bytes{model.quant && ` · ${model.quant}`}{model.mmproj && ` · mmproj: ${model.mmproj.name} (${model.mmproj.size.toLocaleString()} bytes)`}</p>
+      {onAttach && <AttachReference item={reference} onAttach={onAttach} />}
+      <details className="workspace-disclosure"><summary>Manage file</summary><p><code>{model.path}</code></p>
+        {attached.length > 0 && <p>Attached to {attached.map(service => service.name).join(', ')}. Replace the Model or remove the service before deleting.</p>}
+        {model.mmprojConflict && <p>Multiple mmproj files match. Keep one match or use an exact filename match before attaching.</p>}
+        <div className="row-actions">
+          {services.filter(service => !attached.includes(service) && service.status !== 'conflict').map(service => <button key={service.id} type="button" className="button" disabled={locked || model.mmprojConflict} onClick={() => onAction({ action: 'attach-model', componentId: service.id, modelPath: model.path })}>{service.recipe.modelPath ? 'Replace Model for' : 'Attach to'} {service.name}</button>)}
+          <button type="button" className="button" disabled={locked || attached.length > 0} onClick={() => onAction({ action: 'delete-model', modelPath: model.path })}>Delete {model.name}</button>
+        </div>
+      </details>
+    </div></li>;
   })}</ul> : <p>No models found.</p>;
 }
 
-export function Models({ items, onChanged }: { items: ManageableItem[]; onChanged: () => Promise<void> }) {
+export function Models({ receipts, onChanged, onAttach }: { receipts: Receipt[]; onChanged: () => Promise<void>; onAttach: Attach }) {
   const [models, setModels] = useState<Model[]>();
   const [error, setError] = useState('');
   const [working, setWorking] = useState(false);
@@ -261,7 +300,8 @@ export function Models({ items, onChanged }: { items: ManageableItem[]; onChange
     }).catch(failure => { if (!controller.signal.aborted) setError(failure instanceof Error ? failure.message : 'Could not load models.'); });
     return () => controller.abort();
   }, [refresh]);
-  const services = items.flatMap(item => (item.installedComponents ?? []).filter((receipt): receipt is ServiceReceipt => receipt.kind === 'service'));
+  const { services, error: serviceError } = useServiceStates(receipts);
+  const active = services.filter(service => service.recipe.modelPath && serviceRunning(service.service.state));
   const action = async (body: Record<string, unknown>) => {
     setWorking(true); setError('');
     try {
@@ -278,13 +318,10 @@ export function Models({ items, onChanged }: { items: ManageableItem[]; onChange
     finally { setWorking(false); }
   };
   return <>
-    <div className="library-heading"><div><h1 id="models-heading">Models</h1>
-      <p>Attach to services that accept llama.cpp’s <code>--model</code> and <code>--mmproj</code> flags.</p></div>
+    <div className="library-heading"><div><h1>Models</h1><p>{active.length} running{models && ` · ${models.length} on disk`}</p></div>
       <button type="button" className="button" disabled={working || Boolean(approval)} onClick={() => setRefresh(value => value + 1)}>Refresh Models</button>
     </div>
-    <section className="unmanaged-inventory skill-controls" aria-labelledby="models-heading">
-    {error && <p role="alert" className="library-error">{error}</p>}
-    {models ? <ModelList models={models} services={services} locked={working || Boolean(approval)} onAction={body => void action(body)} /> : !error && <p role="status">Loading models…</p>}
+    {(error || serviceError) && <p role="alert" className="library-error">{error || serviceError}</p>}
     {approval && <section className="update-approval" aria-label="Review model action">
       <strong>{approval.action === 'delete-model' ? 'Delete model' : 'Attach model'}</strong>
       {approval.description && <p>{approval.description}</p>}<p><code className="break-all">{approval.modelPath}</code></p>
@@ -292,11 +329,26 @@ export function Models({ items, onChanged }: { items: ManageableItem[]; onChange
       <div className="flex flex-wrap gap-2"><button type="button" className="rt-button rt-primary" disabled={working} onClick={() => void approve()}>Approve {approval.action === 'delete-model' ? 'deletion' : 'attachment'}</button>
       <button type="button" className="rt-button" disabled={working} onClick={() => setApproval(undefined)}>Cancel</button></div>
     </section>}
-    </section>
+    <div className="model-workspace">
+      <section className="running-models" aria-labelledby="running-models"><h2 id="running-models">Running models</h2>{active.length ? active.map(service => {
+        const path = service.recipe.modelPath!;
+        const model = models?.find(entry => entry.path === path);
+        const reference = modelAttachment(path, model?.name ?? path.split('/').at(-1)!);
+        return <article className="running-model" key={service.id} {...workspaceDrag(reference)}>
+          <header><span className="row-icon"><Cpu size={20} aria-hidden="true" /></span><div><h3>{reference.label}</h3><p>{service.name}{model?.quant && ` · ${model.quant}`}</p></div><span className="status enabled"><span className="status-dot" />Running</span></header>
+          <dl className="workspace-facts"><dt>Generation speed</dt><dd>Not measured</dd><dt>Time to first token</dt><dd>Not measured</dd><dt>Peak RAM / VRAM</dt><dd>Not measured</dd></dl>
+          <footer><AttachReference item={reference} onAttach={onAttach} /></footer>
+        </article>;
+      }) : <p className="model-empty-note">No models running. Start a service with a Model attached.</p>}</section>
+      <section className="model-files" aria-labelledby="model-files"><h2 id="model-files">Files on disk</h2>
+        <p className="section-meta">Attach to services that support llama.cpp Model flags.</p>
+        {models ? <ModelList models={models} services={services} locked={working || Boolean(approval)} onAction={body => void action(body)} onAttach={onAttach} /> : !error && <p role="status">Loading models…</p>}
+      </section>
+    </div>
   </>;
 }
 
-export function InstallerControls({ item, onChanged, onInstall, installDisabled, serviceView = false }: { item: ManageableItem; onChanged: () => Promise<void>; onInstall?: (kind?: InstallKind) => void; installDisabled?: boolean; serviceView?: boolean }) {
+export function InstallerControls({ item, onChanged, onInstall, installDisabled }: { item: ManageableItem; onChanged: () => Promise<void>; onInstall?: (kind?: InstallKind) => void; installDisabled?: boolean }) {
   const [working, setWorking] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
@@ -352,8 +404,7 @@ export function InstallerControls({ item, onChanged, onInstall, installDisabled,
   };
   return <div className="skill-controls flex flex-col gap-2" onClick={event => event.stopPropagation()} aria-busy={working}>
     {receipts.map(receipt => {
-      if (receipt.kind === 'service') return serviceView ? <ServiceControls key={receipt.id} receipt={receipt} locked={locked} act={act} /> : null;
-      if (serviceView) return null;
+      if (receipt.kind === 'service') return null;
       const hasService = receipt.kind === 'cli' && receipts.some(item => item.kind === 'service' && item.recipe.cliId === receipt.id);
       const variantText = 'variant' in receipt.recipe && receipt.recipe.variant
         ? ` · ${variantLabels[receipt.recipe.variant]} (${receipt.recipe.source.asset})` : '';
@@ -368,7 +419,7 @@ export function InstallerControls({ item, onChanged, onInstall, installDisabled,
       {versionControls(receipt)}
       <button type="button" disabled={locked || hasService} className="rt-button" onClick={() => act({ action: 'uninstall', componentId: receipt.id })}>Uninstall</button>
       {hasService ? <p className="w-full text-xs">Manage the service in <a className="workspace-link" href="#services">Services</a>. Remove it before disabling or uninstalling this CLI.</p>
-        : <NewService cli={receipt} locked={locked || receipt.status !== 'enabled'} act={act} />}
+        : receipt.status === 'enabled' && <a className="workspace-link" href="#services">Run as a service</a>}
       {receipt.needsPath && <p className="text-xs">Add {receipt.activations.cli.path.slice(0, receipt.activations.cli.path.lastIndexOf('/'))} to PATH to run {receipt.name}.</p>}
       {receipt.error && <p role="alert" className="text-xs text-(--ctp-red)">{receipt.error}</p>}
     </div> : receipt.kind !== 'skill' ? (() => {
@@ -406,7 +457,7 @@ export function InstallerControls({ item, onChanged, onInstall, installDisabled,
     </div>;
     })}
     {/* Without a Receipt, an existing installation remains display-only. */}
-    {!serviceView && (item.installed && !receipts.length
+    {item.installed && !receipts.length
       ? <span className="text-xs" title="Installed without DotCode. Manage it with the tool that installed it.">Unmanaged · display only</span>
       : !receipts.length ? installButton('Install') : <>
         {!hasCli && mayHaveCli && installButton('Install CLI', 'cli')}
@@ -415,7 +466,7 @@ export function InstallerControls({ item, onChanged, onInstall, installDisabled,
         {hasRemainingSubagent && installButton('Install subagent', 'subagent')}
         {hasRemainingPlugin && installButton('Install plugin', 'plugin')}
         {hasRemainingSkill && installButton('Install skill', 'skill')}
-      </>)}
+      </>}
     {approval && (approval.action === 'uninstall'
       ? <UninstallApproval plan={approval} disabled={working} onCancel={() => setApproval(undefined)}
           onApprove={paths => void apply(() => postInstaller('execute', { planId: approval.id, approvedRemovals: paths }))} />

@@ -154,11 +154,12 @@ the reference and reads the token from the environment at startup.
 
 Built with React, TypeScript, Vite, and Express. Server code is in `backend/`, the UI in `frontend/src/`.
 
-### Library UI
+### Workspace UI
 
-`npm run dev` serves the Library UI at **http://127.0.0.1:3000/**,
-and `npm run build` bundles it for `npm start`. The entry and styles are
-`frontend/src/main.tsx` and `frontend/src/index.css`.
+`direnv exec . npm run dev` serves the connected workspace at **http://127.0.0.1:3000/**.
+Create or control services from installed CLIs, review local GGUF files, and search detected Unmanaged installations. Service logs stay local; the Logs button shows the `journalctl` command. Migration drafts do not change existing installations.
+Settings can export repository and Component references or save an import as a browser-local restore list; importing does not install anything.
+`npm run build` bundles the workspace for `npm start`.
 
 Run `direnv exec . npm run dev:ui` for the standalone UI preview at
 **http://127.0.0.1:5173/**. It uses sample data, does not call the backend,
