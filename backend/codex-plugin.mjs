@@ -90,7 +90,7 @@ export function createCodexPlugin({ home, env, checkParents, optionalStat, fromN
     return { marketplace, pluginId: `${name}@${marketplace}`, path: path.join(cache, marketplace, name) };
   };
 
-  async function inspectState(receipt, installing = false, allowMissing = false) {
+  async function inspectState(receipt, { installing = false, allowMissing = false } = {}) {
     const { path: target, marketplace, pluginId } = receipt.activations.plugin;
     const saved = await readConfig();
     const { plugins, marketplaces } = saved.parsed;
@@ -115,7 +115,7 @@ export function createCodexPlugin({ home, env, checkParents, optionalStat, fromN
   }
 
   async function inspect(receipt, installing) {
-    const { saved, entry } = await inspectState(receipt, Boolean(installing));
+    const { saved, entry } = await inspectState(receipt, { installing });
     return { plugin: { path: receipt.activations.plugin.path, enabled: entry?.enabled ?? false, configStamp: saved.stamp } };
   }
 
@@ -136,7 +136,7 @@ export function createCodexPlugin({ home, env, checkParents, optionalStat, fromN
 
   async function install(receipt, expected, enabled = true) {
     const { marketplace, pluginId, path: target } = receipt.activations.plugin;
-    const { saved } = await inspectState(receipt, true);
+    const { saved } = await inspectState(receipt, { installing: true });
     checkApproval(expected, saved);
     // Put the isolated home on the cache filesystem so publication does not copy partially.
     await mkdir(directory, { recursive: true, mode: 0o700 });
@@ -156,7 +156,7 @@ export function createCodexPlugin({ home, env, checkParents, optionalStat, fromN
       const info = await optionalStat(stagedVersion);
       if (installed.installedPath !== stagedVersion || !info?.isDirectory() ||
           !isDeepStrictEqual(await readdir(stagedMarket), [receipt.name]) || !isDeepStrictEqual(await readdir(path.dirname(stagedVersion)), [version])) conflict(target);
-      const latest = await inspectState(receipt, true);
+      const latest = await inspectState(receipt, { installing: true });
       if (latest.saved.stamp !== saved.stamp) unsafe();
       // Create the marketplace directory exclusively so we never replace an Unmanaged cache.
       await mkdir(cache, { recursive: true, mode: 0o700 });
@@ -198,7 +198,7 @@ export function createCodexPlugin({ home, env, checkParents, optionalStat, fromN
   }
 
   async function inspectRetained(receipt) {
-    const { saved, entry } = await inspectState(receipt, false, true);
+    const { saved, entry } = await inspectState(receipt, { allowMissing: true });
     if (!entry) return;
     if (entry.enabled !== false) conflict(receipt.activations.plugin.path);
     return { plugin: { configStamp: saved.stamp } };

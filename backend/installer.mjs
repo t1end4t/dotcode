@@ -595,7 +595,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     }
     if (action === 'install') await installComponents(entries, saved);
     else if (action === 'update' || action === 'rollback') return changeVersion(entries[0], saved);
-    else await manageComponent(entries[0], action, saved.receipts);
+    else await manageComponent(entries[0], action, saved);
     return { ok: true };
   }
 
@@ -699,7 +699,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
         if (switching) await adapter.setEnabled(receipt, enabled);
         if (registered) {
           if (existing && switching) await adapter.setEnabled(candidate, false);
-          if (!existing) await adapter.uninstall(candidate);
+          if (!existing) await adapter.uninstall(candidate, undefined, { retiring: true });
         }
       } catch (recovery) {
         fail('RECOVERY_FAILED', `${error.message} Could not restore plugin registrations: ${recovery.message}. Both Store versions were kept.`);
@@ -809,7 +809,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
       for (const old of receipt.retired) {
         try {
           if (!activePaths.has(old.storePath) && !await versionInUse(old)) {
-            if (old.kind === 'plugin') await uninstallRetainedPlugin(old);
+            if (old.kind === 'plugin') await uninstallRetainedPlugin(old, { retiring: true });
             await removeStore(old, kind);
             changed = true;
             continue;
@@ -824,10 +824,12 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     return warnings;
   }
 
-  async function uninstallRetainedPlugin(receipt) {
+  async function uninstallRetainedPlugin(receipt, options) {
     const adapter = pluginAgent(receipt.agent);
-    const current = await adapter.inspectRetained(receipt);
-    if (current) return adapter.uninstall(receipt, current);
+    const current = await adapter.inspectRetained(receipt, options);
+    if (!current) return;
+    if (!options?.retiring) await checkStore(receipt, plugin);
+    return adapter.uninstall(receipt, current, options);
   }
 
   async function retryCleanup() {
@@ -860,7 +862,8 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     return false;
   }
 
-  async function manageComponent({ receipt, activationKey, current }, action, receipts) {
+  async function manageComponent({ receipt: planned, activationKey, current }, action, { receipts, raw }) {
+    const receipt = receipts.find(item => item.id === planned.id);
     const kind = kinds.get(receipt.kind);
     await checkStore(receipt, kind);
     if (action === 'pin' || action === 'unpin') {
@@ -902,10 +905,10 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
       } catch (error) {
         for (const { version, target } of quarantined.reverse()) await rename(target, version.storePath);
         for (const target of removed) await createActivation(receipt, kind, target);
-        if (restoreActivation) {
-          await restoreActivation();
-          await save(receipts);
-        }
+        if (restoreActivation) await restoreActivation();
+        // Claude can restore inside a failed uninstall before returning a callback.
+        if ((restoreActivation || receipt.kind === 'plugin') &&
+            !isDeepStrictEqual(JSON.parse(raw).receipts, receipts)) await save(receipts);
         throw error;
       }
       for (const { version, target } of quarantined) await removeStore(version, kind, target);
@@ -948,6 +951,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
       await save([...saved.receipts, ...entries.map(({ receipt }) => receipt)]);
     } catch (error) {
       for (const { receipt, kind, created } of installed.reverse()) {
+        if (error.code === 'RECOVERY_FAILED' && receipt.kind === 'plugin' && !created.length) continue;
         for (const target of created) {
           if (kind.uninstallActivation) await kind.uninstallActivation(receipt);
           else if (kind.deleteActivation) await deleteActivation(receipt, kind, target);

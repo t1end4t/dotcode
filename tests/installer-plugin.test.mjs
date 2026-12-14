@@ -247,7 +247,7 @@ async function pluginFixture(t, files = marketFiles) {
   const settings = { enabledPlugins: { [unrelated]: true }, extraKnownMarketplaces: { 'user-market': { source: { source: 'github', repo: 'other/plugins' } } } };
   const known = { 'user-market': { source: settings.extraKnownMarketplaces['user-market'].source, installLocation: '/other/market' } };
   const installed = { version: 2, plugins: { [unrelated]: [other] } };
-  let config, afterPluginCommand;
+  let config, afterPluginCommand, beforePluginCommand;
   const persist = async () => {
     await mkdir(path.join(config, 'plugins'), { recursive: true });
     await Promise.all([['settings.json', settings], ['plugins/known_marketplaces.json', known], ['plugins/installed_plugins.json', installed]]
@@ -263,6 +263,7 @@ async function pluginFixture(t, files = marketFiles) {
       assert.equal(args[args.indexOf('--scope') + 1], 'user');
       calls.push(args);
       const target = args.at(-1);
+      await beforePluginCommand?.(args, target);
       if (args[1] === 'marketplace' && args[2] === 'add') {
         const catalog = JSON.parse(await readFile(path.join(target, '.claude-plugin/marketplace.json'), 'utf8'));
         assert.deepEqual(catalog.plugins.map(plugin => plugin.name), ['first']);
@@ -288,6 +289,7 @@ async function pluginFixture(t, files = marketFiles) {
           settings.enabledPlugins[target] = true;
         } else if (args[1] === 'uninstall') {
           assert.ok(args.includes('--keep-data'));
+          await rm(installed.plugins[target][0].installPath, { recursive: true });
           delete installed.plugins[target];
           delete settings.enabledPlugins[target];
         } else if (['enable', 'disable'].includes(args[1])) settings.enabledPlugins[target] = args[1] === 'enable';
@@ -300,7 +302,8 @@ async function pluginFixture(t, files = marketFiles) {
   });
   config = path.join(values.home, '.claude');
   await persist();
-  return { ...values, calls, settings, known, installed, unrelated, other, persist, onCommand(callback) { afterPluginCommand = callback; } };
+  return { ...values, calls, settings, known, installed, unrelated, other, persist,
+    onCommand(callback) { afterPluginCommand = callback; }, beforeCommand(callback) { beforePluginCommand = callback; } };
 }
 
 test('approval installs the pinned plugin; lifecycle targets only its recorded registration', async t => {
@@ -380,8 +383,33 @@ test('Claude restores the active plugin when switching fails after changing enab
   assert.equal((await installer.snapshot()).receipts[0].version, 'b'.repeat(40));
 });
 
+test('a partial Claude uninstall preserves the active and rollback registrations', async t => {
+  const { installer, publish, beforeCommand } = await pluginFixture(t);
+  const { candidates: [{ recipe }] } = await installer.detect({ githubUrl });
+  await installer.execute((await installer.plan({ action: 'install', githubUrl, recipe })).id);
+  const [first] = (await installer.snapshot()).receipts;
+  const change = async action => installer.execute((await installer.plan({ action, componentId: first.id })).id);
+  publish('b'.repeat(40));
+  await change('update');
+  const [next] = (await installer.snapshot()).receipts;
+  beforeCommand((args, target) => {
+    if (args[1] === 'marketplace' && args[2] === 'remove' && target === next.activations.plugin.marketplace) {
+      throw new Error('Marketplace removal failed after plugin uninstall');
+    }
+  });
+  await assert.rejects(change('uninstall'), { code: 'SOURCE_ERROR' });
+  const [unchanged] = (await installer.snapshot()).receipts;
+  assert.equal(unchanged.version, next.version);
+  assert.equal(unchanged.status, 'enabled');
+  beforeCommand(undefined);
+  await change('rollback');
+  const [restored] = (await installer.snapshot()).receipts;
+  assert.equal(restored.version, commit);
+  assert.equal(restored.status, 'enabled');
+});
+
 test('Claude plugin update verifies the new registration before switching and can roll back offline', async t => {
-  const { installer, publish, calls, settings, known, installed, unrelated, other } = await pluginFixture(t);
+  const { installer, publish, calls, settings, known, installed, unrelated, other, beforeCommand } = await pluginFixture(t);
   const { candidates: [{ recipe }] } = await installer.detect({ githubUrl });
   await installer.execute((await installer.plan({ action: 'install', githubUrl, recipe })).id);
   const [first] = (await installer.snapshot()).receipts;
@@ -419,12 +447,21 @@ test('Claude plugin update verifies the new registration before switching and ca
 
   await installer.execute((await plan('disable')).id);
   publish('c'.repeat(40));
-  await update();
+  beforeCommand((args, target) => {
+    if (args[1] === 'marketplace' && args[2] === 'remove' && target === next.activations.plugin.marketplace) {
+      throw new Error('Marketplace removal failed after retirement');
+    }
+  });
+  assert.ok((await update()).warnings.length);
   const [latest] = (await installer.snapshot()).receipts;
   assert.equal(latest.status, 'disabled');
   assert.equal(latest.previous.version, commit);
-  assert.equal(latest.retired, undefined);
+  assert.equal(latest.retired[0].version, second);
   assert.ok(!installed.plugins[nextId]);
+  assert.ok(known[next.activations.plugin.marketplace]);
+  beforeCommand(undefined);
+  await installer.retryCleanup();
+  assert.equal((await installer.snapshot()).receipts[0].retired, undefined);
   assert.ok(!known[next.activations.plugin.marketplace]);
   await assert.rejects(readFile(path.join(next.storePath, '.claude-plugin/marketplace.json')), { code: 'ENOENT' });
   await installer.execute((await plan('uninstall')).id);
