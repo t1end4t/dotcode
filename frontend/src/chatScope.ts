@@ -1,12 +1,13 @@
 import { repoKey } from './components/GitHubSearch';
+import { attachmentKey, type WorkspaceAttachment } from './workspaceAttachment';
 
-type Scope = { githubUrls?: string[]; installCardId?: string | null };
+type Scope = { githubUrls?: string[]; installCardId?: string | null; workspace?: Pick<WorkspaceAttachment, 'kind' | 'id'>[] };
 
 // History is reusable by scope; suggested answers belong to one visit to that scope.
-export const chatScope = ({ installCardId, githubUrls = [] }: Scope) =>
-  JSON.stringify(installCardId ? ['install', installCardId] : githubUrls.map(repoKey).sort());
+export const chatScope = ({ installCardId, githubUrls = [], workspace = [] }: Scope) =>
+  JSON.stringify(installCardId ? ['install', installCardId] : [...githubUrls.map(repoKey).sort(), ...workspace.map(attachmentKey).sort()]);
 
-type ChatScope = { githubUrls: string[]; installCardId: string | null; choiceGeneration: number };
+type ChatScope = { githubUrls: string[]; installCardId: string | null; choiceGeneration: number; workspace?: WorkspaceAttachment[] };
 
 export function updateChatScope(previous: ChatScope, change: Partial<Omit<ChatScope, 'choiceGeneration'>>): ChatScope {
   const next = { ...previous, ...change };

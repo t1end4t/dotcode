@@ -356,13 +356,17 @@ export function attachApi(app, {
     next();
   };
   app.post('/api/ai/chat', requirePairing, express.json({ limit: '128kb' }), async (req, res) => {
-    const { message, githubUrls = [], installCardId, history = [] } = req.body ?? {};
+    const { message, githubUrls = [], installCardId, history = [], workspace = [] } = req.body ?? {};
     if (typeof message !== 'string' || !message.trim() || message.length > 4000 || !Array.isArray(history) || history.length > 8 ||
         history.some(entry => !['user', 'assistant'].includes(entry?.role) || typeof entry.text !== 'string' || entry.text.length > 4000)) {
       return res.status(400).json({ error: 'Enter a message of up to 4,000 characters.' });
     }
     if (installCardId !== undefined && (typeof installCardId !== 'string' || !installCardId)) {
       return res.status(400).json({ error: 'Choose a Card from the Library.' });
+    }
+    if (!Array.isArray(workspace) || workspace.length > 8 || (installCardId !== undefined && workspace.length > 0) ||
+        workspace.some(item => !['service', 'model', 'unmanaged'].includes(item?.kind) || typeof item.id !== 'string' || !item.id.trim() || item.id.length > 8192)) {
+      return res.status(400).json({ error: 'Choose up to eight workspace references outside Card Install.' });
     }
     if (!Array.isArray(githubUrls)) return res.status(400).json({ error: 'Attachments must be a list of GitHub repository URLs.' });
     let repos;
@@ -392,9 +396,33 @@ export function attachApi(app, {
         }
       }
       signal.throwIfAborted();
+      const resolvedWorkspace = [];
+      if (workspace.length) {
+        try {
+          const [services, models, unmanaged] = await whenIdle(() => Promise.all([
+            workspace.some(item => item.kind === 'service') ? installer.serviceStatus().then(result => result.services) : [],
+            workspace.some(item => item.kind === 'model') ? installer.listModels().then(result => result.models) : [],
+            workspace.some(item => item.kind === 'unmanaged') ? installer.unmanaged().then(result => result.items) : [],
+          ]))();
+          const seen = new Set();
+          for (const { kind, id } of workspace) {
+            const key = `${kind}:${id}`;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            const match = kind === 'service' ? services.find(item => item.componentId === id)
+              : kind === 'model' ? models.find(item => item.path === id)
+              : unmanaged.find(item => JSON.stringify([item.kind, item.agent ?? '', item.name, item.path]) === id);
+            if (!match) throw new InstallerError('NOT_FOUND', 'An attached workspace item is no longer available. Remove it and attach it again.');
+            resolvedWorkspace.push({ kind, item: kind === 'service' ? { componentId: match.componentId, unit: match.unit, state: match.state,
+              port: match.port, listening: match.listening, autostart: match.autostart } : match });
+          }
+        } catch (error) { return installerFailure(res, error); }
+      }
+      signal.throwIfAborted();
       const tools = [...readTools, 'plan', 'plan_status'];
       const scope = assistant = { token: newBearer(), tools, card, planIds: new Set(), signal };
       const { reply, choices } = await answerChat({ message: message.trim(), githubUrls: card ? [card.githubUrl] : repos, card,
+        ...(resolvedWorkspace.length && { workspace: resolvedWorkspace }),
         history: history.map(({ role, text }) => ({ role, text })), mcpUrl: `${origin}/mcp`,
         token: scope.token, tools, signal, createCodex });
       const plans = installer.listPlans().filter(plan => scope.planIds.has(plan.id));
@@ -436,6 +464,10 @@ export function attachApi(app, {
   });
   app.get('/api/installer/models', async (_req, res) => {
     try { res.json(await installer.listModels()); }
+    catch (error) { installerFailure(res, error); }
+  });
+  app.get('/api/installer/services', async (_req, res) => {
+    try { res.json(await installer.serviceStatus()); }
     catch (error) { installerFailure(res, error); }
   });
   app.get('/api/installer/services/:id', async (req, res) => {

@@ -1963,6 +1963,8 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
       receipt = serviceReceipt(receipt, { args, port, secretKeys: secretKeys ?? [] });
       availableId(receipts, receipt.id);
       if (receipts.some(item => item.kind === 'service' && item.name === receipt.name)) conflict(receipt.activations.unit.path);
+      const samePort = port !== undefined && receipts.find(item => item.kind === 'service' && item.recipe.port === port);
+      if (samePort) fail('CONFLICT', `TCP ${port} is already configured for ${samePort.name}.`);
     } else if (!['enable', 'disable', 'uninstall', 'start', 'stop', 'autostart', 'attach-model'].includes(action) ||
         action === 'autostart' && typeof autostart !== 'boolean') fail('INVALID_INPUT', 'Choose a valid service operation.');
     if (creating || ['enable', 'start', 'autostart'].includes(action)) await checkServiceCli(receipt, receipts);

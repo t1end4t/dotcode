@@ -33,12 +33,6 @@ export function repoDrop(onAttach: (githubUrl: string) => void) {
   };
 }
 
-export function RepoDropTarget({ onAttach, count }: { onAttach: (githubUrl: string) => void; count: number }) {
-  return <p className="chat-drop" role="status" {...repoDrop(onAttach)}>{count
-    ? `${count} ${count === 1 ? 'repository' : 'repositories'} attached to chat`
-    : 'Drop repositories here to attach to chat'}</p>;
-}
-
 export function GitHubResults({ results, items, adding, onAdd, onAttach }: { results: ManageableItem[]; items: ManageableItem[]; adding: string; onAdd: (item: ManageableItem, refresh?: ManageableItem['detection']) => void; onAttach: (githubUrl: string) => void }) {
   if (!results.length) return <div role="status" className="discovery-message"><Search size={25} /><h3>No repositories found</h3><p>Try another keyword or repository URL.</p></div>;
   return <div aria-label="GitHub results">

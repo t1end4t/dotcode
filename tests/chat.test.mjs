@@ -95,7 +95,12 @@ test('ordinary chat lists the same Models as the UI and proposes attachment with
   let service, proposal, starts = 0;
   const send = (route, body, token) => fetch(`${origin}/api/installer/${route}`, { method: 'POST',
     headers: { 'content-type': 'application/json', ...(token && { authorization: `Bearer ${token}` }) }, body: JSON.stringify(body) });
-  const { origin, directory, post, assistantToken } = await serve(t, ({ config, env }) => ({ startThread: () => ({ run: async () => {
+  const { origin, directory, post, assistantToken } = await serve(t, ({ config, env }) => ({ startThread: () => ({ run: async input => {
+    const workspace = JSON.parse(input).workspace;
+    assert.deepEqual(workspace, [
+      { kind: 'service', item: { componentId: service.id, unit: service.name, state: 'inactive', autostart: true } },
+      { kind: 'model', item: model },
+    ]);
     const token = env.DOTCODE_MCP_TOKEN;
     const { url, enabled_tools } = config.mcp_servers.dotcode;
     assert.ok(enabled_tools.includes('service_status') && enabled_tools.includes('list_models') && enabled_tools.includes('plan'));
@@ -155,7 +160,12 @@ test('ordinary chat lists the same Models as the UI and proposes attachment with
   const [cli] = await receipts();
   await act({ action: 'create-service', componentId: cli.id, args: [] });
   service = (await receipts()).find(item => item.kind === 'service');
-  const response = await post({ message: 'Attach the vision Model to the service.' });
+  const { services } = await (await fetch(`${origin}/api/installer/services`)).json();
+  assert.deepEqual(services.map(status => [status.componentId, status.state]), [[service.id, 'inactive']]);
+  const message = 'Attach the vision Model to the service.';
+  assert.equal((await post({ message, workspace: [{ kind: 'model', id: '/not-in-inventory.gguf' }] })).status, 404);
+  const response = await post({ message, workspace: [{ kind: 'service', id: service.id, label: 'Do not trust the supplied label' },
+    { kind: 'model', id: model.path }, { kind: 'model', id: model.path }] });
   assert.equal(response.status, 200);
   assert.equal((await response.json()).plans[0].id, proposal.planId);
   const currentService = async () => (await receipts()).find(item => item.id === service.id);

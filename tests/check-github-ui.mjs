@@ -41,6 +41,7 @@ evaluate(`
   window.__installRequests = [];
   window.__chatRequests = [];
   window.__pendingPlans = [];
+  window.__serviceRequests = [];
   const receipts = [];
   const planReceipts = new Map();
   window.__slowSearch = null;
@@ -59,7 +60,7 @@ evaluate(`
   const legacy = { ...references[0], id: 'fixture-legacy', name: 'review-legacy', repo: 'example/review-legacy', githubUrl: 'https://github.com/example/review-legacy' };
   const updated = { ...references[1], detection: { ...references[1].detection, commit: 'b'.repeat(40), badges: ['npm CLI'] } };
   const verified = { ...card, detection: { ...card.detection, badges: ['Skill', 'npm CLI'] } };
-  const mixed = { ...card, detection: { ...card.detection, nixpkgsCli: true } };
+  const mixed = { ...card, detection: { ...card.detection, nixpkgsCli: true, badges: ['Skill', 'AppImage'] } };
   const skill = { id: 'review-skill', name: 'review', kind: 'skill', status: 'enabled', version: 'a'.repeat(40),
     recipe: { backend: 'files', source: { githubUrl: card.githubUrl, subpath: 'skills/review', ref: 'HEAD' } },
     activations: { codex: { enabled: true }, claude: { enabled: true } } };
@@ -86,7 +87,7 @@ evaluate(`
         const id = 'fixture-plan-' + window.__chatRequests.length;
         const receipt = request.installCardId === updated.id ? miseReceipt : receipts.includes(skill) ? cliReceipt : skill;
         const description = receipt === miseReceipt ? 'Install review-library via mise.' : receipt === cliReceipt ? 'Install CLI review from nixpkgs.' : 'Install review from skills/review for Codex and Claude.';
-        const plan = { id, link: '/#plan-' + id, status: 'pending', description, version: receipt.version, expiresAt: Date.now() + 3600000 };
+        const plan = { id, link: '/#plan-' + id, status: 'pending', action: 'install', description, version: receipt.version, expiresAt: Date.now() + 3600000 };
         planReceipts.set(id, receipt);
         window.__pendingPlans.push(plan);
         return Response.json({ reply: 'Plan ready for approval.', plans: [plan] });
@@ -128,6 +129,27 @@ evaluate(`
     if (url.pathname === '/api/installer/plans') return Response.json({ plans: window.__pendingPlans });
     if (['plan', 'execute', 'approve', 'reject'].some(route => url.pathname === '/api/installer/' + route)) {
       const body = JSON.parse(options.body);
+      if (url.pathname.endsWith('/plan') && body.action === 'create-service') {
+        window.__serviceRequests.push(body);
+        return Response.json({ id: 'create-service-fixture' });
+      }
+      if (url.pathname.endsWith('/execute') && body.planId === 'create-service-fixture') {
+        const create = window.__serviceRequests[0];
+        window.__createdService = { id: 'created-service', name: 'review-library.service', kind: 'service', status: 'enabled', version: '1',
+          recipe: { backend: 'systemd', cliId: create.componentId, args: create.args, source: miseReceipt.recipe.source },
+          activations: { unit: { enabled: true } }, service: { state: 'inactive', port: create.port, listening: false, autostart: true } };
+        window.__serviceRequests.push(body);
+        return Response.json({ ok: true });
+      }
+      if (url.pathname.endsWith('/plan') && body.action === 'uninstall' && body.componentId === 'created-service') {
+        window.__serviceRequests.push(body);
+        return Response.json({ id: 'remove-service-fixture', action: 'uninstall', description: 'Keep the CLI and service data.' });
+      }
+      if (url.pathname.endsWith('/execute') && body.planId === 'remove-service-fixture') {
+        window.__serviceRequests.push(body);
+        window.__createdService = undefined;
+        return Response.json({ ok: true });
+      }
       window.__installRequests.push([url.pathname, body]);
       if (options.headers.authorization !== 'Bearer ' + 'p'.repeat(43)) throw new Error('Decisions must send the pairing token.');
       window.__pendingPlans = window.__pendingPlans.filter(plan => plan.id !== body.planId);
@@ -146,7 +168,10 @@ evaluate(`
       window.__catalogReads++;
       return Response.json({ items: window.__savedCards });
     }
-    if (url.pathname === '/api/installer') return Response.json({ receipts });
+    const services = [window.__service, window.__createdService].filter(Boolean);
+    if (url.pathname === '/api/installer') return Response.json({ receipts: [...receipts, ...services] });
+    if (url.pathname === '/api/installer/services') return Response.json({ services: services.map(service => ({ componentId: service.id, ...service.service })) });
+    if (url.pathname === '/api/installer/models') return Response.json({ models: [] });
     if (url.pathname === '/api/inventory') {
       return Response.json({ installations: [{ githubUrl: legacy.githubUrl, installed: true, version: '1.2.3', method: 'legacy', location: '/fixture/review' }] });
     }
@@ -238,7 +263,7 @@ try {
     'Search includes the actual Assistant in the native modal');
   activateAttachment(attach('example/review-hook'));
   dragRepo('[aria-label="example/review-library"].discovery-result', '#assistant .chat-composer');
-  assert.equal(evaluate('return document.querySelector("#assistant [role=status].chat-drop").textContent;'), '2 repositories attached to chat');
+  assert.equal(evaluate('return document.querySelectorAll("#assistant .chat-attachments li").length;'), 2);
   assert.deepEqual(evaluate('return [window.__savedCards.length, window.__installRequests.length, window.__chatRequests.length];'), [1, 0, 0], 'Attaching unsaved results does not Add, Install or send');
   for (const [name, badge] of [['review-hook', 'Hook'], ['review-library', 'Library']]) {
     const selector = `[aria-label="example/${name}"]`;
@@ -254,7 +279,7 @@ try {
   else command('keypress', '--key', 'Escape');
   assert.equal(evaluate(`
     const composer = document.querySelector('#assistant .chat-composer');
-    return composer === window.__composer && !composer.closest('dialog') && document.activeElement.id === 'assistant-token';
+    return composer === window.__composer && !composer.closest('dialog') && document.activeElement.textContent === 'Open Settings';
   `), true, 'Closing Search after attaching restores the same Assistant and focuses its composer');
   for (const [name, badge] of [['review-hook', 'Hook'], ['review-library', 'Library']]) {
     const selector = `.tool-card[aria-label="${name}"]`;
@@ -267,6 +292,7 @@ try {
   assert.deepEqual(attachedRepos(), ['example/review-hook', 'example/review-library']);
   activateAttachment(attach('example/review-library')); // A saved Card and its Search result remain one attachment.
   assert.deepEqual(attachedRepos(), ['example/review-hook', 'example/review-library']);
+  command('wait', '--selector', attach('example/review-legacy'));
   activateAttachment(attach('example/review-legacy'));
   assert.deepEqual(attachedRepos(), ['example/review-hook', 'example/review-library', 'example/review-legacy']);
   click('[aria-label="Remove example/review-hook from chat"]');
@@ -276,7 +302,7 @@ try {
     click('[aria-label="Close assistant"]');
     evaluate('window.scrollTo(0, 0); return true;');
     dragRepo(cardSelector('review'), '.assistant-toggle');
-  } else dragRepo(cardSelector('review'), '#assistant .chat-drop');
+  } else dragRepo(cardSelector('review'), '#assistant .chat-composer');
   assert.deepEqual(attachedRepos(), ['example/review-library', 'example/review']);
   assert.deepEqual(evaluate('return [window.__savedCards.length, window.__installRequests.length, window.__chatRequests.length];'), [4, 0, 0]);
   const sendChat = value => evaluate(`
@@ -287,6 +313,9 @@ try {
     node.form.requestSubmit(); return true;
   `);
   assert.equal(evaluate('return !!document.querySelector("#chat-input");'), false, 'Chat must stay locked until the page is paired');
+  assert.equal(evaluate('return !!document.querySelector("#assistant #assistant-token");'), false);
+  click('#assistant .chat-connect button');
+  command('wait', '--selector', 'dialog:modal #assistant-token');
   assert.match(evaluate('return document.querySelector("#assistant-token-help").textContent;'), /^Paste the token from DOTCODE_HOME\/assistant-token /, 'The pairing hint must respect DOTCODE_HOME');
   evaluate(`
     const node = document.querySelector('#assistant-token');
@@ -336,14 +365,25 @@ try {
   command('wait', '--selector', `${legacyCard} .status.unmanaged`);
   assert.match(evaluate(`return document.querySelector('${legacyCard}').textContent;`), /Installed · Unmanaged.*1\.2\.3/s);
   assert.deepEqual(evaluate(`return Array.from(document.querySelectorAll('${legacyCard} footer button'), button => button.textContent.trim());`), ['Attach to chat']);
-  command('wait', '--selector', '.unmanaged-inventory .unmanaged-warnings');
+  assert.equal(evaluate('return !!document.querySelector(".unmanaged-warnings");'), false);
+  const navigate = (view, heading) => {
+    click(`.workspace-nav a[href="#${view}"]`);
+    command('wait', '--text', heading);
+    assert.equal(evaluate('return document.querySelector("main h1").textContent;'), heading);
+    assert.equal(evaluate('return document.querySelector(".workspace-nav [aria-current=page]").hash;'), `#${view}`);
+  };
+  navigate('services', 'Services');
+  command('wait', '--text', 'No services configured');
+  navigate('models', 'Models');
+  command('wait', '--selector', '[aria-labelledby="model-files"]');
+  navigate('unmanaged', 'Unmanaged');
+  command('wait', '--selector', '.unmanaged-warnings');
   assert.match(evaluate('return document.querySelector(".unmanaged-warnings").textContent;'), /Port 20128 is declared by/);
-  click('.unmanaged-inventory summary');
-  assert.match(evaluate('return document.querySelector(".unmanaged-inventory details[open]").textContent;'), /dotcode-9router\.service.*20128/s);
-  evaluate('document.querySelector(".unmanaged-inventory").scrollIntoView({ block: "end" }); return true;');
-  capture('unmanaged', ['read-only legacy card', 'service and declared port', 'port conflict warning']);
-  assert.deepEqual(evaluate('return Array.from(document.querySelectorAll(".kind-filter option"), option => option.value);'),
-    ['all', 'cli', 'desktop-app', 'skill', 'mcp']);
+  assert.match(evaluate('return document.querySelector(".workspace-row").textContent;'), /dotcode-9router\.service.*20128/s);
+  evaluate('document.querySelector(".workspace-list").scrollIntoView({ block: "end" }); return true;');
+  capture('unmanaged', ['service and declared port', 'port conflict warning']);
+  navigate('library', 'Library');
+  assert.ok(evaluate('return Array.from(document.querySelectorAll(".kind-filter option"), option => option.value).includes("desktop-app");'));
   const reads = evaluate('return window.__catalogReads;');
   const refresh = '[aria-label="Refresh detection for example/review-library"]';
   open();
@@ -404,8 +444,10 @@ try {
   assertAnswer('Default');
   assert.deepEqual(evaluate('return window.__installRequests;'), [], 'Install and choices must only start or continue chat');
   const rejected = pendingPlan();
+  navigate('services', 'Services');
   click(`a[href="/#plan-${rejected}"]`);
   command('wait', '--selector', `#plan-${rejected} button`);
+  assert.equal(evaluate('return document.querySelector("main h1").textContent;'), 'Library');
   capture('plan', ['Install opened the selected Card in chat', 'Plan details', 'Approval and rejection controls']);
   click(`#plan-${rejected} button:last-child`);
   command('wait', '--text', 'Plan rejected.');
@@ -428,6 +470,11 @@ try {
   input('mixed'); submit(); command('wait', '--selector', refreshReview);
   click(refreshReview); command('wait', '--selector', '[aria-label="example/review is in Library"]');
   close();
+  const desktopApps = '.library-quick-filters button';
+  click(desktopApps);
+  assert.deepEqual(evaluate('return [...document.querySelectorAll(".card-grid article")].map(card => card.getAttribute("aria-label"));'), ['review']);
+  command('wait', '--text', 'Install desktop app');
+  click(desktopApps);
   command('wait', '--text', 'Install CLI');
   click(install);
   command('wait', '--selector', choice);
@@ -458,7 +505,50 @@ try {
     ['/api/installer/approve', { planId: approvedMise }],
   ]);
   capture('mixed-cli', ['Skill and CLI receipts matched a saved .GIT URL', 'CLI revision and disabled status', 'Skill remains enabled']);
-  console.log('GitHub UI checks passed.');
+  evaluate(`window.__service = { id: 'review-service', name: 'review.service', kind: 'service', status: 'enabled', version: '1',
+    recipe: { backend: 'systemd', cliId: 'review-cli', source: { githubUrl: 'https://github.com/example/review' } },
+    activations: { unit: { enabled: true } }, service: { state: 'active', port: 20128, listening: true, autostart: true } }; return true;`);
+  click('[aria-label="Close assistant"]');
+  open(); input('verified'); submit(); command('wait', '--selector', refreshReview);
+  click(refreshReview); command('wait', '--selector', '[aria-label="example/review is in Library"]'); close();
+  navigate('services', 'Services');
+  const service = '[aria-label="review.service"]';
+  command('wait', '--selector', service);
+  assert.match(evaluate(`return document.querySelector(${JSON.stringify(service)}).textContent;`), /TCP 20128 · listening.*Remove.*Stop/s);
+  click('[aria-label="Logs for review.service"]');
+  assert.match(evaluate('return document.querySelector("dialog:modal").textContent;'), /journalctl --user -u review\.service/);
+  click('dialog:modal header button');
+  click('[aria-label="Attach review.service to chat"]');
+  command('wait', '--text', 'review.service');
+  assert.match(evaluate('return document.querySelector(".workspace-attachments").textContent;'), /Service.*review\.service/s);
+  click('[aria-label="Close assistant"]');
+  click('main .library-heading .primary');
+  evaluate(`const form = document.querySelector('dialog:modal form');
+    form.elements.cli.value = 'library-cli'; form.elements.port.value = '8123';
+    form.elements.args.value = 'serve'; form.elements.secretKeys.value = 'APP_KEY';
+    form.requestSubmit(); return true;`);
+  command('wait', '--selector', '[aria-label="review-library.service"]');
+  assert.deepEqual(evaluate('return window.__serviceRequests;'), [
+    { action: 'create-service', componentId: 'library-cli', args: ['serve'], secretKeys: ['APP_KEY'], port: 8123 },
+    { planId: 'create-service-fixture' },
+  ]);
+  assert.match(evaluate('return document.querySelector(\'[aria-label="review-library.service"]\').textContent;'), /Stopped.*TCP 8123/s);
+  const remove = '[aria-label="Remove review-library.service"]';
+  assert.ok(evaluate(`return document.querySelector(${JSON.stringify(remove)}).getClientRects().length;`), 'Remove must be visible without opening Configuration');
+  click(remove);
+  const approval = '[aria-label="Review service removal"]';
+  command('wait', '--selector', approval);
+  assert.deepEqual(evaluate('return window.__serviceRequests.slice(2);'), [{ action: 'uninstall', componentId: 'created-service' }]);
+  click(`${approval} button[type="submit"]`);
+  assert.equal(evaluate(`
+    for (let attempt = 0; attempt < 30; attempt++) {
+      if (!document.querySelector(${JSON.stringify(remove)})) return true;
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    return false;
+  `), true, 'Confirmed removal must remove the service card');
+  assert.deepEqual(evaluate('return window.__serviceRequests.at(-1);'), { planId: 'remove-service-fixture', approvedRemovals: [] });
+  console.log('GitHub and workspace UI checks passed.');
 } finally {
   evaluate('window.fetch = window.__searchOriginalFetch; return true;');
 }

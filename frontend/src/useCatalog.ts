@@ -18,8 +18,10 @@ type UnmanagedInventory = {
 
 export function useCatalog() {
   const [items, setItems] = useState<ManageableItem[]>([]);
+  const [receipts, setReceipts] = useState<Receipt[]>([]);
   const [unmanaged, setUnmanaged] = useState<UnmanagedInventory | { error: string } | null>(null);
   const [catalogLoaded, setCatalogLoaded] = useState(false);
+  const [inventoryLoaded, setInventoryLoaded] = useState(false);
   const [inventoryError, setInventoryError] = useState("");
   const releaseChecks = useRef(new Map<string, ReleaseCheck>());
 
@@ -36,16 +38,20 @@ export function useCatalog() {
     setItems(previous => previous.map(entry => entry.githubUrl === item.githubUrl ? applyReleaseCheck(entry, check) : entry));
   };
 
+  const refreshUnmanaged = () => fetch("/api/installer/unmanaged").then(readApiJson).then(setUnmanaged, error => {
+    setUnmanaged({ error: error instanceof Error ? error.message : "Scan unavailable." });
+  });
+
   const refreshInventory = async () => {
-    const scan = fetch("/api/installer/unmanaged").then(readApiJson).then(setUnmanaged, error => {
-      setUnmanaged({ error: error instanceof Error ? error.message : "Scan unavailable." });
-    });
+    const scan = refreshUnmanaged();
     try {
       const [data, installer] = await Promise.all([
         fetch("/api/inventory").then(readApiJson),
         fetch("/api/installer").then(readApiJson),
       ]);
+      setReceipts(installer.receipts);
       setItems(previous => mergeInstallerReceipts(mergeInventory(previous, data.installations as Installation[], data.categories as CategoryAssignment[] | undefined, [...releaseChecks.current.values()]), installer.receipts as Receipt[]));
+      setInventoryLoaded(true);
       setInventoryError("");
     } catch (error) {
       setInventoryError(error instanceof Error ? error.message : "Inventory unavailable.");
@@ -74,5 +80,5 @@ export function useCatalog() {
 
   useEffect(() => { void refreshCatalog(); }, []);
 
-  return { items, unmanaged, inventoryError, catalogLoaded, refreshCatalog, checkUpdates };
+  return { items, receipts, unmanaged, inventoryError, inventoryLoaded, catalogLoaded, refreshCatalog, refreshInventory, refreshUnmanaged, checkUpdates };
 }
