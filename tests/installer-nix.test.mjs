@@ -3,7 +3,7 @@ import { execFile } from 'node:child_process';
 import { watch } from 'node:fs';
 import { once } from 'node:events';
 import { createServer } from 'node:net';
-import { mkdtemp, mkdir, readFile, readdir, readlink, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, readdir, readlink, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -133,6 +133,54 @@ test('a service of a Nix CLI autostarts by default, starts and stops separately,
   assert.deepEqual((await installer.snapshot()).receipts.map(receipt => receipt.id), [cli.id]);
   await assert.rejects(readFile(service.activations.unit.path), { code: 'ENOENT' });
   assert.equal((await promisify(execFile)(cli.activations.cli.path, ['still installed'])).stdout, 'still installed\n');
+});
+
+test('service secrets are private, gate start, and survive reinstall unchanged', async t => {
+  const manager = userManager();
+  const { installer, install, home, calls, directory } = await fixture(t, { serviceCommand: (program, ...args) =>
+    program === 'journalctl' ? { stdout: 'Server leaked fixture-key\n' } : manager(program, ...args) });
+  await install();
+  const [cli] = (await installer.snapshot()).receipts;
+  const create = { action: 'create-service', componentId: cli.id, args: ['serve'], secretKeys: ['API_KEY', 'ACCESS_TOKEN'] };
+  await assert.rejects(installer.plan({ ...create, secretKeys: ['API_KEY=not-a-name'] }), { code: 'INVALID_INPUT' });
+  await act(installer, create);
+  const service = (await installer.snapshot()).receipts.find(item => item.kind === 'service');
+  const file = path.join(home, '.config/dotcode/secrets/dotcode-hello.env');
+  assert.deepEqual(service.recipe.secretKeys, create.secretKeys);
+  assert.equal((await stat(file)).mode & 0o777, 0o600);
+  assert.equal(await readFile(file, 'utf8'), 'API_KEY=\nACCESS_TOKEN=\n');
+  assert.match(await readFile(service.activations.unit.path, 'utf8'), /\nEnvironmentFile=.*dotcode-hello\.env\n/);
+  const status = () => installer.serviceStatus(service.id);
+  assert.deepEqual((await status()).missingKeys, create.secretKeys);
+  assert.equal((await status()).secretFile, file);
+  const start = await installer.plan({ action: 'start', componentId: service.id });
+  await writeFile(file, 'API_KEY=""\nACCESS_TOKEN=fixture-token\n');
+  assert.deepEqual((await status()).missingKeys, ['API_KEY']);
+  await assert.rejects(installer.execute(start.id), { code: 'MISSING_SECRETS', message: /API_KEY/ });
+  assert.ok(!calls.some(([program, args]) => program === 'systemctl' && args[1] === 'start'));
+  const filled = 'API_KEY="fixture-key"\nACCESS_TOKEN=fixture-token\n';
+  await writeFile(file, filled);
+  assert.deepEqual((await status()).missingKeys, []);
+  await act(installer, { action: 'start', componentId: service.id });
+  assert.equal((await status()).state, 'active');
+  assert.doesNotMatch(await readFile(path.join(directory, 'receipts.json'), 'utf8'), /fixture-(key|token)/);
+  const logs = await installer.serviceStatus(service.id, { logs: true });
+  assert.match(logs.logsError, /hidden/);
+  assert.doesNotMatch(JSON.stringify(logs), /fixture-(key|token)/);
+  assert.ok(!calls.some(([program]) => program === 'journalctl'));
+  await act(installer, { action: 'uninstall', componentId: service.id });
+  assert.equal(await readFile(file, 'utf8'), filled);
+  await act(installer, create);
+  assert.equal(await readFile(file, 'utf8'), filled);
+
+  const other = path.join(path.dirname(file), 'other.env');
+  await writeFile(other, 'KEEP=fixture-other\n', { mode: 0o600 });
+  const uninstall = await installer.plan({ action: 'uninstall', componentId: service.id });
+  assert.deepEqual(uninstall.dataPaths, [file]);
+  await assert.rejects(installer.execute(uninstall.id, 'ui', [file, other]), { code: 'INVALID_INPUT' });
+  await installer.execute(uninstall.id, 'ui', [file]);
+  await assert.rejects(readFile(file), { code: 'ENOENT' });
+  assert.equal(await readFile(other, 'utf8'), 'KEEP=fixture-other\n');
 });
 
 test('Nix update and rollback stop the service on the old wrapper and start it on the new wrapper', async t => {

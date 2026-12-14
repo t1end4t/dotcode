@@ -54,7 +54,8 @@ type PluginReceipt = ReceiptFields & {
   recipe: { backend: 'plugin'; source: Source; marketplacePath?: string; agent?: 'codex' };
   activations: { plugin: Activation };
 };
-type ServiceStatus = { state: string; enabled?: boolean; autostart?: boolean; port?: number; listening?: boolean; logs?: string[]; logsError?: string; error?: string };
+type ServiceStatus = { state: string; enabled?: boolean; autostart?: boolean; port?: number; listening?: boolean; logs?: string[]; logsError?: string; error?: string;
+  secretFile?: string; missingKeys?: string[]; secretError?: string };
 type ServiceReceipt = Omit<ReceiptFields, 'storePath'> & {
   kind: 'service';
   recipe: { backend: 'systemd'; source: Source; cliId: string };
@@ -91,7 +92,8 @@ export function installationState(item: ManageableItem) {
 }
 
 type UpdatePlan = { id: string; action?: 'update' | 'rollback'; componentName: string; currentVersion: string; version: string; removedFiles?: string[] };
-type InstallerResult = { approval?: UpdatePlan; message?: string; warnings?: string[] };
+type UninstallPlan = { id: string; action: 'uninstall'; description: string; dataPaths: string[] };
+type InstallerResult = { approval?: UpdatePlan | UninstallPlan; message?: string; warnings?: string[] };
 
 async function postInstaller(route: string, value: Record<string, unknown>) {
   const response = await fetch(`/api/installer/${route}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(value) });
@@ -103,7 +105,7 @@ async function postInstaller(route: string, value: Record<string, unknown>) {
 export async function executeInstallerAction(body: Record<string, unknown>): Promise<InstallerResult> {
   const plan = await postInstaller('plan', body);
   if (body.action === 'update') return plan.componentName ? { approval: plan } : { message: 'Already up to date.' };
-  if (body.action === 'rollback' && plan.removedFiles?.length) return { approval: plan };
+  if (body.action === 'rollback' && plan.removedFiles?.length || body.action === 'uninstall' && plan.dataPaths?.length) return { approval: plan };
   return postInstaller('execute', { planId: plan.id });
 }
 
@@ -123,6 +125,23 @@ export function UpdateApproval({ plan, disabled, onApprove, onCancel }: { plan: 
   </section>;
 }
 
+function UninstallApproval({ plan, disabled, onApprove, onCancel }: { plan: UninstallPlan; disabled: boolean; onApprove: (paths: string[]) => void; onCancel: () => void }) {
+  return <form className="update-approval" aria-label="Review service removal" onSubmit={event => {
+    event.preventDefault();
+    onApprove(new FormData(event.currentTarget).getAll('dataPaths').map(String));
+  }}>
+    <strong>Remove service</strong>
+    <p>{plan.description}</p>
+    {plan.dataPaths.map(file => <label className="block break-all" key={file}>
+      <input className="mr-2" type="checkbox" name="dataPaths" value={file} disabled={disabled} />Delete <code>{file}</code>
+    </label>)}
+    <div className="flex flex-wrap gap-2">
+      <button type="submit" disabled={disabled} className="rt-button">Remove service</button>
+      <button type="button" disabled={disabled} className="rt-button" onClick={onCancel}>Cancel</button>
+    </div>
+  </form>;
+}
+
 function NewService({ cli, locked, act }: { cli: CliReceipt; locked: boolean; act: (body: Record<string, unknown>) => Promise<void> }) {
   return <details className="w-full text-xs">
     <summary className="cursor-pointer">Run {cli.name} as a service</summary>
@@ -131,13 +150,18 @@ function NewService({ cli, locked, act }: { cli: CliReceipt; locked: boolean; ac
       const fields = new FormData(event.currentTarget);
       const args = String(fields.get('args') ?? '').split(/\r?\n/).filter(line => line.length);
       const port = String(fields.get('port') ?? '');
-      void act({ action: 'create-service', componentId: cli.id, args, ...(port && { port: Number(port) }) });
+      const secretKeys = String(fields.get('secretKeys') ?? '').split(/\s+/).filter(Boolean);
+      void act({ action: 'create-service', componentId: cli.id, args, ...(port && { port: Number(port) }), ...(secretKeys.length && { secretKeys }) });
     }}>
       <label className="w-full">CLI arguments (one per line, no shell or secrets)
         <textarea className="block w-full rounded border border-(--ctp-surface2) bg-(--ctp-base) p-2" name="args" rows={3} disabled={locked} />
       </label>
       <label>TCP port to monitor (optional)
         <input className="ml-2 rounded border border-(--ctp-surface2) bg-(--ctp-base) p-1" type="number" min={1} max={65535} name="port" disabled={locked} />
+      </label>
+      <label className="w-full">Required secret key names (optional, one per line)
+        <textarea className="block w-full rounded border border-(--ctp-surface2) bg-(--ctp-base) p-2" name="secretKeys" rows={2} disabled={locked} />
+        <span>Names only. Enter values in the local file after creation.</span>
       </label>
       <p>Configure the listener in the CLI arguments. Login autostart is on by default; creating the unit does not start it now.</p>
       <button type="submit" className="rt-button rt-primary" disabled={locked}>Create service</button>
@@ -188,11 +212,14 @@ function ServiceControls({ receipt, locked, act }: { receipt: ServiceReceipt; lo
         className="rt-button" onClick={() => change(enabled ? 'disable' : 'enable')}>Unit: {enabled ? 'On' : 'Off'}</button>
       <button type="button" role="switch" aria-label={`Autostart ${receipt.name} on login`} aria-checked={Boolean(info.autostart)} disabled={locked || !enabled || Boolean(error)}
         className="rt-button" onClick={() => change('autostart', { autostart: !info.autostart })}>Login autostart: {info.autostart ? 'On' : 'Off'}</button>
-      <button type="button" disabled={locked || !enabled || Boolean(error) || info.state === 'deactivating'} className="rt-button"
+      <button type="button" disabled={locked || !enabled || Boolean(error) || info.state === 'deactivating' ||
+        !running && Boolean(info.secretError || info.missingKeys?.length)} className="rt-button"
         onClick={() => change(running ? 'stop' : 'start')}>{running ? 'Stop' : 'Start'}</button>
       <button type="button" disabled={locked || Boolean(error)} className="rt-button" onClick={() => change('uninstall')}>Remove service</button>
     </div>
-    {(readError || error) && <p role="alert" className="text-xs text-(--ctp-red)">{readError || error}</p>}
+    {info.secretFile && <p className="break-all text-xs">Secrets file: <code>{info.secretFile}</code></p>}
+    {Boolean(info.missingKeys?.length) && <p role="status" className="break-words text-xs">Fill in before starting: <code>{info.missingKeys?.join(', ')}</code></p>}
+    {(readError || error || info.secretError) && <p role="alert" className="text-xs text-(--ctp-red)">{readError || error || info.secretError}</p>}
     <details className="text-xs" onToggle={event => setShowLogs(event.currentTarget.open)}>
       <summary className="cursor-pointer">Recent logs (last 50 lines)</summary>
       {showLogs && (info.logsError ? <p>{info.logsError}</p> : info.logs?.length ?
@@ -206,7 +233,7 @@ export function InstallerControls({ item, onChanged, onInstall, installDisabled 
   const [working, setWorking] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
-  const [approval, setApproval] = useState<UpdatePlan>();
+  const [approval, setApproval] = useState<UpdatePlan | UninstallPlan>();
   const receipts = item.installedComponents ?? [];
   const hasCli = receipts.some(receipt => receipt.kind === 'cli');
   const hasDesktopApp = receipts.some(receipt => receipt.kind === 'desktop-app');
@@ -321,8 +348,11 @@ export function InstallerControls({ item, onChanged, onInstall, installDisabled 
         {hasRemainingPlugin && installButton('Install plugin', 'plugin')}
         {hasRemainingSkill && installButton('Install skill', 'skill')}
       </>}
-    {approval && <UpdateApproval plan={approval} disabled={working} onCancel={() => setApproval(undefined)}
-      onApprove={() => void apply(() => postInstaller('execute', { planId: approval.id, approvedRemovals: approval.removedFiles }))} />}
+    {approval && (approval.action === 'uninstall'
+      ? <UninstallApproval plan={approval} disabled={working} onCancel={() => setApproval(undefined)}
+          onApprove={paths => void apply(() => postInstaller('execute', { planId: approval.id, approvedRemovals: paths }))} />
+      : <UpdateApproval plan={approval} disabled={working} onCancel={() => setApproval(undefined)}
+          onApprove={() => void apply(() => postInstaller('execute', { planId: approval.id, approvedRemovals: approval.removedFiles }))} />)}
     {notice && <p role="status" className="text-xs">{notice}</p>}
     {error && <p role="alert" className="text-xs text-(--ctp-red)">{error}</p>}
   </div>;
