@@ -304,7 +304,7 @@ export function attachApi(app, {
         secretKeys: { type: 'array', maxItems: 64, uniqueItems: true, items: { type: 'string', pattern: '^[A-Za-z_][A-Za-z0-9_]{0,127}$' },
           description: 'Optional required environment variable names for create-service. Never pass values.' },
         autostart: { type: 'boolean', description: 'Required for the autostart action; enable or disable login autostart.' },
-        modelPath: { type: 'string', description: 'Model path returned by list_models for attach-model.' },
+        modelPath: { type: 'string', description: 'Model path returned by list_models for attach-model. The service must accept llama.cpp-style --model and --mmproj flags.' },
         subpath: { type: 'string', description: 'Legacy single-skill selection. Omit if using subpaths or recipe.' },
         subpaths: { type: 'array', minItems: 1, maxItems: 20, uniqueItems: true, items: { type: 'string' },
           description: 'Selected skill directories from Detector skillPaths. Use an empty string entry for a root skill.' },

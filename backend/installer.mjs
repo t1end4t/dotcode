@@ -473,7 +473,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     signal?.throwIfAborted();
     const components = entries.map(({ receipt, candidate, autostart, updated }) => ({ componentId: receipt.id, version: candidate?.version ?? receipt.version,
       ...(receipt.recipe.variant && { variant: { name: receipt.recipe.variant, asset: receipt.recipe.source.asset } }),
-      description: receipt.kind === 'service' ? action === 'attach-model' ? `Attach model ${updated.recipe.modelPath} to ${receipt.name}. Command: ${JSON.stringify(updated.command)}. The service is stopped and restarted if running.` : describeService(action, receipt, autostart)
+      description: receipt.kind === 'service' ? describeService(action, receipt, autostart, updated)
         : action === 'repair' ? `Restore the menu launcher for ${receipt.name} ${receipt.version} at ${receipt.activations.launcher.path}. Reuse the installed AppImage without downloading it.`
           : installing && (receipt.recipe.variant || origin === 'mcp' || ['desktop-app', 'mcp', 'subagent', 'plugin'].includes(receipt.kind)) ? describeInstall(receipt) : `${action} ${receipt.name}` }));
     const id = randomUUID();
@@ -1790,11 +1790,12 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
           if (info?.isFile()) (isProjector(entry.name) ? projectors : weights).push({ path: target, name: entry.name, size: info.size });
         }
       }
-      // ponytail: pair by filename in the same directory; leave ambiguous pairs unset.
+      // ponytail: require an unambiguous filename match; add a picker if needed.
       for (const item of weights) {
         const exact = projectors.find(other => other.name.slice(7) === item.name);
         const pairs = projectors.filter(other => pairingKey(other.name.slice(7)) === pairingKey(item.name));
-        models.push({ ...item, quant: item.name.match(quantSuffix)?.[1] ?? null, mmproj: exact ?? (pairs.length === 1 ? pairs[0] : null) });
+        models.push({ ...item, quant: item.name.match(quantSuffix)?.[1] ?? null, mmproj: exact ?? (pairs.length === 1 ? pairs[0] : null),
+          ...(!exact && pairs.length > 1 && { mmprojConflict: true }) });
       }
     }
     await walk(modelsRoot);
@@ -1809,7 +1810,12 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     return { dev: info.dev, ino: info.ino, size: info.size, mtimeMs: info.mtimeMs, ctimeMs: info.ctimeMs };
   }
   function checkModelReferences(target, receipts) {
-    if (receipts.some(({ kind, recipe }) => kind === 'service' && (recipe.modelPath === target || recipe.mmprojPath === target))) {
+    // ponytail: protect literal service arguments; dependencies hidden in CLI config are not discoverable.
+    const references = arg => {
+      const file = arg.startsWith('-') && arg.includes('=') ? arg.slice(arg.indexOf('=') + 1) : arg;
+      return path.isAbsolute(file) && path.normalize(file) === target;
+    };
+    if (receipts.some(({ kind, recipe }) => kind === 'service' && (recipe.modelPath === target || recipe.mmprojPath === target || recipe.args.some(references)))) {
       fail('CONFLICT', 'Model file is referenced by a service.');
     }
   }
@@ -1881,6 +1887,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
       const identity = await modelFile(modelPath);
       const model = (await listModels()).models.find(item => item.path === modelPath);
       if (!model) fail('INVALID_INPUT', 'Choose a model from the inventory.');
+      if (model.mmprojConflict) fail('CONFLICT', 'Multiple mmproj files match this Model. Keep one match or use an exact filename match before attaching.');
       const mmprojPath = model.mmproj?.path;
       modelFiles = [{ path: modelPath, identity }];
       if (mmprojPath) modelFiles.push({ path: mmprojPath, identity: await modelFile(mmprojPath) });
@@ -1893,7 +1900,8 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     return { receipt, current, autostart, dataFile, updated, modelFiles };
   }
 
-  function describeService(action, receipt, autostart) {
+  function describeService(action, receipt, autostart, updated) {
+    if (action === 'attach-model') return `Attach Model ${updated.recipe.modelPath} to ${receipt.name}. The CLI must support llama.cpp-style Model flags. Command: ${JSON.stringify(updated.command)}. The service is stopped and restarted if running.`;
     if (action === 'create-service') return `Create ${receipt.name} with login autostart. Command: ${JSON.stringify(receipt.command)}.${receipt.recipe.port ? ` Declared TCP port: ${receipt.recipe.port}.` : ''}`;
     if (action === 'autostart') return `Turn login autostart ${autostart ? 'on' : 'off'} for ${receipt.name}.`;
     if (action === 'uninstall') return `Stop and remove ${receipt.name}. Keep its CLI installed and preserve data by default.`;

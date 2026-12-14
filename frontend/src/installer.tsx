@@ -229,7 +229,7 @@ function ServiceControls({ receipt, locked, act }: { receipt: ServiceReceipt; lo
   </section>;
 }
 
-export type Model = { path: string; name: string; size: number; quant: string | null; mmproj: { path: string; name: string; size: number } | null };
+export type Model = { path: string; name: string; size: number; quant: string | null; mmproj: { path: string; name: string; size: number } | null; mmprojConflict?: boolean };
 
 export function ModelList({ models, services, locked, onAction }: { models: Model[]; services: ServiceReceipt[]; locked: boolean; onAction: (body: Record<string, unknown>) => void }) {
   return models.length ? <ul aria-label="Models">{models.map(model => {
@@ -237,8 +237,9 @@ export function ModelList({ models, services, locked, onAction }: { models: Mode
     return <li key={model.path} className="mb-3 break-all">
       <strong>{model.name}</strong> · {model.size.toLocaleString()} bytes{model.quant && ` · ${model.quant}`}{model.mmproj && ` · mmproj: ${model.mmproj.name} (${model.mmproj.size.toLocaleString()} bytes)`}<br /><code>{model.path}</code>
       {attached.length > 0 && <p>Attached to {attached.map(service => service.name).join(', ')}. Replace the Model or remove the service before deleting.</p>}
+      {model.mmprojConflict && <p>Multiple mmproj files match. Keep one match or use an exact filename match before attaching.</p>}
       <div className="flex flex-wrap gap-2 mt-2">
-        {services.filter(service => !attached.includes(service) && service.status !== 'conflict').map(service => <button key={service.id} type="button" className="rt-button" disabled={locked} onClick={() => onAction({ action: 'attach-model', componentId: service.id, modelPath: model.path })}>{service.recipe.modelPath ? 'Replace Model for' : 'Attach to'} {service.name}</button>)}
+        {services.filter(service => !attached.includes(service) && service.status !== 'conflict').map(service => <button key={service.id} type="button" className="rt-button" disabled={locked || model.mmprojConflict} onClick={() => onAction({ action: 'attach-model', componentId: service.id, modelPath: model.path })}>{service.recipe.modelPath ? 'Replace Model for' : 'Attach to'} {service.name}</button>)}
         <button type="button" className="rt-button" disabled={locked || attached.length > 0} onClick={() => onAction({ action: 'delete-model', modelPath: model.path })}>Delete {model.name}</button>
       </div>
     </li>;
@@ -278,6 +279,8 @@ export function Models({ items, onChanged }: { items: ManageableItem[]; onChange
   };
   return <section className="unmanaged-inventory" aria-labelledby="models-heading">
     <h2 id="models-heading">Models</h2>
+    <p>Attach to services that accept llama.cpp’s <code>--model</code> and <code>--mmproj</code> flags.</p>
+    <button type="button" className="rt-button" disabled={working || Boolean(approval)} onClick={() => setRefresh(value => value + 1)}>Refresh Models</button>
     {error && <p role="alert" className="library-error">{error}</p>}
     {models ? <ModelList models={models} services={services} locked={working || Boolean(approval)} onAction={body => void action(body)} /> : !error && <p role="status">Loading models…</p>}
     {approval && <section className="update-approval" aria-label="Review model action">
