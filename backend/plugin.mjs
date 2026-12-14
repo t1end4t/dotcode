@@ -136,21 +136,34 @@ export function createClaudePlugin({ home, env, checkParents, optionalStat, from
     } finally { await rm(cwd, { recursive: true, force: true }); }
   }
 
-  async function install(receipt) {
+  async function install(receipt, _expected, enabled = true) {
     const { pluginId, marketplace, path: target } = receipt.activations.plugin;
     await inspect(receipt, true);
+    let installing = false;
     try {
       await command(['marketplace', 'add', receipt.storePath]);
       const market = await inspectState(receipt);
       if (!market.market || market.registration || market.enabled !== undefined) conflict(target);
+      installing = true;
       await command(['install', pluginId]);
       const current = await inspectState(receipt);
-      if (!current.registration || current.enabled !== true) conflict(target);
+      if (!current.market || !current.registration || current.enabled !== true) conflict(target);
       receipt.pluginRegistration = current.registration;
       receipt.pluginCacheIdentity = current.cacheIdentity;
+      await setEnabled(receipt, enabled);
     } catch (error) {
-      const current = await inspectState(receipt);
-      if (current.market && !current.registration && current.enabled === undefined) await command(['marketplace', 'remove', marketplace]);
+      try {
+        const current = await inspectState(receipt);
+        if (current.market && !current.registration && current.enabled === undefined) await command(['marketplace', 'remove', marketplace]);
+        else if (installing && current.registration) {
+          receipt.pluginRegistration = current.registration;
+          receipt.pluginCacheIdentity = current.cacheIdentity;
+          await uninstall(receipt);
+        }
+        await inspect(receipt, true);
+      } catch (recovery) {
+        fail('RECOVERY_FAILED', `${error.message} Could not safely remove the incomplete plugin registration: ${recovery.message}. The Store was kept.`);
+      }
       throw error;
     }
   }
@@ -160,6 +173,13 @@ export function createClaudePlugin({ home, env, checkParents, optionalStat, from
     if (plugin.enabled === enabled) return;
     await command([enabled ? 'enable' : 'disable', receipt.activations.plugin.pluginId]);
     if ((await inspect(receipt)).plugin.enabled !== enabled) conflict(plugin.path);
+  }
+
+  async function inspectRetained(receipt) {
+    const current = await inspectState(receipt);
+    if (Object.values(current).every(value => value === undefined)) return;
+    if (current.enabled !== false) conflict(receipt.activations.plugin.path);
+    return inspect(receipt);
   }
 
   async function uninstall(receipt) {
@@ -176,5 +196,5 @@ export function createClaudePlugin({ home, env, checkParents, optionalStat, from
     };
   }
 
-  return { activation, install, installedFile, inspect, setEnabled, uninstall, validRegistration };
+  return { activation, install, installedFile, inspect, inspectRetained, setEnabled, uninstall, validRegistration };
 }

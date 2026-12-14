@@ -26,8 +26,12 @@ const installKinds = new Map([['files', 'skill'], ['nix', 'cli'], ['mise', 'cli'
 const mcpRecipe = ({ source, version, binary, requirements }) => ({ backend: 'mcp', source, version, binary, requirements });
 const versionActions = ['update', 'rollback', 'pin', 'unpin'];
 const runningService = state => ['active', 'activating', 'reloading', 'refreshing'].includes(state);
-const supportsVersions = receipt => receipt.kind === 'skill' || ['nix', 'mise', 'appimage'].includes(receipt.recipe.backend);
+const supportsVersions = receipt => receipt.kind === 'skill' || ['nix', 'mise', 'appimage', 'plugin'].includes(receipt.recipe.backend);
 const recipeIdentity = recipe => {
+  if (recipe.backend === 'plugin') {
+    const { version, ...identity } = recipe;
+    return identity;
+  }
   if (!['mise', 'appimage'].includes(recipe.backend)) return recipe;
   const { backend, binary, variant, source: { githubUrl, ref, subpath, type, package: name } } = recipe;
   return { backend, binary, variant: backend === 'appimage' || type === 'github' ? variant ?? 'cpu' : variant, githubUrl, ref, subpath, type, name };
@@ -100,14 +104,16 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     if (!supportsVersions(receipt)) return previous === undefined && retired === undefined && pinnedVersion === undefined;
     if (pinnedVersion !== undefined && pinnedVersion !== receipt.version || retired !== undefined && !Array.isArray(retired)) return false;
     const versions = new Set([receipt.version]);
+    const pluginPaths = new Set([receipt.activations.plugin?.path]);
     for (const old of [...(previous === undefined ? [] : [previous]), ...(retired ?? [])]) {
       if (!old || old.id !== receipt.id || old.kind !== receipt.kind || old.name !== receipt.name || versions.has(old.version) ||
           (old.kind === 'skill' && !/^\d+:\d+:\d+$/.test(old.storeIdentity)) ||
           !kind.validReceipt(old, value, new Set()) || !isDeepStrictEqual(recipeIdentity(old.recipe), recipeIdentity(receipt.recipe)) ||
           old.previous !== undefined || old.retired !== undefined || old.pinnedVersion !== undefined ||
-          !isDeepStrictEqual(Object.fromEntries(kind.activationKeys.map(key => [key, old.activations?.[key]?.path])),
-            Object.fromEntries(kind.activationKeys.map(key => [key, receipt.activations[key].path])))) return false;
+          (receipt.kind === 'plugin' ? old.activations.plugin.enabled || pluginPaths.has(old.activations.plugin.path)
+            : kind.activationKeys.some(key => old.activations?.[key]?.path !== receipt.activations[key].path))) return false;
       versions.add(old.version);
+      if (receipt.kind === 'plugin') pluginPaths.add(old.activations.plugin.path);
     }
     return true;
   }
@@ -254,6 +260,9 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     }
   }
 
+  const pluginVersions = (receipts, agent) => receipts.filter(item => item.kind === 'plugin' && item.agent === agent)
+    .flatMap(item => [item, item.previous, ...(item.retired ?? [])].filter(Boolean));
+
   // Read-only: Unmanaged items are shown, never adopted, changed or removed.
   async function unmanaged(installations) {
     installations ??= await loadInstallations();
@@ -306,11 +315,11 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     const claudePlugins = claudePlugin.installedFile;
     try {
       const managed = new Map();
-      for (const receipt of receipts.filter(item => item.kind === 'plugin' && item.agent === 'claude')) {
+      for (const receipt of pluginVersions(receipts, 'claude')) {
         try {
-          await checkStore(receipt, kinds.get('plugin'));
-          const { plugin } = await claudePlugin.inspect(receipt);
-          managed.set(receipt.activations.plugin.pluginId, plugin.registration);
+          await checkStore(receipt, plugin);
+          const { plugin: activation } = await claudePlugin.inspect(receipt);
+          managed.set(receipt.activations.plugin.pluginId, activation.registration);
         } catch { /* A conflicting registration is Unmanaged. */ }
       }
       const config = await readConfig(claudePlugins);
@@ -326,9 +335,9 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     } catch { warnings.push(`Could not read ${claudePlugins}.`); }
     // Codex config controls enablement; a version directory in its cache records installation.
     const codexManaged = new Set();
-    for (const receipt of receipts.filter(item => item.kind === 'plugin' && item.agent === 'codex')) {
+    for (const receipt of pluginVersions(receipts, 'codex')) {
       try {
-        await checkStore(receipt, kinds.get('plugin'));
+        await checkStore(receipt, plugin);
         await codexPlugin.inspect(receipt);
         codexManaged.add(receipt.activations.plugin.path);
       } catch { /* A conflicting cache is Unmanaged. */ }
@@ -591,7 +600,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
   }
 
   async function planVersion(receipt, kind, action, signal) {
-    if (!supportsVersions(receipt)) throw new InstallerError('INVALID_INPUT', 'Version management is available for skills, CLIs, and AppImages.');
+    if (!supportsVersions(receipt)) throw new InstallerError('INVALID_INPUT', 'Version management is available for skills, CLIs, AppImages, and plugins.');
     if (receipt.pinnedVersion && action === 'update') throw new InstallerError('PINNED', 'Unpin this Component before updating.');
     if (action === 'rollback') {
       if (!receipt.previous) throw new InstallerError('INVALID_INPUT', 'No rollback version is available.');
@@ -617,7 +626,10 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
       ? { ...versionRecord(receipt), version, storePath: skillStorePath(receipt.id, version), storeIdentity: undefined, installedAt: new Date(now()).toISOString() }
       : await nix.versionReceipt(receipt, selected, version, signal));
     if (candidate.name !== receipt.name) throw new InstallerError('CONFLICT', 'The new version changes the CLI name.');
-    if (!retained) candidate.activations = receipt.activations;
+    if (receipt.kind === 'plugin') {
+      if (retained) await verifyVersion(candidate, kind);
+      else await activations(candidate, kind, []);
+    } else if (!retained) candidate.activations = receipt.activations;
     await checkStore(candidate, kind, !retained);
     if (!skillSource) return { candidate };
     const prefix = selected.subpath ? `${selected.subpath}/` : '';
@@ -651,8 +663,49 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     if (receipt.kind === 'skill') {
       await checkStore(receipt, kind);
       await verifySkill(receipt.storePath);
+    } else if (receipt.kind === 'plugin') {
+      await checkStore(receipt, kind);
+      if ((await activations(receipt, kind)).plugin.enabled) conflict(receipt.activations.plugin.path);
     } else if (kind.verifyStore) await kind.verifyStore(receipt);
     else await cliBackends.get(receipt.recipe.backend).verifyStore(receipt);
+  }
+
+  async function switchPluginVersion(receipt, candidate, current, saved, existing) {
+    const adapter = pluginAgent(receipt.agent);
+    const enabled = current.plugin.enabled;
+    let registered = existing, switching = false;
+    try {
+      if (!existing) {
+        await adapter.install(candidate, current, false);
+        registered = true;
+      }
+      await verifyVersion(candidate, plugin);
+      await checkStore(receipt, plugin);
+      const latest = (await adapter.inspect(receipt)).plugin;
+      // Publishing the new Codex registration changes the shared config stamp.
+      const approved = existing ? current.plugin : { ...current.plugin, ...('configStamp' in latest && { configStamp: latest.configStamp }) };
+      if (!isDeepStrictEqual(latest, approved) || (await state()).raw !== saved.raw) {
+        fail('CONFLICT', 'Activations or Receipts changed. Create a new plan.');
+      }
+      switching = true;
+      await adapter.setEnabled(candidate, enabled);
+      await adapter.setEnabled(receipt, false);
+      candidate.activations = { plugin: { ...candidate.activations.plugin, enabled } };
+      candidate.previous.activations = { plugin: { ...receipt.activations.plugin, enabled: false } };
+      await save(saved.receipts.map(item => item.id === receipt.id ? candidate : item));
+    } catch (error) {
+      if (error.code === 'RECOVERY_FAILED') throw error;
+      try {
+        if (switching) await adapter.setEnabled(receipt, enabled);
+        if (registered) {
+          if (existing && switching) await adapter.setEnabled(candidate, false);
+          if (!existing) await adapter.uninstall(candidate);
+        }
+      } catch (recovery) {
+        fail('RECOVERY_FAILED', `${error.message} Could not restore plugin registrations: ${recovery.message}. Both Store versions were kept.`);
+      }
+      throw error;
+    }
   }
 
   async function switchVersion(receipt, candidate, kind, current, saved, removedFiles) {
@@ -729,7 +782,8 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
           await service.stop(dependent);
         }
       }
-      await switchVersion(receipt, next, kind, current, saved, removedFiles);
+      if (receipt.kind === 'plugin') await switchPluginVersion(receipt, next, current, saved, existing);
+      else await switchVersion(receipt, next, kind, current, saved, removedFiles);
     } catch (error) {
       if (error.code !== 'RECOVERY_FAILED') {
         const failures = await restart();
@@ -755,6 +809,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
       for (const old of receipt.retired) {
         try {
           if (!activePaths.has(old.storePath) && !await versionInUse(old)) {
+            if (old.kind === 'plugin') await uninstallRetainedPlugin(old);
             await removeStore(old, kind);
             changed = true;
             continue;
@@ -767,6 +822,12 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     }
     if (changed) await save(saved.receipts);
     return warnings;
+  }
+
+  async function uninstallRetainedPlugin(receipt) {
+    const adapter = pluginAgent(receipt.agent);
+    const current = await adapter.inspectRetained(receipt);
+    if (current) return adapter.uninstall(receipt, current);
   }
 
   async function retryCleanup() {
@@ -812,7 +873,18 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
       const removed = [];
       let restoreActivation;
       try {
-        if (kind.uninstallActivation) restoreActivation = await kind.uninstallActivation(receipt, current);
+        if (receipt.kind === 'plugin' && versions.length > 1) {
+          const restores = [];
+          restoreActivation = async () => {
+            for (const restore of restores.reverse()) await restore();
+          };
+          for (const version of versions.slice(1)) {
+            const restore = await uninstallRetainedPlugin(version);
+            if (restore) restores.push(restore);
+          }
+          // Removing retained registrations can change the Codex config stamp.
+          restores.push(await kind.uninstallActivation(receipt));
+        } else if (kind.uninstallActivation) restoreActivation = await kind.uninstallActivation(receipt, current);
         for (const version of versions) {
           await checkParents(version.storePath);
           if (version !== receipt && !await optionalStat(version.storePath)) continue;
@@ -1060,11 +1132,21 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
       if (agent !== undefined || value.subpath || !validPluginCandidate({ ...recipe, subpath: recipe.source?.subpath })) throw invalid();
       const candidates = (await detect(value, pinDetection ? detection : undefined, signal)).candidates;
       if (!candidates.some(candidate => candidate.kind === 'plugin' && isDeepStrictEqual(candidate.recipe, recipe))) throw invalid();
-      const { name, version, source } = recipe;
-      const id = availableId(receipts, pluginId(source, recipe));
-      const selectedAgent = recipe.agent ?? 'claude';
-      return { id, name, version, kind: 'plugin', agent: selectedAgent, recipe, storePath: pluginStorePath(id, version),
-        installedAt: new Date(now()).toISOString(), activations: { plugin: pluginAgent(selectedAgent).activation(name, id, version) } };
+      return plugin.versionReceipt(availableId(receipts, pluginId(recipe.source, recipe)), recipe);
+    },
+    versionReceipt(id, recipe) {
+      const { name, version, agent = 'claude' } = recipe;
+      return { id, name, version, kind: 'plugin', agent, recipe, storePath: pluginStorePath(id, version),
+        installedAt: new Date(now()).toISOString(), activations: { plugin: pluginAgent(agent).activation(name, id, version) } };
+    },
+    async latestReceipt(receipt, signal) {
+      const { source: selected } = receipt.recipe;
+      const { detection } = await github.detect(selected.githubUrl, { ref: selected.ref, signal });
+      const recipe = { ...receipt.recipe, version: detection.commit };
+      if (!detection.plugins?.some(entry => isDeepStrictEqual(pluginRecipe(selected, detection.commit, entry), recipe))) {
+        fail('INVALID_SOURCE', 'The selected plugin was not found at the new revision.');
+      }
+      return plugin.versionReceipt(receipt.id, recipe);
     },
     async installStore(receipt) {
       await withCheckout(receipt, async (checkout, temporary) => {

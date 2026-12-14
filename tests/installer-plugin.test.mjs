@@ -34,18 +34,32 @@ async function fixture(t, files, run = async () => ({ stdout: '{}' })) {
   t.after(() => rm(root, { recursive: true, force: true }));
   const home = path.join(root, 'home');
   const directory = path.join(root, 'data');
-  const installer = createInstaller({ home, directory, env: {}, run, searchPath: '', async fetchRemote(url) {
+  let latest = commit;
+  const revisions = new Map([[commit, files]]);
+  const checkouts = new Map();
+  const installer = createInstaller({ home, directory, env: {}, searchPath: '', async run(program, args, options) {
+    if (program === 'git') {
+      if (args.includes('fetch')) checkouts.set(options.cwd, args.at(-1));
+      if (args.includes('checkout')) for (const [file, contents] of Object.entries(revisions.get(checkouts.get(options.cwd)))) {
+        const target = path.join(options.cwd, file);
+        await mkdir(path.dirname(target), { recursive: true });
+        await writeFile(target, contents);
+      }
+    }
+    const result = await run(program, args, options);
+    if (program === 'git' && args.includes('rev-parse')) return { stdout: checkouts.get(options.cwd) + '\n' };
+    return result;
+  }, async fetchRemote(url) {
     const { pathname, searchParams } = new URL(url);
-    if (pathname.includes('/commits/')) return Response.json({ sha: commit });
-    if (pathname.endsWith(`/git/trees/${commit}`)) return Response.json({ tree: Object.keys(files).map(path => ({ path, type: 'blob', mode: '100644' })) });
+    if (pathname.includes('/commits/')) return Response.json({ sha: pathname.endsWith('/HEAD') ? latest : pathname.split('/').at(-1) });
+    if (pathname.includes('/git/trees/')) return Response.json({ tree: Object.keys(revisions.get(pathname.split('/').at(-1))).map(path => ({ path, type: 'blob', mode: '100644' })) });
     if (pathname.includes('/contents/')) {
-      assert.equal(searchParams.get('ref'), commit);
-      return Response.json({ content: Buffer.from(files[pathname.split('/contents/')[1]]).toString('base64') });
+      return Response.json({ content: Buffer.from(revisions.get(searchParams.get('ref'))[pathname.split('/contents/')[1]]).toString('base64') });
     }
     if (pathname.endsWith('/releases/latest')) return new Response(null, { status: 404 });
     return Response.json({ full_name: 'example/plugins', topics: [] });
   } });
-  return { installer, home, directory };
+  return { installer, home, directory, publish(version, contents = files) { revisions.set(version, contents); latest = version; } };
 }
 
 test('Detector offers whole Claude plugins and keeps skills outside them', async t => {
@@ -92,20 +106,12 @@ test('Detector offers pinned Codex plugins from repositories and marketplaces wi
   }
 });
 
-test('Codex plugin Plans own the CLI registration and change only its enabled value', async t => {
-  const original = '# keep this comment\nmodel = "example"\n\n[plugins."other@user"]\nenabled = true # leave alone\n';
-  const files = codexMarketFiles;
-  let config, cachePath, pluginId, marketplace, duringInstall;
+async function codexFixture(t) {
+  const original = '# keep this comment\nmodel = "example"\n\n[marketplaces.user]\nsource_type = "local"\nsource = "/other/market"\n\n[plugins."other@user"]\nenabled = true # leave alone\n';
+  let config, duringInstall;
   const calls = [];
-  const { installer, home } = await fixture(t, files, async (program, args, { cwd, env }) => {
-    if (program === 'git') {
-      if (args.includes('checkout')) for (const [file, contents] of Object.entries(files)) {
-        const target = path.join(cwd, file);
-        await mkdir(path.dirname(target), { recursive: true });
-        await writeFile(target, contents);
-      }
-      return { stdout: commit + '\n' };
-    }
+  const values = await fixture(t, codexMarketFiles, async (program, args, { env }) => {
+    if (program === 'git') return { stdout: '' };
     assert.equal(program, 'codex');
     assert.equal(args[0], 'plugin');
     assert.notEqual(env.CODEX_HOME, path.dirname(config));
@@ -117,34 +123,38 @@ test('Codex plugin Plans own the CLI registration and change only its enabled va
       const catalog = JSON.parse(await readFile(path.join(source, '.agents/plugins/marketplace.json'), 'utf8'));
       assert.deepEqual(catalog.plugins.map(item => item.name), ['first']);
       assert.equal(await readFile(path.join(source, catalog.plugins[0].source.path, 'skills/hello/SKILL.md'), 'utf8'), skill);
-      marketplace = catalog.name;
+      const marketplace = catalog.name;
       await writeFile(staged, `\n[marketplaces.${marketplace}]\nsource_type = "local"\nsource = ${JSON.stringify(source)}\n`, { flag: 'a' });
       result = { marketplaceName: marketplace, installedRoot: source, alreadyAdded: false };
     } else if (args[1] === 'add') {
-      pluginId = args[2];
-      assert.equal(pluginId, `first@${marketplace}`);
-      cachePath = path.join(env.CODEX_HOME, 'plugins/cache', marketplace, 'first/local');
+      const pluginId = args[2];
+      const [name, marketplace] = pluginId.split('@');
+      assert.equal(name, 'first');
+      assert.match(await readFile(staged, 'utf8'), new RegExp(`\\[marketplaces\\.${marketplace}\\]`));
+      const cachePath = path.join(env.CODEX_HOME, 'plugins/cache', marketplace, 'first/local');
       await mkdir(cachePath, { recursive: true });
       await writeFile(staged, `\n[plugins."${pluginId}"]\nenabled = true\n`, { flag: 'a' });
       result = { marketplaceName: marketplace, pluginId, version: 'local', installedPath: cachePath };
-      await duringInstall?.();
+      await duringInstall?.(result);
     } else if (args[1] === 'remove') {
-      assert.equal(args[2], pluginId);
-      await rm(path.join(env.CODEX_HOME, 'plugins/cache', marketplace, 'first'), { recursive: true, force: true });
-      const raw = await readFile(staged, 'utf8');
-      await writeFile(staged, raw.replace(new RegExp(`\\n?\\[plugins\\."${pluginId}"\\][^\\n]*\\n[^\\n]*\\n`), ''));
+      const pluginId = args[2];
+      assert.match(pluginId, /^first@dotcode-/);
       result = { pluginId };
     } else if (args[1] === 'marketplace' && args[2] === 'remove') {
-      assert.equal(args[3], marketplace);
-      const raw = await readFile(staged, 'utf8');
-      await writeFile(staged, raw.replace(new RegExp(`\\n?\\[marketplaces\\.${marketplace}\\]\\n[^\\n]*\\n[^\\n]*\\n`), ''));
+      const marketplace = args[3];
+      assert.match(marketplace, /^dotcode-/);
       result = { marketplaceName: marketplace, installedRoot: null };
     } else assert.fail(`Unexpected command: ${args.join(' ')}`);
     return { stdout: JSON.stringify(result) };
   });
-  config = path.join(home, '.codex/config.toml');
+  config = path.join(values.home, '.codex/config.toml');
   await mkdir(path.dirname(config), { recursive: true });
   await writeFile(config, original);
+  return { ...values, original, config, calls, onInstall(callback) { duringInstall = callback; } };
+}
+
+test('Codex plugin Plans own the CLI registration and change only its enabled value', async t => {
+  const { installer, original, config, calls, onInstall } = await codexFixture(t);
   const { detection } = await installer.inspect(githubUrl);
   const { candidates: [{ recipe }] } = await installer.detect({ githubUrl }, detection);
   const install = () => installer.plan({ action: 'install', githubUrl, recipe }, detection, 'mcp', true);
@@ -160,11 +170,11 @@ test('Codex plugin Plans own the CLI registration and change only its enabled va
   await rm(config);
   await writeFile(config, original);
   const changed = original + '# changed during CLI install\n';
-  duringInstall = () => writeFile(config, changed);
+  onInstall(() => writeFile(config, changed));
   await assert.rejects(installer.execute((await install()).id, 'mcp'), { code: 'CONFLICT' });
   assert.equal(await readFile(config, 'utf8'), changed);
   assert.deepEqual(await installer.snapshot(), { receipts: [] });
-  duringInstall = undefined;
+  onInstall(undefined);
   calls.length = 0;
   const plan = await install();
   assert.match(plan.description, /first.*Codex/);
@@ -173,7 +183,8 @@ test('Codex plugin Plans own the CLI registration and change only its enabled va
   const [receipt] = (await installer.snapshot()).receipts;
   assert.equal(receipt.agent, 'codex');
   assert.equal(receipt.status, 'enabled');
-  assert.equal(receipt.activations.plugin.pluginId, pluginId);
+  const { pluginId } = receipt.activations.plugin;
+  assert.equal(pluginId, calls[1][1]);
   assert.ok(!(await installer.unmanaged()).items.some(item => item.name === pluginId));
   const change = action => installer.plan({ action, componentId: receipt.id });
   const stale = await change('disable');
@@ -195,6 +206,40 @@ test('Codex plugin Plans own the CLI registration and change only its enabled va
   assert.deepEqual(calls, [['marketplace', 'add'], ['add', pluginId], ['remove', pluginId], ['marketplace', 'remove']]);
 });
 
+test('Codex rejects an unverified update without changing the active Receipt or user config', async t => {
+  const { installer, publish, config, original, onInstall, calls } = await codexFixture(t);
+  const { candidates: [{ recipe }] } = await installer.detect({ githubUrl });
+  await installer.execute((await installer.plan({ action: 'install', githubUrl, recipe })).id);
+  const before = await installer.snapshot();
+  const [first] = before.receipts;
+  const raw = await readFile(config, 'utf8');
+  const nextVersion = 'b'.repeat(40);
+  publish(nextVersion);
+  const change = async action => installer.execute((await installer.plan({ action, componentId: first.id })).id);
+  onInstall(result => { result.installedPath = '/wrong/cache'; });
+  await assert.rejects(change('update'), { code: 'CONFLICT' });
+  assert.deepEqual(await installer.snapshot(), before);
+  assert.equal(await readFile(config, 'utf8'), raw);
+  onInstall(undefined);
+  await change('update');
+  const [next] = (await installer.snapshot()).receipts;
+  assert.equal(next.version, nextVersion);
+  assert.equal(next.previous.version, commit);
+  assert.equal(next.status, 'enabled');
+  const enabled = async id => (await readFile(config, 'utf8')).split(`[plugins."${id}"]\n`)[1]?.split('\n')[0];
+  assert.equal(await enabled(first.activations.plugin.pluginId), 'enabled = false');
+  assert.equal(await enabled(next.activations.plugin.pluginId), 'enabled = true');
+  calls.length = 0;
+  await change('rollback');
+  assert.equal((await installer.snapshot()).receipts[0].version, commit);
+  assert.equal(await enabled(first.activations.plugin.pluginId), 'enabled = true');
+  assert.equal(await enabled(next.activations.plugin.pluginId), 'enabled = false');
+  assert.deepEqual(calls, []);
+  await change('uninstall');
+  assert.deepEqual(await installer.snapshot(), { receipts: [] });
+  assert.equal((await readFile(config, 'utf8')).trimEnd(), original.trimEnd());
+});
+
 async function pluginFixture(t, files = marketFiles) {
   const calls = [];
   const unrelated = 'first@user-market';
@@ -202,7 +247,7 @@ async function pluginFixture(t, files = marketFiles) {
   const settings = { enabledPlugins: { [unrelated]: true }, extraKnownMarketplaces: { 'user-market': { source: { source: 'github', repo: 'other/plugins' } } } };
   const known = { 'user-market': { source: settings.extraKnownMarketplaces['user-market'].source, installLocation: '/other/market' } };
   const installed = { version: 2, plugins: { [unrelated]: [other] } };
-  let config;
+  let config, afterPluginCommand;
   const persist = async () => {
     await mkdir(path.join(config, 'plugins'), { recursive: true });
     await Promise.all([['settings.json', settings], ['plugins/known_marketplaces.json', known], ['plugins/installed_plugins.json', installed]]
@@ -211,12 +256,6 @@ async function pluginFixture(t, files = marketFiles) {
   const values = await fixture(t, files, async (program, args, { cwd, env }) => {
     if (program === 'git') {
       calls.push(args);
-      if (args.includes('checkout')) for (const [file, contents] of Object.entries(files)) {
-        const target = path.join(cwd, file);
-        await mkdir(path.dirname(target), { recursive: true });
-        await writeFile(target, contents);
-      }
-      if (args.includes('rev-parse')) return { stdout: commit + '\n' };
     } else if (program === 'claude') {
       assert.equal(env.CLAUDE_CONFIG_DIR, config);
       assert.equal(args[0], 'plugin');
@@ -255,12 +294,13 @@ async function pluginFixture(t, files = marketFiles) {
         else assert.fail(`Unexpected Claude command: ${args.join(' ')}`);
       }
       await persist();
+      await afterPluginCommand?.(args[1], target);
     }
     return { stdout: '' };
   });
   config = path.join(values.home, '.claude');
   await persist();
-  return { ...values, calls, settings, known, installed, unrelated, other, persist };
+  return { ...values, calls, settings, known, installed, unrelated, other, persist, onCommand(callback) { afterPluginCommand = callback; } };
 }
 
 test('approval installs the pinned plugin; lifecycle targets only its recorded registration', async t => {
@@ -308,6 +348,87 @@ test('approval installs the pinned plugin; lifecycle targets only its recorded r
   await installer.execute((await change('uninstall')).id);
   assert.deepEqual(await installer.snapshot(), { receipts: [] });
   await assert.rejects(readFile(path.join(receipt.storePath, '.claude-plugin/marketplace.json')), { code: 'ENOENT' });
+  assert.deepEqual(installed.plugins, { [unrelated]: [other] });
+  assert.deepEqual(Object.keys(known), ['user-market']);
+  assert.deepEqual(settings.enabledPlugins, { [unrelated]: true });
+});
+
+test('Claude restores the active plugin when switching fails after changing enablement', async t => {
+  const { installer, publish, settings, known, installed, onCommand } = await pluginFixture(t);
+  const { candidates: [{ recipe }] } = await installer.detect({ githubUrl });
+  await installer.execute((await installer.plan({ action: 'install', githubUrl, recipe })).id);
+  const before = await installer.snapshot();
+  const [first] = before.receipts;
+  const pluginState = () => structuredClone({ settings, known, installed });
+  const original = pluginState();
+  publish('b'.repeat(40));
+  const update = async () => installer.execute((await installer.plan({ action: 'update', componentId: first.id })).id);
+  onCommand((command, id) => {
+    if (command === 'install' && id !== first.activations.plugin.pluginId) throw new Error('Install failed after registration');
+  });
+  await assert.rejects(update(), { code: 'SOURCE_ERROR' });
+  assert.deepEqual(pluginState(), original);
+  assert.deepEqual(await installer.snapshot(), before);
+  onCommand((command, id) => {
+    if (command === 'disable' && id === first.activations.plugin.pluginId) throw new Error('Disable failed after switching');
+  });
+  await assert.rejects(update(), { code: 'SOURCE_ERROR' });
+  assert.deepEqual(pluginState(), original);
+  assert.deepEqual(await installer.snapshot(), before);
+  onCommand(undefined);
+  await update();
+  assert.equal((await installer.snapshot()).receipts[0].version, 'b'.repeat(40));
+});
+
+test('Claude plugin update verifies the new registration before switching and can roll back offline', async t => {
+  const { installer, publish, calls, settings, known, installed, unrelated, other } = await pluginFixture(t);
+  const { candidates: [{ recipe }] } = await installer.detect({ githubUrl });
+  await installer.execute((await installer.plan({ action: 'install', githubUrl, recipe })).id);
+  const [first] = (await installer.snapshot()).receipts;
+  const firstId = first.activations.plugin.pluginId;
+  const plan = action => installer.plan({ action, componentId: first.id });
+  const update = async () => installer.execute((await plan('update')).id);
+  const second = 'b'.repeat(40);
+  publish(second);
+  calls.length = 0;
+  const proposal = await plan('update');
+  assert.equal(proposal.currentVersion, commit);
+  assert.equal(proposal.version, second);
+  assert.deepEqual(calls, []);
+  await installer.execute(proposal.id);
+  const [next] = (await installer.snapshot()).receipts;
+  const nextId = next.activations.plugin.pluginId;
+  assert.equal(next.version, second);
+  assert.equal(next.previous.version, commit);
+  assert.equal(next.status, 'enabled');
+  assert.notEqual(nextId, firstId);
+  assert.equal(settings.enabledPlugins[firstId], false);
+  assert.equal(settings.enabledPlugins[nextId], true);
+  assert.ok(calls.findIndex(args => args[1] === 'install' && args.at(-1) === nextId) <
+    calls.findIndex(args => args[1] === 'disable' && args.at(-1) === firstId));
+  assert.deepEqual((await installer.unmanaged()).items.filter(item => item.kind === 'plugin').map(item => item.name), [unrelated]);
+  calls.length = 0;
+  await installer.execute((await plan('rollback')).id);
+  const [restored] = (await installer.snapshot()).receipts;
+  assert.equal(restored.version, commit);
+  assert.equal(restored.previous.version, second);
+  assert.equal(restored.activations.plugin.pluginId, firstId);
+  assert.equal(settings.enabledPlugins[firstId], true);
+  assert.equal(settings.enabledPlugins[nextId], false);
+  assert.ok(calls.every(args => !args.includes('fetch') && !args.includes('install')));
+
+  await installer.execute((await plan('disable')).id);
+  publish('c'.repeat(40));
+  await update();
+  const [latest] = (await installer.snapshot()).receipts;
+  assert.equal(latest.status, 'disabled');
+  assert.equal(latest.previous.version, commit);
+  assert.equal(latest.retired, undefined);
+  assert.ok(!installed.plugins[nextId]);
+  assert.ok(!known[next.activations.plugin.marketplace]);
+  await assert.rejects(readFile(path.join(next.storePath, '.claude-plugin/marketplace.json')), { code: 'ENOENT' });
+  await installer.execute((await plan('uninstall')).id);
+  assert.deepEqual(await installer.snapshot(), { receipts: [] });
   assert.deepEqual(installed.plugins, { [unrelated]: [other] });
   assert.deepEqual(Object.keys(known), ['user-market']);
   assert.deepEqual(settings.enabledPlugins, { [unrelated]: true });

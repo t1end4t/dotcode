@@ -90,7 +90,7 @@ export function createCodexPlugin({ home, env, checkParents, optionalStat, fromN
     return { marketplace, pluginId: `${name}@${marketplace}`, path: path.join(cache, marketplace, name) };
   };
 
-  async function inspectState(receipt, installing = false) {
+  async function inspectState(receipt, installing = false, allowMissing = false) {
     const { path: target, marketplace, pluginId } = receipt.activations.plugin;
     const saved = await readConfig();
     const { plugins, marketplaces } = saved.parsed;
@@ -103,6 +103,7 @@ export function createCodexPlugin({ home, env, checkParents, optionalStat, fromN
     if (installing) {
       if (marketInfo || entry || registration) conflict(market);
     } else {
+      if (allowMissing && !marketInfo && !entry && !registration) return { saved, entry };
       const installed = path.join(target, receipt.pluginRegistration);
       await checkParents(installed);
       const info = await optionalStat(installed);
@@ -133,7 +134,7 @@ export function createCodexPlugin({ home, env, checkParents, optionalStat, fromN
     if (expected && expected.plugin.configStamp !== saved.stamp) unsafe();
   }
 
-  async function install(receipt, expected) {
+  async function install(receipt, expected, enabled = true) {
     const { marketplace, pluginId, path: target } = receipt.activations.plugin;
     const { saved } = await inspectState(receipt, true);
     checkApproval(expected, saved);
@@ -163,9 +164,9 @@ export function createCodexPlugin({ home, env, checkParents, optionalStat, fromN
       try {
         await rename(path.join(stagedMarket, receipt.name), target);
         moved = true;
-        const next = saved.raw + (saved.raw ? '\n\n' : '') + registration.trimStart();
+        const next = saved.raw + (saved.raw ? '\n\n' : '') + blocks(marketplace, pluginId, receipt.storePath, enabled);
         const parsed = toml(next);
-        if (parsed.plugins?.[pluginId]?.enabled !== true || !isDeepStrictEqual({ ...parsed.marketplaces?.[marketplace] }, marketEntry(receipt.storePath))) unsafe();
+        if (parsed.plugins?.[pluginId]?.enabled !== enabled || !isDeepStrictEqual({ ...parsed.marketplaces?.[marketplace] }, marketEntry(receipt.storePath))) unsafe();
         await publish(saved, next);
       } catch (error) {
         if (moved) await rename(target, path.join(stagedMarket, receipt.name));
@@ -194,6 +195,13 @@ export function createCodexPlugin({ home, env, checkParents, optionalStat, fromN
       return;
     }
     unsafe();
+  }
+
+  async function inspectRetained(receipt) {
+    const { saved, entry } = await inspectState(receipt, false, true);
+    if (!entry) return;
+    if (entry.enabled !== false) conflict(receipt.activations.plugin.path);
+    return { plugin: { configStamp: saved.stamp } };
   }
 
   async function uninstall(receipt, expected) {
@@ -239,5 +247,5 @@ export function createCodexPlugin({ home, env, checkParents, optionalStat, fromN
     };
   }
 
-  return { activation, inspect, install, setEnabled, uninstall, validRegistration: validVersion };
+  return { activation, inspect, inspectRetained, install, setEnabled, uninstall, validRegistration: validVersion };
 }
