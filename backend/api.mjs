@@ -289,7 +289,7 @@ export function attachApi(app, {
     { name: 'list_unmanaged', description: 'List Unmanaged CLIs, skills, subagents, plugins, user units and older apps with name and port conflict warnings. Display only.',
       inputSchema: { type: 'object', properties: {} },
       call: whenIdle(() => installer.unmanaged()) },
-    { name: 'service_status', description: 'Read user service state, declared TCP port, listener and login autostart. Omit componentId to list services. Does not read logs.',
+    { name: 'service_status', description: 'Read user service state, declared TCP port, listener, login autostart and missing secret key names. Omit componentId to list services. Does not read logs or return secret values.',
       inputSchema: { type: 'object', properties: { componentId: { type: 'string' } } },
       call: whenIdle(({ componentId }, scope) => installer.serviceStatus(componentId, { githubUrl: scope?.card?.githubUrl })) },
     { name: 'plan', readOnlyHint: false, description: 'Propose service changes, repair a missing AppImage launcher, or install selected Components from a single Library Card. In chat, installs require Card Install. The user approves the Plan; this tool never executes it.',
@@ -298,6 +298,8 @@ export function attachApi(app, {
         componentId: { type: 'string', description: 'Desktop app Receipt ID for repair, CLI Receipt ID for create-service, or service Receipt ID for other service operations.' },
         args: { type: 'array', items: { type: 'string' }, description: 'Literal arguments, one per array item, for create-service. No shell; omit the CLI binary itself.' },
         port: { type: 'integer', minimum: 1, maximum: 65535, description: 'Optional TCP port for create-service. The CLI arguments must still configure the listener.' },
+        secretKeys: { type: 'array', maxItems: 64, uniqueItems: true, items: { type: 'string', pattern: '^[A-Za-z_][A-Za-z0-9_]{0,127}$' },
+          description: 'Optional required environment variable names for create-service. Never pass values.' },
         autostart: { type: 'boolean', description: 'Required for the autostart action; enable or disable login autostart.' },
         subpath: { type: 'string', description: 'Legacy single-skill selection. Omit if using subpaths or recipe.' },
         subpaths: { type: 'array', minItems: 1, maxItems: 20, uniqueItems: true, items: { type: 'string' },
@@ -308,7 +310,7 @@ export function attachApi(app, {
       call: exclusive(async (args, scope, req) => {
         const { action, githubUrl, recipe } = args;
         if (action === 'repair' || serviceActions.includes(action)) {
-          const fields = ['action', 'componentId', ...(action === 'create-service' ? ['args', 'port'] : action === 'autostart' ? ['autostart'] : [])];
+          const fields = ['action', 'componentId', ...(action === 'create-service' ? ['args', 'port', 'secretKeys'] : action === 'autostart' ? ['autostart'] : [])];
           if (Object.keys(args).some(key => !fields.includes(key))) throw new InstallerError('INVALID_INPUT', 'Only supply fields for the selected operation.');
           const proposal = await installer.plan(args, undefined, 'mcp', false, scope?.signal, scope?.card?.githubUrl);
           scope?.planIds.add(proposal.id);

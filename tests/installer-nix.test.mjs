@@ -3,7 +3,7 @@ import { execFile } from 'node:child_process';
 import { watch } from 'node:fs';
 import { once } from 'node:events';
 import { createServer } from 'node:net';
-import { mkdtemp, mkdir, readFile, readdir, readlink, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, readdir, readlink, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -43,7 +43,7 @@ async function fixture(t, options = {}) {
     }
     if (args[0] === 'build') {
       await mkdir(path.join(output, 'bin'), { recursive: true });
-      await writeFile(path.join(output, 'bin/hello'), '#!/bin/sh\nprintf "%s\\n" "$@"\n', { mode: 0o755 });
+      await writeFile(path.join(output, 'bin/hello'), options.executable ?? '#!/bin/sh\nprintf "%s\\n" "$@"\n', { mode: 0o755 });
       const suffix = options.outputName && options.outputName !== 'out' ? `-${options.outputName}` : '';
       const outLink = args[args.indexOf('--out-link') + 1] + suffix;
       await symlink(output, outLink);
@@ -68,6 +68,8 @@ async function fixture(t, options = {}) {
   return { root, home, directory, output: initialOutput, calls, installer, install };
 }
 
+const unitArgv = line => line.match(/"(?:[^"\\]|\\.)*"/g).map(arg => JSON.parse(arg).replaceAll('%%', '%'));
+
 function userManager({ onStart, onStop } = {}) {
   let active = false;
   return async (program, args, home) => {
@@ -84,10 +86,11 @@ function userManager({ onStart, onStop } = {}) {
       case 'daemon-reload': break;
       case 'start': {
         assert.match(contents, /# managed-by: dotcode/);
-        const [, bin, arg] = /^ExecStart=:"([^"]+)" "([^"]*)"/m.exec(contents);
-        const { stdout } = await promisify(execFile)(bin, [arg]);
-        assert.equal(stdout, `${arg}\n`);
-        await onStart?.(bin);
+        const line = /^ExecStart=:(.+)$/m.exec(contents)[1];
+        const [bin, ...argv] = unitArgv(line);
+        const { stdout } = await promisify(execFile)(bin, argv, { env: { ...process.env, API_KEY: 'fixture-key', ACCESS_TOKEN: 'fixture-token', UNDECLARED_SECRET: 'fixture-undeclared' } });
+        assert.equal(stdout, `${argv.at(-1)}\n`);
+        await onStart?.(bin === '/bin/sh' ? argv[2] : bin);
         active = true;
         break;
       }
@@ -117,7 +120,7 @@ test('a service of a Nix CLI autostarts by default, starts and stops separately,
   }
   await act(installer, { action: 'start', componentId: service.id });
   assert.equal((await status()).state, 'active');
-  assert.deepEqual((await status()).logs, ['Server ready']);
+  assert.match((await status()).logsError, /hidden/);
   await act(installer, { action: 'stop', componentId: service.id });
   assert.equal((await status()).state, 'inactive');
   assert.equal((await status()).autostart, true);
@@ -133,6 +136,61 @@ test('a service of a Nix CLI autostarts by default, starts and stops separately,
   assert.deepEqual((await installer.snapshot()).receipts.map(receipt => receipt.id), [cli.id]);
   await assert.rejects(readFile(service.activations.unit.path), { code: 'ENOENT' });
   assert.equal((await promisify(execFile)(cli.activations.cli.path, ['still installed'])).stdout, 'still installed\n');
+});
+
+test('service secrets are private, gate start, and survive reinstall unchanged', async t => {
+  const manager = userManager();
+  const { installer, install, home, calls, directory } = await fixture(t, {
+    executable: '#!/bin/sh\ntest "$API_KEY" = fixture-key && test "$ACCESS_TOKEN" = fixture-token && test -z "${UNDECLARED_SECRET+x}" || exit 1\nprintf "%s\\n" "$@"\n',
+    serviceCommand: (program, ...args) => program === 'journalctl' ? { stdout: 'Server leaked fixture-key\n' } : manager(program, ...args),
+  });
+  await install();
+  const [cli] = (await installer.snapshot()).receipts;
+  const create = { action: 'create-service', componentId: cli.id, args: ['serve'], secretKeys: ['API_KEY', 'ACCESS_TOKEN'] };
+  await assert.rejects(installer.plan({ ...create, secretKeys: ['API_KEY=not-a-name'] }), { code: 'INVALID_INPUT' });
+  await act(installer, create);
+  const service = (await installer.snapshot()).receipts.find(item => item.kind === 'service');
+  const file = path.join(home, '.config/dotcode/secrets/dotcode-hello.env');
+  assert.deepEqual(service.recipe.secretKeys, create.secretKeys);
+  assert.equal((await stat(file)).mode & 0o777, 0o600);
+  assert.equal(await readFile(file, 'utf8'), 'API_KEY=\nACCESS_TOKEN=\n');
+  const unit = await readFile(service.activations.unit.path, 'utf8');
+  assert.match(unit, /\nEnvironmentFile=.*dotcode-hello\.env\n/);
+  const [shell, ...condition] = unitArgv(/^ExecCondition=:(.+)$/m.exec(unit)[1]);
+  const loginCheck = env => promisify(execFile)(shell, condition, { env });
+  await assert.rejects(loginCheck({ API_KEY: '', ACCESS_TOKEN: 'fixture-token' }), { code: 1 });
+  await loginCheck({ API_KEY: 'fixture-key', ACCESS_TOKEN: 'fixture-token' });
+  const status = () => installer.serviceStatus(service.id);
+  assert.deepEqual((await status()).missingKeys, create.secretKeys);
+  assert.equal((await status()).secretFile, file);
+  const start = await installer.plan({ action: 'start', componentId: service.id });
+  await writeFile(file, 'API_KEY=""\nACCESS_TOKEN=fixture-token\n');
+  assert.deepEqual((await status()).missingKeys, ['API_KEY']);
+  await assert.rejects(installer.execute(start.id), { code: 'MISSING_SECRETS', message: /API_KEY/ });
+  assert.ok(!calls.some(([program, args]) => program === 'systemctl' && args[1] === 'start'));
+  const filled = 'API_KEY="fixture-key"\nACCESS_TOKEN=fixture-token\n';
+  await writeFile(file, filled);
+  assert.deepEqual((await status()).missingKeys, []);
+  await act(installer, { action: 'start', componentId: service.id });
+  assert.equal((await status()).state, 'active');
+  assert.doesNotMatch(await readFile(path.join(directory, 'receipts.json'), 'utf8'), /fixture-(key|token)/);
+  const logs = await installer.serviceStatus(service.id, { logs: true });
+  assert.match(logs.logsError, /hidden/);
+  assert.doesNotMatch(JSON.stringify(logs), /fixture-(key|token)/);
+  assert.ok(!calls.some(([program]) => program === 'journalctl'));
+  await act(installer, { action: 'uninstall', componentId: service.id });
+  assert.equal(await readFile(file, 'utf8'), filled);
+  await act(installer, create);
+  assert.equal(await readFile(file, 'utf8'), filled);
+
+  const other = path.join(path.dirname(file), 'other.env');
+  await writeFile(other, 'KEEP=fixture-other\n', { mode: 0o600 });
+  const uninstall = await installer.plan({ action: 'uninstall', componentId: service.id });
+  assert.deepEqual(uninstall.dataPaths, [file]);
+  await assert.rejects(installer.execute(uninstall.id, 'ui', [file, other]), { code: 'INVALID_INPUT' });
+  await installer.execute(uninstall.id, 'ui', [file]);
+  await assert.rejects(readFile(file), { code: 'ENOENT' });
+  assert.equal(await readFile(other, 'utf8'), 'KEEP=fixture-other\n');
 });
 
 test('Nix update and rollback stop the service on the old wrapper and start it on the new wrapper', async t => {
