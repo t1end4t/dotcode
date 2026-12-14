@@ -160,8 +160,10 @@ Built with React, TypeScript, Vite, and Express. Server code is in `backend/`, t
 and `npm run build` bundles it for `npm start`. The entry and styles are
 `frontend/src/main.tsx` and `frontend/src/index.css`.
 
-With the app open in an Orca browser tab, run
-`node tests/check-ui.mjs <browserPageId>` for the UI interaction check.
+Run `direnv exec . npm run dev:ui` for the standalone UI preview at
+**http://127.0.0.1:5173/**. It uses sample data, does not call the backend,
+and resets when reloaded. With the preview open in an Orca browser tab, run
+`direnv exec . node tests/check-ui.mjs <browserPageId> [width] [height]` for its interaction check.
 For Search/Add and Assistant, run `node tests/check-github-ui.mjs <browserPageId>`
 against a local app tab. Browser fixtures cover Search/Add and chat replies,
 sign-in errors, and connection errors without writing Cards or calling Codex.

@@ -20,6 +20,7 @@ export function useCatalog() {
   const [items, setItems] = useState<ManageableItem[]>([]);
   const [unmanaged, setUnmanaged] = useState<UnmanagedInventory | { error: string } | null>(null);
   const [catalogLoaded, setCatalogLoaded] = useState(false);
+  const [inventoryLoaded, setInventoryLoaded] = useState(false);
   const [inventoryError, setInventoryError] = useState("");
   const releaseChecks = useRef(new Map<string, ReleaseCheck>());
 
@@ -46,6 +47,7 @@ export function useCatalog() {
         fetch("/api/installer").then(readApiJson),
       ]);
       setItems(previous => mergeInstallerReceipts(mergeInventory(previous, data.installations as Installation[], data.categories as CategoryAssignment[] | undefined, [...releaseChecks.current.values()]), installer.receipts as Receipt[]));
+      setInventoryLoaded(true);
       setInventoryError("");
     } catch (error) {
       setInventoryError(error instanceof Error ? error.message : "Inventory unavailable.");
@@ -74,5 +76,5 @@ export function useCatalog() {
 
   useEffect(() => { void refreshCatalog(); }, []);
 
-  return { items, unmanaged, inventoryError, catalogLoaded, refreshCatalog, checkUpdates };
+  return { items, unmanaged, inventoryError, inventoryLoaded, catalogLoaded, refreshCatalog, refreshInventory, checkUpdates };
 }

@@ -4,6 +4,7 @@
   "type": "module",
   "scripts": {
     "dev": "tsx watch backend/server.ts",
+    "dev:ui": "vite frontend --mode prototype --host 127.0.0.1",
     "build": "tsc --noEmit -p frontend/tsconfig.json && vite build frontend",
     "start": "NODE_ENV=production tsx backend/server.ts",
     "lint": "tsc --noEmit -p frontend/tsconfig.json && tsc -p backend/tsconfig.json",

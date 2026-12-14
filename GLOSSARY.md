@@ -67,8 +67,12 @@ A local LLM weights file and any companion files, such as `mmproj`. A Model is r
 _Avoid_: weights, checkpoint
 
 **Unmanaged**:
-Something on the machine of the same kind as a Component that DotCode did not install and that therefore has no Receipt. DotCode only displays it.
+An existing installation that DotCode does not own. Detection alone does not make it a managed **Component**.
 _Avoid_: external, foreign, legacy
+
+**Migration**:
+A deliberate transition from an **Unmanaged** installation to a **Component** installed and managed by DotCode, with an explicit decision about what happens to the original installation.
+_Avoid_: import, takeover in place
 
 ## Assistant
 

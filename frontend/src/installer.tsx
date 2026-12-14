@@ -192,7 +192,7 @@ function ServiceControls({ receipt, locked, act }: { receipt: ServiceReceipt; lo
       }
     };
     void load();
-    // ponytail: poll visible Cards; add streaming only if live journal output is needed.
+    // ponytail: poll visible services; add streaming only if live journal output is needed.
     const timer = window.setInterval(() => { if (!document.hidden) void load(); }, 10000);
     return () => { controller.abort(); window.clearInterval(timer); };
   }, [receipt.id, locked, refresh]);
@@ -203,9 +203,9 @@ function ServiceControls({ receipt, locked, act }: { receipt: ServiceReceipt; lo
   const change = (action: string, fields = {}) => {
     void act({ action, componentId: receipt.id, ...fields }).then(() => setRefresh(value => value + 1));
   };
-  return <section className="flex min-w-0 flex-col gap-2 border-t border-(--ctp-surface1) pt-2" aria-label={`Service ${receipt.name}`}>
-    <div className="flex flex-wrap items-center gap-x-2 text-xs">
-      <strong className="break-all">{receipt.name}</strong><span>{info.state}</span>
+  return <section className="service-controls" aria-label={`Service ${receipt.name}`}>
+    <div className="service-meta">
+      <strong>{receipt.name}</strong><span>{info.state}</span>
       {info.port !== undefined && <span>TCP {info.port} · {info.listening === undefined ? 'unknown' : info.listening ? 'listening' : 'not listening'}</span>}
     </div>
     <div className="flex flex-wrap gap-2">
@@ -277,10 +277,12 @@ export function Models({ items, onChanged }: { items: ManageableItem[]; onChange
     catch (failure) { setError(failure instanceof Error ? failure.message : 'Installer request failed.'); }
     finally { setWorking(false); }
   };
-  return <section className="unmanaged-inventory" aria-labelledby="models-heading">
-    <h2 id="models-heading">Models</h2>
-    <p>Attach to services that accept llama.cpp’s <code>--model</code> and <code>--mmproj</code> flags.</p>
-    <button type="button" className="rt-button" disabled={working || Boolean(approval)} onClick={() => setRefresh(value => value + 1)}>Refresh Models</button>
+  return <>
+    <div className="library-heading"><div><h1 id="models-heading">Models</h1>
+      <p>Attach to services that accept llama.cpp’s <code>--model</code> and <code>--mmproj</code> flags.</p></div>
+      <button type="button" className="button" disabled={working || Boolean(approval)} onClick={() => setRefresh(value => value + 1)}>Refresh Models</button>
+    </div>
+    <section className="unmanaged-inventory skill-controls" aria-labelledby="models-heading">
     {error && <p role="alert" className="library-error">{error}</p>}
     {models ? <ModelList models={models} services={services} locked={working || Boolean(approval)} onAction={body => void action(body)} /> : !error && <p role="status">Loading models…</p>}
     {approval && <section className="update-approval" aria-label="Review model action">
@@ -290,10 +292,11 @@ export function Models({ items, onChanged }: { items: ManageableItem[]; onChange
       <div className="flex flex-wrap gap-2"><button type="button" className="rt-button rt-primary" disabled={working} onClick={() => void approve()}>Approve {approval.action === 'delete-model' ? 'deletion' : 'attachment'}</button>
       <button type="button" className="rt-button" disabled={working} onClick={() => setApproval(undefined)}>Cancel</button></div>
     </section>}
-  </section>;
+    </section>
+  </>;
 }
 
-export function InstallerControls({ item, onChanged, onInstall, installDisabled }: { item: ManageableItem; onChanged: () => Promise<void>; onInstall: (kind?: InstallKind) => void; installDisabled?: boolean }) {
+export function InstallerControls({ item, onChanged, onInstall, installDisabled, serviceView = false }: { item: ManageableItem; onChanged: () => Promise<void>; onInstall?: (kind?: InstallKind) => void; installDisabled?: boolean; serviceView?: boolean }) {
   const [working, setWorking] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
@@ -315,7 +318,7 @@ export function InstallerControls({ item, onChanged, onInstall, installDisabled 
   const hasRemainingSkill = detection?.skillPaths.some(subpath =>
     !receipts.some(receipt => receipt.kind === 'skill' && receipt.recipe.source.subpath === subpath));
   const installButton = (label: string, kind?: InstallKind) => <button type="button" disabled={working || Boolean(approval) || installDisabled}
-    className="rt-button rt-primary" onClick={() => onInstall(kind)}>{label}</button>;
+    className="rt-button rt-primary" onClick={() => onInstall?.(kind)}>{label}</button>;
   const apply = async (operation: () => Promise<InstallerResult>) => {
     if (working) return;
     setWorking(true);
@@ -349,7 +352,8 @@ export function InstallerControls({ item, onChanged, onInstall, installDisabled 
   };
   return <div className="skill-controls flex flex-col gap-2" onClick={event => event.stopPropagation()} aria-busy={working}>
     {receipts.map(receipt => {
-      if (receipt.kind === 'service') return <ServiceControls key={receipt.id} receipt={receipt} locked={locked} act={act} />;
+      if (receipt.kind === 'service') return serviceView ? <ServiceControls key={receipt.id} receipt={receipt} locked={locked} act={act} /> : null;
+      if (serviceView) return null;
       const hasService = receipt.kind === 'cli' && receipts.some(item => item.kind === 'service' && item.recipe.cliId === receipt.id);
       const variantText = 'variant' in receipt.recipe && receipt.recipe.variant
         ? ` · ${variantLabels[receipt.recipe.variant]} (${receipt.recipe.source.asset})` : '';
@@ -363,7 +367,7 @@ export function InstallerControls({ item, onChanged, onInstall, installDisabled 
       </button>
       {versionControls(receipt)}
       <button type="button" disabled={locked || hasService} className="rt-button" onClick={() => act({ action: 'uninstall', componentId: receipt.id })}>Uninstall</button>
-      {hasService ? <p className="w-full text-xs">Remove the service before disabling or uninstalling this CLI.</p>
+      {hasService ? <p className="w-full text-xs">Manage the service in <a className="workspace-link" href="#services">Services</a>. Remove it before disabling or uninstalling this CLI.</p>
         : <NewService cli={receipt} locked={locked || receipt.status !== 'enabled'} act={act} />}
       {receipt.needsPath && <p className="text-xs">Add {receipt.activations.cli.path.slice(0, receipt.activations.cli.path.lastIndexOf('/'))} to PATH to run {receipt.name}.</p>}
       {receipt.error && <p role="alert" className="text-xs text-(--ctp-red)">{receipt.error}</p>}
@@ -402,7 +406,7 @@ export function InstallerControls({ item, onChanged, onInstall, installDisabled 
     </div>;
     })}
     {/* Without a Receipt, an existing installation remains display-only. */}
-    {item.installed && !receipts.length
+    {!serviceView && (item.installed && !receipts.length
       ? <span className="text-xs" title="Installed without DotCode. Manage it with the tool that installed it.">Unmanaged · display only</span>
       : !receipts.length ? installButton('Install') : <>
         {!hasCli && mayHaveCli && installButton('Install CLI', 'cli')}
@@ -411,7 +415,7 @@ export function InstallerControls({ item, onChanged, onInstall, installDisabled 
         {hasRemainingSubagent && installButton('Install subagent', 'subagent')}
         {hasRemainingPlugin && installButton('Install plugin', 'plugin')}
         {hasRemainingSkill && installButton('Install skill', 'skill')}
-      </>}
+      </>)}
     {approval && (approval.action === 'uninstall'
       ? <UninstallApproval plan={approval} disabled={working} onCancel={() => setApproval(undefined)}
           onApprove={paths => void apply(() => postInstaller('execute', { planId: approval.id, approvedRemovals: paths }))} />
