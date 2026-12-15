@@ -12,19 +12,16 @@ export function hasBearer(req, expected) {
   return !!(expected && provided && timingSafeEqual(digest(provided), digest(expected)));
 }
 
-export async function fileBearer(file, { pairing = false } = {}) {
+export async function fileBearer(file) {
   try { await writeFile(file, newBearer() + '\n', { flag: 'wx', mode: 0o600 }); }
   catch (error) { if (error.code !== 'EEXIST') throw error; }
   const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const info = await handle.stat();
     if (!info.isFile()) throw new Error('Bearer token must be a regular file.');
-    if (pairing && (info.uid !== process.getuid?.() || (info.mode & 0o777) !== 0o600 || info.nlink !== 1 || info.size > 45)) {
-      throw new Error('Assistant token must be an owner-only 0600 file. Rotate it before pairing.');
-    }
-    if (!pairing) await handle.chmod(0o600);
+    await handle.chmod(0o600);
     const token = (await handle.readFile('utf8')).trim();
-    if (pairing ? !/^[\w-]{43}$/.test(token) : token.length < 32) throw new Error('Bearer token file is invalid.');
+    if (token.length < 32) throw new Error('Bearer token file is invalid.');
     return token;
   } finally { await handle.close(); }
 }
@@ -65,7 +62,7 @@ export function attachMcp(app, { isLocal, token, tools, assistant }) {
         protocolVersion: protocolVersions.includes(params?.protocolVersion) ? params.protocolVersion : protocolVersions[0],
         capabilities: { tools: {} },
         serverInfo: { name: 'dotcode', version: '0.0.0' },
-        instructions: 'Read DotCode and GitHub data. Use plan to propose launcher repairs, service changes or selected installs for user approval in the UI. No tool executes or approves a Plan.',
+        instructions: 'Read DotCode and GitHub data. Use plan to propose adding to the Library, selected installs, launcher repairs or service changes for approval in DotCode. No tool executes or approves a Plan.',
       }));
     }
     if (method === 'ping') return res.json(reply(id, {}));

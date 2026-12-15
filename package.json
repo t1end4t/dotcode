@@ -3,8 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "tsx watch backend/server.ts",
-    "dev:ui": "vite frontend --mode prototype --host 127.0.0.1",
+    "dev": "NODE_ENV=development tsx watch backend/server.ts",
     "build": "tsc --noEmit -p frontend/tsconfig.json && vite build frontend",
     "start": "NODE_ENV=production tsx backend/server.ts",
     "lint": "tsc --noEmit -p frontend/tsconfig.json && tsc -p backend/tsconfig.json",
@@ -19,6 +18,8 @@
     "lucide-react": "^0.475.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
+    "react-markdown": "^10.1.0",
+    "remark-gfm": "^4.0.1",
     "smol-toml": "^1.9.1",
     "yaml": "^2.9.1"
   },

@@ -1,6 +1,4 @@
-import { execFile } from 'node:child_process';
 import { posix } from 'node:path';
-import { promisify } from 'node:util';
 import { assetDigest, miseRecipe, validBinary } from './mise.mjs';
 import { archiveName, assessReleaseAsset, readReleaseMachine, releaseAssetName, validVariant } from './release.mjs';
 import { maxSubagentBytes, maxSubagentCandidates, subagentFormat, subagentName } from './subagent.mjs';
@@ -55,7 +53,7 @@ async function assessRelease(repo, release, readMachine, signal) {
 }
 const releaseLabel = 'the latest GitHub release';
 const isRateLimit = status => status === 403 || status === 429;
-const rateLimitWarning = 'GitHub rate limit or access restriction. Wait and retry, or configure GITHUB_TOKEN.';
+const rateLimitWarning = 'GitHub rate limit or access restriction. Wait and retry, or add a token in Settings.';
 const npmBinPath = file => posix.join('/', file.replace(/[\\:]/g, '/')).slice(1);
 const npmBins = pkg => typeof pkg?.bin === 'string' && typeof pkg.name === 'string' ? [[pkg.name.split('/').at(-1), pkg.bin]]
   : pkg?.bin && typeof pkg.bin === 'object' && !Array.isArray(pkg.bin) ? Object.entries(pkg.bin) : [];
@@ -73,7 +71,7 @@ export const releaseCommand = (asset, tag, repo) => {
   return repo.endsWith('/llama.cpp') && hint === 'llama' ? 'llama-cli' : hint;
 };
 
-async function registryRelease(fetchRemote, { source: { type, package: name }, version }, repo, signal) {
+async function registryRelease(fetchRemote, { source: { type, package: name }, version }, repo, signal, verifyCommit) {
   const packageKey = encodeURIComponent(name), versionKey = encodeURIComponent(version);
   const endpoint = {
     npm: `https://registry.npmjs.org/${packageKey}/${versionKey}`,
@@ -88,8 +86,10 @@ async function registryRelease(fetchRemote, { source: { type, package: name }, v
   const data = await response.json();
   if (type === 'npm') {
     const url = typeof data?.repository === 'string' ? data.repository : data?.repository?.url;
-    return data?.name === name && data.version === version && registryRepo(url) === repo && data.dist?.tarball
-      ? new Set(npmBins(data).filter(([, file]) => nonempty(file)).map(([binary]) => binary)) : null;
+    if (data?.name !== name || data.version !== version || !data.dist?.tarball) return null;
+    // An explicitly different repository is never accepted. Some publishers omit this field.
+    if (url ? registryRepo(url) !== repo : !/^sha512-[A-Za-z\d+/=]+$/.test(data.dist.integrity) || !/^[a-f\d]{40}$/.test(data.gitHead) || !await verifyCommit?.(data.gitHead)) return null;
+    return new Set(npmBins(data).filter(([, file]) => nonempty(file)).map(([binary]) => binary));
   }
   if (type === 'cargo') {
     const published = data?.version;
@@ -134,15 +134,12 @@ export function githubRepo(value) {
   return repo;
 }
 
-export function createGithub({ fetchRemote = globalThis.fetch, run = promisify(execFile), now = Date.now, env = process.env, probeFlakeCli, readMachine = readReleaseMachine } = {}) {
+export function createGithub({ fetchRemote = globalThis.fetch, now = Date.now, getGithubToken = async () => '', probeFlakeCli, readMachine = readReleaseMachine } = {}) {
   const token = async signal => {
     signal?.throwIfAborted();
-    if (env.GITHUB_TOKEN?.trim()) return env.GITHUB_TOKEN.trim();
-    try { return (await run('gh', ['auth', 'token', '--hostname', 'github.com'], { signal, timeout: 10000, maxBuffer: 8192 })).stdout.trim(); }
-    catch {
-      signal?.throwIfAborted();
-      return '';
-    }
+    const credential = await getGithubToken();
+    signal?.throwIfAborted();
+    return credential;
   };
   async function request(endpoint, credential, optional = false, signal) {
     signal?.throwIfAborted();
@@ -158,7 +155,7 @@ export function createGithub({ fetchRemote = globalThis.fetch, run = promisify(e
       if (optional && response.status === 404) return null;
       if (!response.ok) throw Object.assign(new Error(isRateLimit(response.status)
         ? rateLimitWarning
-        : response.status === 401 ? 'GitHub token was rejected. Update GITHUB_TOKEN or run gh auth login.'
+        : response.status === 401 ? 'GitHub token was rejected. Replace or remove it in Settings.'
         : response.status === 404 ? 'GitHub repository was not found or is inaccessible.'
         : `GitHub request failed (HTTP ${response.status}).`), { code: 'SOURCE_ERROR', status: response.status });
       return await response.json();
@@ -186,6 +183,14 @@ export function createGithub({ fetchRemote = globalThis.fetch, run = promisify(e
     }
     return release?.prerelease && (!llama || !/^b\d+$/.test(release.tag_name)) ? null : release;
   }
+  async function verifiedPublication(recipe, repo, credential, signal, head = 'HEAD') {
+    return registryRelease(fetchRemote, recipe, repo, signal, async commit => {
+      if (commit === head) return true;
+      const comparison = await request(`/repos/${repo}/compare/${commit}...${encodeURIComponent(head)}`, credential, true, signal);
+      return ['ahead', 'identical'].includes(comparison?.status) && comparison?.merge_base_commit?.sha === commit;
+    });
+  }
+
   async function detectRepo(repo, credential, { topics, ref = 'HEAD', onRateLimit, appImage = false, signal, includeRecipes = false, releaseTag, recipeRef = ref, skillsOnly = false } = {}) {
     const warnings = [];
     let rateLimited = false;
@@ -339,6 +344,14 @@ export function createGithub({ fetchRemote = globalThis.fetch, run = promisify(e
       npmApp ||= !library && (paths.has('index.js') || nonempty(pkg.main) && paths.has(posix.normalize(pkg.main)));
       if (pkg.dependencies?.['@modelcontextprotocol/sdk'] && !badges.includes('MCP')) badges.push('MCP');
     }
+    // ponytail: support a dedicated cli/ package, not arbitrary workspace discovery.
+    if (!recipes.some(recipe => recipe.source.type === 'npm') && paths.has('cli/package.json')) {
+      const cli = await probe(manifest('cli/package.json'), 'cli/package.json');
+      if (cli && !cli.private) for (const [binary, target] of npmBins(cli)) {
+        if (nonempty(target) && paths.has(`cli/${npmBinPath(target)}`)) offer('npm', cli.name, cli.version, binary);
+      }
+      if (recipes.some(recipe => recipe.source.type === 'npm')) badges.push('npm CLI');
+    }
     const { compatible, excludedAssets, machine } = await assessRelease(repo, release, readMachine, signal);
     const releaseNames = new Set(compatible.filter(({ appImage }) => !appImage)
       .map(({ asset }) => releaseCommand(asset.name, release.tag_name, repo)).filter(validBinary));
@@ -381,10 +394,10 @@ export function createGithub({ fetchRemote = globalThis.fetch, run = promisify(e
     if (includeRecipes) {
       const lookups = new Map();
       recipes = (await Promise.all(recipes.map(async recipe => {
-        const { source: { type, package: name }, version, binary } = recipe;
+        const { source: { type, package: name }, version: packageVersion, binary } = recipe;
         if (!['npm', 'pipx', 'cargo'].includes(type)) return recipe;
-        const key = `${type}:${name}@${version}`;
-        if (!lookups.has(key)) lookups.set(key, registryRelease(fetchRemote, recipe, repo, signal).catch(() => {
+        const key = `${type}:${name}@${packageVersion}`;
+        if (!lookups.has(key)) lookups.set(key, verifiedPublication(recipe, repo, credential, signal, version).catch(() => {
           signal?.throwIfAborted();
           warnings.push(`Could not verify ${key} on its public registry.`);
         }));
@@ -418,21 +431,23 @@ export function createGithub({ fetchRemote = globalThis.fetch, run = promisify(e
     appImages: [...releaseCandidates.keys()].filter(recipe => recipe.backend === 'appimage'), releaseCandidates, excludedAssets, machine,
     latestReleaseAt: releaseDate(release), warnings: [...warnings, ...new Set(pluginWarnings)].slice(0, maxPluginCandidates) };
   }
-  async function inspectRepo(repo, credential, onRateLimit) {
-    const metadata = await request(`/repos/${repo}`, credential);
-    return card(metadata, credential, onRateLimit);
+  async function inspectRepo(repo, credential, onRateLimit, signal) {
+    const metadata = await request(`/repos/${repo}`, credential, false, signal);
+    return card(metadata, credential, onRateLimit, signal);
   }
-  async function card(metadata, credential, onRateLimit) {
+  async function card(metadata, credential, onRateLimit, signal) {
     const repo = githubRepo(`https://github.com/${metadata?.full_name}`);
     const topics = repoTopics(metadata);
     let result;
     try {
-      const { detection, latestReleaseAt } = await detectRepo(repo, credential, { topics, onRateLimit });
+      const { detection, latestReleaseAt } = await detectRepo(repo, credential, { topics, onRateLimit, signal });
       result = { detection, latestReleaseAt };
     }
     catch (error) {
+      signal?.throwIfAborted();
       if ([401, 403, 429].includes(error.status)) throw error;
-      const release = await request(`/repos/${repo}/releases/latest`, credential, true).catch(error => {
+      const release = await request(`/repos/${repo}/releases/latest`, credential, true, signal).catch(error => {
+        signal?.throwIfAborted();
         if (isRateLimit(error.status)) onRateLimit?.();
       });
       result = { detection: { checkedAt: new Date(now()).toISOString(), commit: null, badges: ['Unknown'], skillPaths: [], error: error.message }, latestReleaseAt: releaseDate(release) };
@@ -449,13 +464,13 @@ export function createGithub({ fetchRemote = globalThis.fetch, run = promisify(e
   return {
     repository: async (githubUrl, ref) => repository(githubRepo(githubUrl), await token(), ref),
     detect: async (githubUrl, options) => detectRepo(githubRepo(githubUrl), await token(options?.signal), options),
-    publishedExecutables: (recipe, signal) => registryRelease(fetchRemote, recipe, githubRepo(recipe.source.githubUrl), signal),
+    publishedExecutables: async (recipe, signal) => verifiedPublication(recipe, githubRepo(recipe.source.githubUrl), await token(signal), signal),
     latestRelease: async (githubUrl, signal) => {
       const repo = githubRepo(githubUrl);
       const release = await findRelease(repo, await token(signal), 'latest', signal);
       return { release, ...await assessRelease(repo, release, readMachine, signal) };
     },
-    inspect: async githubUrl => inspectRepo(githubRepo(githubUrl), await token()),
+    inspect: async (githubUrl, signal) => inspectRepo(githubRepo(githubUrl), await token(signal), undefined, signal),
     info: async githubUrl => {
       const repo = githubRepo(githubUrl);
       const credential = await token();
@@ -475,7 +490,7 @@ export function createGithub({ fetchRemote = globalThis.fetch, run = promisify(e
       const repo = shorthand ? githubRepo(`https://github.com/${query}`) : isUrl ? githubRepo(query) : null;
       const credential = await token();
       const warnings = new Set();
-      if (!credential) warnings.add('No GitHub token found. Search and detection use limited anonymous requests. Set GITHUB_TOKEN or run gh auth login for higher limits.');
+      if (!credential) warnings.add('No GitHub token found. Search and detection use limited anonymous requests. Add a token in Settings for higher limits.');
       const onRateLimit = () => warnings.add(rateLimitWarning);
       let results;
       if (repo) results = [await inspectRepo(repo, credential, onRateLimit)];

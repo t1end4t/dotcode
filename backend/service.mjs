@@ -1,8 +1,10 @@
+import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
-import { mkdir, open, readFile, readlink, symlink, unlink, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, open, readFile, readlink, symlink, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
 const unitName = cli => `dotcode-${cli.name}.service`;
+export const validExistingUnit = name => typeof name === 'string' && /^[a-zA-Z0-9_][\w.-]{0,247}\.service$/.test(name);
 export const validServiceArgs = args => Array.isArray(args) && args.length <= 64 && args.every(arg =>
   typeof arg === 'string' && arg.length <= 4096 && !/[\x00-\x1f\x7f-\x9f\ud800-\udfff]/u.test(arg));
 export const validServicePort = port => port === undefined || Number.isInteger(port) && port >= 1 && port <= 65535;
@@ -56,7 +58,8 @@ export async function listeningTcpPorts() {
 }
 
 export function createService({ home, run, optionalStat, checkParents, conflict, fail }) {
-  const unitPath = cli => path.join(home, '.config/systemd/user', unitName(cli));
+  const existingPath = name => path.join(home, '.config/systemd/user', name);
+  const unitPath = cli => existingPath(unitName(cli));
   const secretFile = receipt => receipt.recipe.secretKeys?.length ? path.join(home, '.config/dotcode/secrets', `${receipt.name.slice(0, -'.service'.length)}.env`) : undefined;
   const target = receipt => receipt.activations.unit.path;
 
@@ -138,8 +141,46 @@ export function createService({ home, run, optionalStat, checkParents, conflict,
     catch { fail('SERVICE_ERROR', `systemctl --user ${action} failed. Check the user systemd manager and service journal.`); }
   };
   const reload = () => ctl('daemon-reload');
-  const ownsActivation = async (receipt, file, info) => info.isFile() && info.size === Buffer.byteLength(unitText(receipt)) &&
-    await readFile(file, 'utf8') === unitText(receipt);
+  async function unitFingerprint(file) {
+    const entry = await lstat(file, { bigint: true }).catch(() => null);
+    let resolved = file;
+    if (entry?.isSymbolicLink()) {
+      if (entry.uid !== BigInt(process.getuid())) return;
+      resolved = path.resolve(path.dirname(file), await readlink(file));
+      // Follow one user-owned link within home, never a link chain or a system/Nix unit.
+      if (!resolved.startsWith(home + path.sep)) return;
+    }
+    await checkParents(file);
+    if (resolved !== file) await checkParents(resolved);
+    const handle = await open(resolved, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch(() => null);
+    if (!handle) return;
+    try {
+      const info = await handle.stat({ bigint: true });
+      if (!info.isFile() || info.uid !== BigInt(process.getuid()) || info.nlink !== 1n || (info.mode & 0o022n) || info.size > 65536n) return;
+      const buffer = Buffer.alloc(65537);
+      const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+      const after = await lstat(resolved, { bigint: true }).catch(() => null);
+      const link = entry?.isSymbolicLink() ? await lstat(file, { bigint: true }).catch(() => null) : null;
+      if (BigInt(bytesRead) !== info.size || after?.dev !== info.dev || after.ino !== info.ino || after.ctimeNs !== info.ctimeNs ||
+          (entry?.isSymbolicLink() && (link?.dev !== entry.dev || link.ino !== entry.ino || link.ctimeNs !== entry.ctimeNs))) return;
+      return createHash('sha256').update(`${entry?.dev}:${entry?.ino}:${entry?.ctimeNs}:${info.dev}:${info.ino}:${info.ctimeNs}:`).update(buffer.subarray(0, bytesRead)).digest('hex');
+    } finally { await handle.close(); }
+  }
+
+  async function existingStatus(unit) {
+    if (!validExistingUnit(unit)) fail('INVALID_INPUT', 'Choose an existing systemd user service by its exact unit name.');
+    const stdout = await ctl('show', '--property=LoadState,FragmentPath,DropInPaths,ActiveState,UnitFileState,NeedDaemonReload', '--', unit);
+    const { LoadState, FragmentPath, DropInPaths, ActiveState, UnitFileState, NeedDaemonReload } = Object.fromEntries(stdout.split('\n').map(line => line.split(/=(.*)/s, 2)));
+    const file = existingPath(unit);
+    // ponytail: one user-owned fragment; drop-ins, templates and aliases need their own verification.
+    const fingerprint = LoadState === 'loaded' && FragmentPath === file && DropInPaths === '' && NeedDaemonReload === 'no'
+      ? await unitFingerprint(file).catch(() => undefined) : undefined;
+    return { unit, state: ActiveState || 'unknown', unitFileState: UnitFileState || 'unknown', fingerprint };
+  }
+
+  const ownsActivation = async (receipt, file, info) => receipt.recipe.backend === 'systemd-existing'
+    ? await unitFingerprint(file) === receipt.recipe.fingerprint
+    : info.isFile() && info.size === Buffer.byteLength(unitText(receipt)) && await readFile(file, 'utf8') === unitText(receipt);
 
   async function activation(receipt, installing = false) {
     const file = target(receipt), link = loginLink(receipt);
@@ -151,6 +192,11 @@ export function createService({ home, run, optionalStat, checkParents, conflict,
   }
 
   async function inspect(receipt, installing) {
+    if (receipt.recipe.backend === 'systemd-existing') {
+      const { state, unitFileState, fingerprint } = await existingStatus(receipt.name);
+      if (fingerprint !== receipt.recipe.fingerprint) fail('CONFLICT', `Existing unit ${receipt.name} changed or is unavailable. Unregister it before adopting it again.`);
+      return { state, enabled: true, autostart: unitFileState === 'enabled' };
+    }
     const current = await activation(receipt, installing);
     const stdout = await ctl('show', '--property=LoadState,FragmentPath,DropInPaths,ActiveState', '--', receipt.name);
     const { LoadState, FragmentPath, DropInPaths, ActiveState } = Object.fromEntries(stdout.trimEnd().split('\n').map(line => line.split(/=(.*)/s, 2)));
@@ -246,5 +292,5 @@ export function createService({ home, run, optionalStat, checkParents, conflict,
     return result;
   }
 
-  return { unitName, unitPath, secretFile, secretInfo, ownsActivation, activation, inspect, enable, disable, setAutostart, start, stop, status };
+  return { unitName, unitPath, existingPath, existingStatus, secretFile, secretInfo, ownsActivation, activation, inspect, enable, disable, setAutostart, start, stop, status };
 }

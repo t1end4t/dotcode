@@ -3,7 +3,7 @@ Before installing a missing tool, check it inside direnv and inspect `flake.nix`
 
 - `npm test`: run the test suite (`node --test`).
 - `npm run lint`: type-check frontend and backend.
-- `npm run dev`: start the dev server on port 3000.
+- `npm run dev`: start the local app and backend on port 3000.
 
 Run `lint` and `test` before committing; CI runs both on every push and PR.
 

@@ -1,15 +1,15 @@
 # DotCode — ghi chú tạm về hướng thiết kế GUI
 
-Ghi lại hướng thiết kế đã chốt. GUI thử nghiệm chạy riêng bằng dữ liệu mẫu (`direnv exec . npm run dev:ui`). Không nối thêm backend hay đổi phạm vi sản phẩm v1.
+Ghi lại hướng thiết kế đã chốt. `direnv exec . npm run dev` chạy UI với backend. Bản thử nghiệm dùng dữ liệu mẫu: `direnv exec . npm exec -- vite frontend --mode prototype`.
 
 ## Assistant là lối tương tác chính
 
 Người dùng chủ yếu nhờ Assistant thao tác. GUI ưu tiên xem trạng thái, duyệt thay đổi và thỉnh thoảng thao tác trực tiếp. Mỗi trang chỉ hiện thông tin cần để quyết định; form và chi tiết mở khi được yêu cầu. Giữ Assistant dễ tiếp cận.
 
 - **Điều hướng:** dùng nền nhẹ để phân biệt hover và tab đang chọn, không dùng gạch dưới.
-- **Assistant:** dời form pairing sang Settings. Khi chưa kết nối, chat chỉ dẫn tới Settings. Không cần khung kéo-thả cố định.
+- **Assistant:** mở là chat, không cần pairing trên máy cá nhân. Câu hỏi nằm bên phải; câu trả lời hiển thị Markdown và khối code có nút sao chép. Hoạt động công cụ cập nhật trực tiếp, thu gọn khi xong. Có nút dừng; Plan vẫn cần duyệt riêng. Không cần khung kéo-thả cố định.
 - **Đính kèm vào Assistant:** kéo từng card hoặc dòng, không kéo cả danh sách. Library đính kèm repo; Services đính kèm đúng service; On disk đính kèm đúng file Model; Discover đính kèm repo từ xa hoặc biến thể đã chọn; Unmanaged đính kèm đúng cài đặt được phát hiện. Thả chỉ thêm ngữ cảnh, không gửi tin, tải file hay chạy lệnh. Có **Attach to chat** tương đương cho bàn phím và mobile.
-- **Library:** bỏ nhãn Prototype, footer giải thích thừa và khối Pending Plans khi rỗng. Khi có Plan, giữ chi tiết, Approve/Reject và liên kết từ Assistant.
+- **Duyệt Plan:** chi tiết, Approve/Reject và kết quả nằm ngay dưới câu trả lời đã đề xuất Plan. Plan từ MCP bên ngoài cũng được duyệt trong Assistant; liên kết `/#plan-…` mở đúng Plan. Library không hiển thị khối Pending Plans.
 
 ## Services
 

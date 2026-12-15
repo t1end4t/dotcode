@@ -33,11 +33,16 @@ export function repoDrop(onAttach: (githubUrl: string) => void) {
   };
 }
 
-export function GitHubResults({ results, items, adding, onAdd, onAttach }: { results: ManageableItem[]; items: ManageableItem[]; adding: string; onAdd: (item: ManageableItem, refresh?: ManageableItem['detection']) => void; onAttach: (githubUrl: string) => void }) {
+type RepositoryResult = Pick<ManageableItem, 'repo' | 'githubUrl' | 'description' | 'primaryLanguage' | 'iconUrl' | 'stars' | 'latestReleaseAt' | 'detection'>;
+type LibraryResults = { items: ManageableItem[]; adding: string; onAdd: (item: RepositoryResult, refresh?: ManageableItem['detection']) => void; onAttach: (githubUrl: string) => void; onSelect?: never };
+type LibrarySearch = Pick<LibraryResults, 'items' | 'onAttach' | 'onSelect'> & { onCatalogChanged: (added: boolean) => Promise<void> };
+export type RepositoryPicker = { onSelect: (githubUrl: string) => void; initialQuery: string; sampleSearch?: (query: string) => RepositoryResult[] };
+
+export function GitHubResults({ results, ...props }: { results: RepositoryResult[] } & (LibraryResults | Pick<RepositoryPicker, 'onSelect'>)) {
   if (!results.length) return <div role="status" className="discovery-message"><Search size={25} /><h3>No repositories found</h3><p>Try another keyword or repository URL.</p></div>;
   return <div aria-label="GitHub results">
     {results.map(item => {
-      const saved = items.find(card => repoKey(card.githubUrl) === repoKey(item.githubUrl));
+      const saved = props.onSelect ? undefined : props.items.find(card => repoKey(card.githubUrl) === repoKey(item.githubUrl));
       const detection = item.detection;
       const previous = saved?.detection;
       const canRefresh = saved && detection?.source === 'github-detector' && detection.commit && !detection.error &&
@@ -58,19 +63,23 @@ export function GitHubResults({ results, items, adding, onAdd, onAttach }: { res
           </div>
           {item.detection?.error && <p className="discovery-detection-error">Detection unavailable: {item.detection.error}</p>}
         </div>
-        <div className="discovery-result-controls">{canRefresh && <span className="library-badge">In Library</span>}<button type="button" className={saved && !canRefresh ? 'button library-badge' : 'button'}
-          aria-label={canRefresh ? `Refresh detection for ${item.repo}` : saved ? `${item.repo} is in Library` : `Add ${item.repo} to Library`}
-          disabled={Boolean(adding) || Boolean(saved && !canRefresh)} onClick={() => onAdd(item, canRefresh ? detection : undefined)}>
-          {adding === item.githubUrl ? 'Saving…' : canRefresh ? 'Refresh detection' : saved ? 'In Library' : 'Add'}
-        </button><AttachRepoButton repo={item.repo} onClick={() => onAttach(item.githubUrl)} /></div>
+        <div className="discovery-result-controls">{props.onSelect ?
+          <button type="button" className="button" aria-label={`Use ${item.repo} for migration`} onClick={() => props.onSelect(item.githubUrl)}>Use repository</button> : <>
+          {canRefresh && <span className="library-badge">In Library</span>}<button type="button" className={saved && !canRefresh ? 'button library-badge' : 'button'}
+            aria-label={canRefresh ? `Refresh detection for ${item.repo}` : saved ? `${item.repo} is in Library` : `Add ${item.repo} to Library`}
+            disabled={Boolean(props.adding) || Boolean(saved && !canRefresh)} onClick={() => props.onAdd(item, canRefresh ? detection : undefined)}>
+            {props.adding === item.githubUrl ? 'Saving…' : canRefresh ? 'Refresh detection' : saved ? 'In Library' : 'Add'}
+          </button><AttachRepoButton repo={item.repo} onClick={() => props.onAttach(item.githubUrl)} />
+        </>}</div>
       </article>;
     })}
   </div>;
 }
 
-export function GitHubSearch({ items, onCatalogChanged, onAttach }: { items: ManageableItem[]; onCatalogChanged: (added: boolean) => Promise<void>; onAttach: (githubUrl: string) => void }) {
-  const [query, setQuery] = useState('');
-  const [results, setResults] = useState<ManageableItem[] | null>(null);
+export function GitHubSearch(props: LibrarySearch | RepositoryPicker) {
+  const picker = props.onSelect ? props : undefined;
+  const [query, setQuery] = useState(picker?.initialQuery ?? '');
+  const [results, setResults] = useState<RepositoryResult[] | null>(null);
   const [searching, setSearching] = useState(false);
   const [adding, setAdding] = useState('');
   const [error, setError] = useState('');
@@ -85,24 +94,25 @@ export function GitHubSearch({ items, onCatalogChanged, onAttach }: { items: Man
     controller.current = request;
     setSearching(true); setResults(null); setError(''); setWarning('');
     try {
-      const data = await readApiJson(await fetch(`/api/installer/search?q=${encodeURIComponent(query.trim())}`, { signal: request.signal }));
-      if (!request.signal.aborted) { setResults(data.results); setWarning(data.warning); }
+      const data = picker?.sampleSearch ? { results: picker.sampleSearch(query) }
+        : await readApiJson(await fetch(`/api/installer/search?q=${encodeURIComponent(query.trim())}`, { signal: request.signal }));
+      if (!request.signal.aborted) { setResults(data.results); setWarning(data.warning ?? ''); }
     } catch (failure) {
       if (!request.signal.aborted) setError(failure instanceof Error ? failure.message : 'GitHub search failed.');
     } finally { if (!request.signal.aborted) setSearching(false); }
   };
-  const add = async (item: ManageableItem, refreshDetection?: ManageableItem['detection']) => {
-    if (adding) return;
+  const add = async (item: RepositoryResult, refreshDetection?: ManageableItem['detection']) => {
+    if (props.onSelect || adding) return;
     setAdding(item.githubUrl); setError('');
     try {
       await readApiJson(await fetch('/api/catalog/cards', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({
         githubUrl: item.githubUrl, refreshDetection,
       }) }));
-      await onCatalogChanged(!refreshDetection);
+      await props.onCatalogChanged(!refreshDetection);
     } catch (failure) { setError(failure instanceof Error ? failure.message : 'Could not save the Card.'); }
     finally { setAdding(''); }
   };
-  return <section aria-label="Add from GitHub" className="connected-discovery">
+  return <section aria-label={picker ? 'Find a replacement repository' : 'Add from GitHub'} className="connected-discovery">
     <form onSubmit={event => void search(event)} className="discovery-search" aria-busy={searching}>
       <label className="discovery-query">
         <Search aria-hidden="true" size={17} />
@@ -112,12 +122,13 @@ export function GitHubSearch({ items, onCatalogChanged, onAttach }: { items: Man
       </label>
       <button type="submit" className="button primary" disabled={!query.trim() || searching || Boolean(adding)}>{searching ? 'Searching…' : 'Search'}</button>
     </form>
-    <p className="discovery-help">Search by keyword or GitHub URL. Adding a Card does not install it.</p>
+    <p className="discovery-help">{picker?.sampleSearch ? 'Sample GitHub catalog. ' : ''}{picker ? 'Choose a repository to review the migration.' : 'Search by keyword or GitHub URL. Adding a Card does not install it.'}</p>
     {warning && <p role="status" className="discovery-help">{warning}</p>}
     <div className="discovery-results" aria-busy={searching || Boolean(adding)}>
       {error && <div className="discovery-message search-error"><p role="alert">{error}</p></div>}
       {searching && <div role="status" className="discovery-message"><Loader2 size={24} className="spinner" /><p>Searching GitHub and detecting repository capabilities…</p></div>}
-      {results ? <GitHubResults results={results} items={items} adding={adding} onAdd={(item, refresh) => void add(item, refresh)} onAttach={onAttach} /> : !error && !searching && <div className="discovery-message"><Github size={30} /><h3>What would you like to add?</h3><p>Try a name, a topic or a tool you already use.</p></div>}
+      {results ? <GitHubResults results={results} {...(props.onSelect ? { onSelect: props.onSelect } : { items: props.items, adding, onAdd: add, onAttach: props.onAttach })} /> :
+        !picker && !error && !searching && <div className="discovery-message"><Github size={30} /><h3>What would you like to add?</h3><p>Try a name, a topic or a tool you already use.</p></div>}
     </div>
   </section>;
 }

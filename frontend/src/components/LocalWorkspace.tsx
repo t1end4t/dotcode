@@ -1,10 +1,11 @@
-import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
-import { ArrowDownToLine, ArrowRight, Box, Check, ChevronDown, Cpu, FileCode2, HardDrive, Monitor, Paperclip, Play, Plus, Search, Server, Square, Terminal, TriangleAlert, X } from 'lucide-react';
+import React, { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { GitHubSearch, type RepositoryPicker } from './GitHubSearch';
+import { ArrowDownToLine, ArrowRight, Box, Check, ChevronDown, Cpu, FileCode2, HardDrive, Monitor, Paperclip, Play, Plus, RefreshCw, Search, Server, Square, Terminal, TriangleAlert, X } from 'lucide-react';
 import { workspaceDrag, type WorkspaceAttachment } from '../workspaceAttachment';
 
 type Attach = (item: WorkspaceAttachment) => void;
-export function AttachReference({ item, onAttach }: { item: WorkspaceAttachment; onAttach: Attach }) {
-  return <button type="button" className="text-button reference-attach" aria-label={`Attach ${item.label} to chat`} onClick={() => onAttach(item)}><Paperclip size={14} aria-hidden="true" />Attach to chat</button>;
+export function AttachReference({ item, onAttach, iconOnly = false }: { item: WorkspaceAttachment; onAttach: Attach; iconOnly?: boolean }) {
+  return <button type="button" className={iconOnly ? 'icon-button' : 'text-button reference-attach'} aria-label={`Attach ${item.label} to chat`} title={iconOnly ? 'Attach to chat' : undefined} onClick={() => onAttach(item)}><Paperclip size={14} aria-hidden="true" />{!iconOnly && 'Attach to chat'}</button>;
 }
 
 export function WorkspaceDialog({ title, children, dialogRef, onClose }: { title: string; children: ReactNode; dialogRef: React.RefObject<HTMLDialogElement | null>; onClose?: () => void }) {
@@ -19,10 +20,6 @@ function SearchField({ label, query, setQuery }: { label: string; query: string;
 }
 
 const matches = (query: string, ...fields: string[]) => fields.join(' ').toLowerCase().includes(query.trim().toLowerCase());
-function Row({ icon, title, detail, children, attachment }: { icon: ReactNode; title: string; detail: ReactNode; children: ReactNode; attachment: WorkspaceAttachment }) {
-  return <li className="workspace-row" {...workspaceDrag(attachment)}><div className="row-identity"><span className="row-icon" aria-hidden="true">{icon}</span><div><h3>{title}</h3><div className="row-detail">{detail}</div></div></div><div className="row-actions">{children}</div></li>;
-}
-
 type LogLine = { level: 'Info' | 'Error'; text: string };
 export type PreviewService = { cli: string; running: boolean; autostart: boolean; port?: number; model?: PreviewModel; context?: string; args?: string[]; secretKeys?: string[]; logs: LogLine[]; failed?: boolean };
 const qwenRepo = 'Qwen/Qwen2.5-Coder-7B-Instruct-GGUF';
@@ -101,7 +98,11 @@ const modelReference = (model: SampleModel, kind: 'model' | 'model-repo' | 'mode
 });
 const modelFacts = (model: SampleModel, quant: string) => ({ runtime: 'llama.cpp', disk: model.variants.find(variant => variant.quant === quant)?.disk });
 
-function ModelTrial({ model, quant, context }: { model: SampleModel; quant: string; context?: string }) {
+export function ModelMetrics({ values }: { values: { label: string; value: ReactNode; note?: string }[] }) {
+  return <dl className="model-metrics">{values.map(({ label, value, note }) => <div key={label}><dt>{label}</dt><dd>{value}</dd>{note && <dd className="metric-note">{note}</dd>}</div>)}</dl>;
+}
+
+function ModelTrial({ model, quant, context }: { model: { name: string }; quant: string; context?: string }) {
   const [prompt, setPrompt] = useState('');
   const [turns, setTurns] = useState<string[]>([]);
   const end = useRef<HTMLDivElement>(null);
@@ -116,34 +117,44 @@ function ModelTrial({ model, quant, context }: { model: SampleModel; quant: stri
       <label htmlFor="trial-prompt">Prompt<textarea autoFocus id="trial-prompt" rows={2} maxLength={4000} placeholder="Write a prompt…" value={prompt} onChange={event => setPrompt(event.target.value)} /></label>
       <button className="button primary" disabled={!prompt.trim()}><ArrowRight size={15} />Send prompt</button>
     </form>
-    <section className="workspace-subsection" aria-label="Trial run metrics"><h3>{turns.length ? 'Latest run · Sample metrics' : 'Run metrics'}</h3><dl className="workspace-facts"><dt>Generation speed</dt><dd>{turns.length ? '34 tok/s' : 'Not measured'}</dd><dt>Time to first token</dt><dd>{turns.length ? '420 ms' : 'Not measured'}</dd><dt>Peak RAM / VRAM</dt><dd>{turns.length ? '6.2 / 5.1 GiB' : 'Not measured'}</dd></dl>{turns.length > 0 && <p>Illustrative hardware: 16 GiB RAM · 8 GiB GPU · {context ?? '4K tokens'} context.</p>}</section>
+    <section className="workspace-subsection" aria-label="Trial run metrics"><h3>{turns.length ? 'Latest run · Sample metrics' : 'Run metrics'}</h3><ModelMetrics values={[
+      { label: 'Generation speed', value: turns.length ? '34 tok/s' : '—' },
+      { label: 'Time to first token', value: turns.length ? '420 ms' : '—' },
+      { label: 'Peak RAM / VRAM', value: turns.length ? '6.2 / 5.1 GiB' : '—' },
+    ]} />{turns.length > 0 && <p>Illustrative hardware: 16 GiB RAM · 8 GiB GPU · {context ?? '4K tokens'} context.</p>}</section>
   </div>;
 }
 
-export function PreviewModels({ files, setFiles, services, onAttach }: { files: PreviewModel[]; setFiles: React.Dispatch<React.SetStateAction<PreviewModel[]>>; services: PreviewService[]; onAttach: Attach }) {
+type OpenTrial = (name: string, quant?: string | null, context?: string) => void;
+export function ModelWorkspace({ files = [], setFiles, services = [], onAttach, local }: {
+  files?: PreviewModel[]; setFiles?: React.Dispatch<React.SetStateAction<PreviewModel[]>>; services?: PreviewService[]; onAttach: Attach;
+  local?: { fileCount?: number; runningCount: number; disk: (openTrial: OpenTrial) => ReactNode; refresh: ReactNode };
+}) {
   const [view, setView] = useState<'disk' | 'discover'>('disk');
   const [query, setQuery] = useState('');
   const [submitted, setSubmitted] = useState('');
-  const [selection, select] = useState<{ model: SampleModel; quant: string; mode: 'remote' | 'trial'; context?: string }>();
+  const [selection, select] = useState<{ model: SampleModel; quant: string }>();
+  const [trial, setTrial] = useState<{ name: string; quant?: string | null; context?: string }>();
   const [queued, queue] = useState<PreviewModel>();
   const [notice, setNotice] = useState('');
   const dialog = useRef<HTMLDialogElement>(null);
   const search = useRef<HTMLInputElement>(null);
   const filePicker = useRef<HTMLElement>(null);
-  const remoteRepo = selection?.mode === 'remote' ? selection.model.repo : undefined;
+  const remoteRepo = selection?.model.repo;
   useLayoutEffect(() => { if (remoteRepo) filePicker.current?.focus(); }, [remoteRepo]);
   useLayoutEffect(() => { if (view === 'discover') search.current?.focus(); }, [view]);
-  const show = (model: SampleModel, mode: 'remote' | 'trial', quant = model.variants[0].quant, context?: string) => { select({ model, quant, mode, context }); if (mode === 'trial') dialog.current?.showModal(); };
+  const openTrial: OpenTrial = (name, quant, context) => { setTrial({ name, quant, context }); dialog.current?.showModal(); };
   const installed = (repo: string, quant: string) => files.some(file => file.repo === repo && file.quant === quant);
   const active = services.filter(service => service.running && service.model);
+  const fileCount = local ? local.fileCount : files.length;
   const results = submitted ? modelCatalog.filter(model => matches(submitted, model.name, model.repo)) : [];
   const changeView = (value: 'disk' | 'discover') => { setView(value); select(undefined); if (value === 'discover') { setQuery(''); setSubmitted(''); } };
   return <>
-    <div className="library-heading"><div><h1>Models</h1><p>{active.length} running · {files.length} {files.length === 1 ? 'file' : 'files'} on disk</p></div></div>
+    <div className="library-heading"><div><h1>Models</h1><p>{local?.runningCount ?? active.length} running{fileCount !== undefined && ` · ${fileCount} ${fileCount === 1 ? 'file' : 'files'} on disk`}</p></div>{view === 'disk' && local?.refresh}</div>
     <div className="status-tabs model-tabs" role="group" aria-label="Model view">{([['disk', 'On disk'], ['discover', 'Discover']] as const).map(([value, label]) => <button key={value} aria-pressed={view === value} className={view === value ? 'active' : ''} onClick={() => { if (value !== view) changeView(value); }}>{label}</button>)}</div>
-    {queued && <div className="workspace-banner" role="status"><ArrowDownToLine size={16} /><div><strong>{modelCatalog.find(model => model.repo === queued.repo)?.name} · {queued.quant}</strong><p>Download simulation</p></div><button className="button quiet" onClick={() => { queue(undefined); setNotice('Download canceled.'); }}>Cancel</button><button className="button primary" onClick={() => { setFiles(previous => [...previous, queued]); queue(undefined); changeView('disk'); setNotice('Sample file added to On disk.'); }}>Complete</button></div>}
+    {queued && setFiles && <div className="workspace-banner" role="status"><ArrowDownToLine size={16} /><div><strong>{modelCatalog.find(model => model.repo === queued.repo)?.name} · {queued.quant}</strong><p>Download simulation</p></div><button className="button quiet" onClick={() => { queue(undefined); setNotice('Download canceled.'); }}>Cancel</button><button className="button primary" onClick={() => { setFiles(previous => [...previous, queued]); queue(undefined); changeView('disk'); setNotice('Sample file added to On disk.'); }}>Complete</button></div>}
     {notice && <p className="section-meta" role="status">{notice}</p>}
-    {view === 'disk' ? <div className="model-workspace">
+    {view === 'disk' ? (local ? local.disk(openTrial) : <div className="model-workspace">
       <section className="running-models" aria-labelledby="running-models"><h2 id="running-models">Running models</h2>{active.length ? active.map(service => {
         const file = service.model!;
         const model = modelCatalog.find(entry => entry.repo === file.repo);
@@ -152,33 +163,33 @@ export function PreviewModels({ files, setFiles, services, onAttach }: { files: 
         return <article className="running-model" key={service.cli} aria-label={`${model.name} on ${service.cli}`} {...workspaceDrag(attachment)}>
           <header><span className="row-icon"><Cpu size={20} aria-hidden="true" /></span><div><h3>{model.name}</h3><p>{service.cli}.service · <code>{file.quant}</code></p></div><span className="status enabled"><span className="status-dot" />Running</span></header>
           <dl className="workspace-facts"><dt>Runtime</dt><dd>llama.cpp</dd><dt>Configured context</dt><dd>{service.context ?? 'Unknown'}</dd><dt>Generation speed</dt><dd>Not measured</dd><dt>Time to first token</dt><dd>Not measured</dd><dt>Peak RAM / VRAM</dt><dd>Not measured</dd></dl>
-          <footer><AttachReference item={attachment} onAttach={onAttach} /><button className="button primary" onClick={() => show(model, 'trial', file.quant, service.context)}><Play size={14} />Try model</button></footer>
+          <footer><AttachReference item={attachment} onAttach={onAttach} /><button className="button primary" onClick={() => openTrial(model.name, file.quant, service.context)}><Play size={14} />Try model</button></footer>
         </article>;
       }) : <p className="model-empty-note">No models running. Start a service with a Model attached, or try a file below.</p>}</section>
       <section className="model-files" aria-labelledby="model-files"><h2 id="model-files">Files on disk</h2>{files.length ? <ul>{files.map(file => {
         const model = modelCatalog.find(entry => entry.repo === file.repo);
         if (!model) return null;
         const attachment = modelReference(model, 'model', file.quant);
-        return <li key={attachment.id} {...workspaceDrag(attachment)}><HardDrive size={16} aria-hidden="true" /><div><h3>{model.name}</h3><p><code>{file.quant}</code> · {modelFacts(model, file.quant).disk} · GGUF</p><div className="row-actions"><AttachReference item={attachment} onAttach={onAttach} /><button className="text-button" onClick={() => show(model, 'trial', file.quant, active.find(entry => entry.model?.repo === file.repo && entry.model.quant === file.quant)?.context)}>Try model</button></div></div></li>;
+        return <li key={attachment.id} {...workspaceDrag(attachment)}><HardDrive size={16} aria-hidden="true" /><div><h3>{model.name}</h3><p><code>{file.quant}</code> · {modelFacts(model, file.quant).disk} · GGUF</p><div className="row-actions"><AttachReference item={attachment} onAttach={onAttach} /><button className="text-button" onClick={() => openTrial(model.name, file.quant, active.find(entry => entry.model?.repo === file.repo && entry.model.quant === file.quant)?.context)}>Try model</button></div></div></li>;
       })}</ul> : <p className="model-empty-note">No local files. Search for a GGUF file in Discover.</p>}</section>
-    </div> : <section className="model-discover" aria-label="Discover models">
+    </div>) : <section className="model-discover" aria-label="Discover models">
       <form className="model-search" onSubmit={event => { event.preventDefault(); select(undefined); setSubmitted(query.trim().replace(/^https:\/\/huggingface\.co\//i, '').replace(/\/$/, '')); }}>
         <label htmlFor="model-query">Search Hugging Face</label><div><span className="search"><Search size={17} aria-hidden="true" /><input ref={search} id="model-query" type="search" maxLength={200} placeholder="Model name or owner/repository" value={query} onChange={event => setQuery(event.target.value)} /></span><button className="button primary" disabled={!query.trim()}>Search</button></div>
         <p>GGUF · Sample search, no network requests</p>
       </form>
       {submitted && <section className="model-results" aria-label="Model search results"><h2>{results.length ? `${results.length} ${results.length === 1 ? 'result' : 'results'}` : 'No matching models'} <span>for “{submitted}”</span></h2>{results.length ? <ul>{results.map(model => {
         const attachment = modelReference(model, 'model-repo');
-        return <li key={model.repo} {...workspaceDrag(attachment)}><Box size={18} aria-hidden="true" /><div><h3>{model.name}</h3><p>{model.repo}</p><p>{model.purpose} · {model.context} max context · {model.variants.length} files</p></div><div className="row-actions"><AttachReference item={attachment} onAttach={onAttach} /><button className="button" onClick={() => show(model, 'remote')}>Choose file</button></div></li>;
+        return <li key={model.repo} {...(!local && workspaceDrag(attachment))}><Box size={18} aria-hidden="true" /><div><h3>{model.name}</h3><p>{model.repo}</p><p>{model.purpose} · {model.context} max context · {model.variants.length} files</p></div><div className="row-actions">{!local && <AttachReference item={attachment} onAttach={onAttach} />}<button className="button" onClick={() => select({ model, quant: model.variants[0].quant })}>Choose file</button></div></li>;
       })}</ul> : <p>Try a model name such as Qwen, Llama or Gemma.</p>}</section>}
-      {selection?.mode === 'remote' && <section className="model-file-picker workspace-form" ref={filePicker} tabIndex={-1} aria-label="Choose GGUF file">
+      {selection && <section className="model-file-picker workspace-form" ref={filePicker} tabIndex={-1} aria-label="Choose GGUF file">
         <header><div><h2>Choose a file</h2><p>{selection.model.repo} · Hugging Face</p></div><button type="button" className="icon-button" aria-label="Close file picker" onClick={() => { select(undefined); search.current?.focus(); }}><X size={16} /></button></header>
-        <fieldset className="model-variants"><legend>GGUF file variant</legend>{selection.model.variants.map(variant => <label key={variant.quant} {...workspaceDrag(modelReference(selection.model, 'model-file', variant.quant))}><input type="radio" name="quant" value={variant.quant} checked={selection.quant === variant.quant} onChange={() => select({ ...selection, quant: variant.quant })} /><code>{variant.quant}</code><span>{variant.disk}</span></label>)}</fieldset>
+        <fieldset className="model-variants"><legend>GGUF file variant</legend>{selection.model.variants.map(variant => <label key={variant.quant} {...(!local && workspaceDrag(modelReference(selection.model, 'model-file', variant.quant)))}><input type="radio" name="quant" value={variant.quant} checked={selection.quant === variant.quant} onChange={() => select({ ...selection, quant: variant.quant })} /><code>{variant.quant}</code><span>{variant.disk}</span></label>)}</fieldset>
         <dl className="workspace-facts"><dt>Runtime</dt><dd>{modelFacts(selection.model, selection.quant).runtime}</dd><dt>Max context (catalog)</dt><dd>{selection.model.context}</dd><dt>RAM / VRAM estimate</dt><dd>Unavailable without runtime settings</dd></dl>
-        <footer><AttachReference item={modelReference(selection.model, 'model-file', selection.quant)} onAttach={onAttach} /><button className="button primary" disabled={Boolean(queued) || installed(selection.model.repo, selection.quant)} onClick={() => { queue({ repo: selection.model.repo, quant: selection.quant }); setNotice(''); select(undefined); search.current?.focus(); }}><ArrowDownToLine size={15} />{installed(selection.model.repo, selection.quant) ? 'Already on disk' : queued ? 'Download in progress' : 'Simulate download'}</button></footer>
+        <footer>{local ? <p>Sample catalog. Downloads are not connected.</p> : <><AttachReference item={modelReference(selection.model, 'model-file', selection.quant)} onAttach={onAttach} /><button className="button primary" disabled={Boolean(queued) || installed(selection.model.repo, selection.quant)} onClick={() => { queue({ repo: selection.model.repo, quant: selection.quant }); setNotice(''); select(undefined); search.current?.focus(); }}><ArrowDownToLine size={15} />{installed(selection.model.repo, selection.quant) ? 'Already on disk' : queued ? 'Download in progress' : 'Simulate download'}</button></>}</footer>
       </section>}
     </section>}
-    <WorkspaceDialog title="Try model" dialogRef={dialog} onClose={() => select(undefined)}>
-      {selection?.mode === 'trial' && <ModelTrial model={selection.model} quant={selection.quant} context={selection.context} />}
+    <WorkspaceDialog title="Try model" dialogRef={dialog} onClose={() => setTrial(undefined)}>
+      {trial && <ModelTrial model={trial} quant={trial.quant ?? 'Unknown quantization'} context={trial.context} />}
     </WorkspaceDialog>
   </>;
 }
@@ -194,46 +205,70 @@ export const sampleDetected: DetectedItem[] = [
 ];
 export type MigrationDraft = { id: string; source: string };
 const validSource = (value: string) => /^https:\/\/github\.com\/[a-z\d][a-z\d-]{0,38}\/[\w.-]{1,100}\/?$/i.test(value) && !/^\.{1,2}(?:\.git)?$/i.test(value.replace(/\/$/, '').split('/').at(-1) ?? '') || /^(?:npm:(?:@[\w-]+\/)?|nixpkgs#)[a-z\d][\w.-]{0,127}$/i.test(value);
-export function Unmanaged({ items = sampleDetected, warnings = [], drafts, setDrafts, onAttach, onRefresh }: { items?: DetectedItem[]; warnings?: string[]; drafts: MigrationDraft[]; setDrafts: React.Dispatch<React.SetStateAction<MigrationDraft[]>>; onAttach: Attach; onRefresh?: () => void }) {
+export function Unmanaged({ items = sampleDetected, warnings = [], drafts, setDrafts, onAttach, onRefresh, onPrepareMigration, preparingDisabled, sampleRepoSearch }: {
+  items?: DetectedItem[]; warnings?: string[]; drafts: MigrationDraft[]; setDrafts: React.Dispatch<React.SetStateAction<MigrationDraft[]>>; onAttach: Attach; onRefresh?: () => void;
+  onPrepareMigration: (item: WorkspaceAttachment, source: string) => void; preparingDisabled: boolean;
+  sampleRepoSearch?: RepositoryPicker['sampleSearch'];
+}) {
   const [query, setQuery] = useState('');
   const [kind, setKind] = useState('all');
   const [item, setItem] = useState<DetectedItem>();
   const [source, setSource] = useState('');
   const [error, setError] = useState('');
   const [review, setReview] = useState(false);
+  const reviewSource = (value: string) => {
+    const candidate = value.trim();
+    if (!validSource(candidate)) { setError('Use a GitHub repository URL, npm:package or nixpkgs#attribute.'); return; }
+    setError(''); setSource(candidate); setReview(true);
+  };
   const dialog = useRef<HTMLDialogElement>(null);
+  const reviewFacts = useRef<HTMLDListElement>(null);
+  useLayoutEffect(() => { if (review) reviewFacts.current?.focus(); }, [review]);
   const visible = items.filter(item => (kind === 'all' || item.kind === kind) && matches(query, item.name, item.path, item.kind, item.agent ?? ''));
   const itemId = (entry: DetectedItem) => JSON.stringify([entry.kind, entry.agent ?? '', entry.name, entry.path]);
   const draftFor = (entry: DetectedItem) => drafts.find(draft => draft.id === itemId(entry));
   return <>
-    <div className="library-heading"><div><h1>Unmanaged</h1><p>{items.length} detected · {drafts.length} migration {drafts.length === 1 ? 'draft' : 'drafts'}</p></div>{onRefresh && <button className="button" onClick={onRefresh}>Rescan</button>}</div>
-    {warnings.length > 0 && <ul className="unmanaged-warnings" aria-label="Conflict warnings">{warnings.map(warning => <li key={warning}>{warning}</li>)}</ul>}
+    <div className="library-heading"><div><h1>Unmanaged</h1><p>{items.length} detected · {drafts.length} migration {drafts.length === 1 ? 'draft' : 'drafts'}</p></div>{onRefresh && <button className="button" onClick={onRefresh}><RefreshCw size={14} aria-hidden="true" />Rescan</button>}</div>
+    {warnings.length > 0 && <details className="unmanaged-warnings"><summary><TriangleAlert size={16} aria-hidden="true" /><strong>{warnings.length} {warnings.length === 1 ? 'conflict' : 'conflicts'} to review</strong><ChevronDown size={14} aria-hidden="true" /></summary><ul aria-label="Conflict warnings">{warnings.map(warning => <li key={warning}>{warning}</li>)}</ul></details>}
     <div className="toolbar workspace-toolbar"><SearchField label="Search detected installations" query={query} setQuery={setQuery} /><label className="kind-filter"><span className="sr-only">Installation kind</span><select value={kind} onChange={event => setKind(event.target.value)}><option value="all">All kinds</option>{Object.entries(kinds).filter(([key]) => items.some(item => item.kind === key)).map(([key, label]) => <option key={key} value={key}>{label}</option>)}</select><ChevronDown size={13} /></label></div>
-    {visible.length ? <section className="workspace-section" aria-label="Detected installations"><ul className="workspace-list">{visible.map(entry => {
+    {visible.length ? <section className="unmanaged-table" aria-label="Detected installations"><div className="unmanaged-columns" aria-hidden="true"><span>Installation</span><span>Location</span><span>Actions</span></div><ul className="workspace-list">{visible.map(entry => {
       const Icon = kindIcons[entry.kind as keyof typeof kindIcons] ?? Box;
       const draft = draftFor(entry);
       const attachment: WorkspaceAttachment = { kind: 'unmanaged', id: itemId(entry), label: entry.name };
-      return <Row key={attachment.id} attachment={attachment} title={entry.name} icon={<Icon size={18} />} detail={<>{kinds[entry.kind as keyof typeof kinds] ?? entry.kind}{entry.agent && ` · ${entry.agent}`}{entry.ports?.length ? ` · TCP ${entry.ports.join(', ')}` : ''}<br /><code>{entry.path}</code></>}>
-        <AttachReference item={attachment} onAttach={onAttach} />
-        {entry.ports?.length ? <span className="status unmanaged"><TriangleAlert size={13} />{onRefresh ? 'Check port conflicts' : 'Port in use'}</span> : null}
-        {entry.nix ? <span className="status">Managed by Nix</span> : <button className="button" onClick={() => { setItem(entry); setSource(draft?.source ?? entry.source ?? ''); setReview(!!draft); dialog.current?.showModal(); }}>{draft ? 'View draft' : 'Migrate…'}</button>}
-      </Row>;
+      return <li key={attachment.id} className="workspace-row" {...workspaceDrag(attachment)}>
+        <div className="row-identity"><span className="row-icon"><Icon size={15} aria-hidden="true" /></span><div><h3>{entry.name}</h3><p className="row-detail">{kinds[entry.kind as keyof typeof kinds] ?? entry.kind}{entry.agent && ` · ${entry.agent}`}{entry.ports?.length ? ` · TCP ${entry.ports.join(', ')}` : ''}</p></div></div>
+        <details className="unmanaged-path"><summary dir="rtl" aria-label={`Installation path for ${entry.name}`} title={entry.path}><bdi dir="ltr">{entry.path}</bdi></summary><code>{entry.path}</code></details>
+        <div className="row-actions"><AttachReference item={attachment} onAttach={onAttach} iconOnly />
+          {entry.nix ? <span className="status">Managed by Nix</span> : <button className="button" onClick={() => { setItem(entry); setSource(draft?.source ?? entry.source ?? ''); setReview(!!draft); dialog.current?.showModal(); }}>{draft ? 'View draft' : 'Migrate…'}</button>}</div>
+      </li>;
     })}</ul></section> : <div className="empty workspace-empty"><Search size={22} /><h2>{items.length ? 'No matching installations' : 'No Unmanaged installations found'}</h2>{items.length > 0 && <p>Try a different name or kind.</p>}</div>}
     <WorkspaceDialog title={item ? `Migrate ${item.name}` : 'Migrate installation'} dialogRef={dialog} onClose={() => { setItem(undefined); setError(''); setReview(false); }}>
-      {item && <form className="workspace-form" onSubmit={event => {
-        event.preventDefault();
-        if (!review) { if (!validSource(source.trim())) { setError('Use a GitHub repository URL, npm:package or nixpkgs#attribute.'); return; } setSource(source.trim()); setReview(true); return; }
-        const id = itemId(item);
-        setDrafts(previous => [...previous.filter(draft => draft.id !== id), { id, source }]);
-        dialog.current?.close();
-      }}>
-        {!review ? <><p>Choose the source for the replacement. DotCode will not take over the existing installation.</p><label>Replacement source<input name="source" required value={source} maxLength={256} placeholder="https://github.com/owner/repo" aria-invalid={Boolean(error)} aria-describedby={error ? 'migration-error' : undefined} onChange={event => { setSource(event.target.value); setError(''); }} /></label>{error && <p id="migration-error" className="library-error" role="alert">{error}</p>}</> : <>
-          <dl className="workspace-facts"><dt>Replacement source</dt><dd>{source}</dd><dt>Existing location</dt><dd><code>{item.path}</code></dd></dl>
-          <section className="workspace-subsection"><h3>Before switching</h3><p>{item.conflict ?? (item.ports?.length ? `Check whether TCP ${item.ports.join(', ')} is available before starting the replacement.` : 'Check for path or name conflicts before installing the replacement.')}</p><h3>Keep and roll back</h3><p>{item.preserve ?? 'Keep the original installation, configuration, and data.'} If the replacement fails verification, switch back to the existing installation.</p></section>
-          <p>Saving a draft does not change this machine. The draft is kept for this session.</p>
-        </>}
-        <footer><button type="button" className="button" onClick={() => review ? setReview(false) : dialog.current?.close()}>{review ? 'Back' : 'Cancel'}</button><button className="button primary">{review ? <><Check size={15} />Save draft</> : 'Review migration'}</button></footer>
-      </form>}
+      {item && (review ? <div className="workspace-form">
+        <dl className="workspace-facts" tabIndex={-1} ref={reviewFacts}><dt>Replacement source</dt><dd>{source}</dd><dt>Existing location</dt><dd><code>{item.path}</code></dd></dl>
+        <section className="workspace-subsection"><h3>Before switching</h3><p>{item.conflict ?? (item.ports?.length ? `Check whether TCP ${item.ports.join(', ')} is available before starting the replacement.` : 'Check for path or name conflicts before installing the replacement.')}</p><h3>Keep and roll back</h3><p>{item.preserve ?? 'Keep the original installation, configuration, and data.'} If the replacement fails verification, switch back to the existing installation.</p></section>
+        <p>{draftFor(item)?.source === source ? 'Prepare migration opens an editable request in Assistant. Nothing is sent or changed yet.' : 'Saving a draft does not change this machine. The draft is kept for this session.'}</p>
+        <footer><button type="button" className="button" onClick={() => setReview(false)}>Back</button>
+          {draftFor(item)?.source === source ? <button type="button" className="button primary" disabled={preparingDisabled} onClick={() => {
+            dialog.current?.close();
+            onPrepareMigration({ kind: 'unmanaged', id: itemId(item), label: item.name }, source);
+          }}>Prepare migration</button> : <button type="button" className="button primary" onClick={() => {
+            const id = itemId(item);
+            setDrafts(previous => [...previous.filter(draft => draft.id !== id), { id, source }]);
+            dialog.current?.close();
+          }}><Check size={15} />Save draft</button>}
+        </footer>
+      </div> : <>
+        <GitHubSearch initialQuery={(/^https:\/\/github\.com\//i.test(source) ? source : item.kind === 'service' ? item.name.replace(/\.service$/, '') : item.name).slice(0, 256)} sampleSearch={sampleRepoSearch} onSelect={reviewSource} />
+        {validSource(source) && <button type="button" className="text-button migration-suggested-source" onClick={() => reviewSource(source)}>Use {source}</button>}
+        <details className="workspace-disclosure migration-source">
+          <summary>Enter a source manually</summary>
+          <form className="workspace-form" onSubmit={event => { event.preventDefault(); reviewSource(String(new FormData(event.currentTarget).get('source'))); }}>
+            <label>Replacement source<input name="source" required defaultValue={source} maxLength={256} placeholder="GitHub URL, npm:package or nixpkgs#attribute" aria-invalid={Boolean(error)} aria-describedby={error ? 'migration-error' : undefined} onChange={() => setError('')} /></label>
+            <footer><button className="button primary">Review migration</button></footer>
+          </form>
+        </details>
+        {error && <p id="migration-error" className="library-error" role="alert">{error}</p>}
+      </>)}
     </WorkspaceDialog>
   </>;
 }

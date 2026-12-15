@@ -17,11 +17,30 @@ function evaluate(source) {
   return JSON.parse(command('eval', '--expression', `(async () => JSON.stringify(await (async () => { ${source} })()))()`).result);
 }
 const url = new URL(evaluate('return location.href;'));
-assert.equal(url.hostname, '127.0.0.1');
+assert.ok(['127.0.0.1', 'localhost'].includes(url.hostname), 'Run browser checks against a local DotCode instance.');
+const viewport = process.argv[3] && `set viewport ${Number(process.argv[3])} ${Number(process.argv[4] || 844)}`;
+const historyKey = 'dotcode_chat_history_v1';
+assert.equal(evaluate(`return (JSON.parse(localStorage.getItem('${historyKey}'))?.chats ?? []).length;`), 0,
+  'Use an isolated DotCode address with no existing conversations for this fixture.');
+if (viewport) command('exec', '--command', viewport);
 command('goto', '--url', url.origin);
 command('wait', '--selector', '.library-heading .button');
-if (process.argv[3]) command('exec', '--command', `set viewport ${Number(process.argv[3])} ${Number(process.argv[4] || 844)}`);
+assert.equal(evaluate(`
+  const workspace = document.querySelector('.prototype');
+  const title = workspace.appendChild(document.createElement('div'));
+  title.className = 'card-identity';
+  title.innerHTML = '<h2>Fixture</h2>';
+  const size = getComputedStyle(title.firstElementChild).fontSize;
+  title.remove();
+  return size;
+`), '20px', 'Repository names anchor the Library Cards');
+if (viewport) command('exec', '--command', viewport);
+else assert.equal(evaluate(`return document.querySelector('.assistant-toggle').getAttribute('aria-expanded') === 'true'`),
+  evaluate(`return matchMedia('(min-width: 801px)').matches`), 'The Assistant opens by default on desktop only');
 evaluate(`
+  // Start this flow with the Assistant closed, regardless of the viewport at page load.
+  const toggle = document.querySelector('.assistant-toggle');
+  if (toggle.getAttribute('aria-expanded') === 'true') toggle.click();
   window.__composer = document.querySelector('#assistant .chat-composer');
   const trigger = document.querySelector('.library-heading .button');
   trigger.focus();
@@ -66,7 +85,7 @@ evaluate(`
     activations: { codex: { enabled: true }, claude: { enabled: true } } };
   const cliReceipt = { id: 'review-cli', name: 'review', kind: 'cli', status: 'disabled', version: 'b'.repeat(40),
     recipe: { backend: 'nix', binary: 'review', source: { githubUrl: card.githubUrl, type: 'nixpkgs', attribute: 'review', subpath: '', ref: 'HEAD' } },
-    activations: { cli: { path: '/fixture/bin/review', enabled: false } } };
+    activations: { cli: { path: '/fixture/.local/share/dotcode/bin/' + 'long-activation-name-'.repeat(5) + 'review', enabled: false } } };
   const miseReceipt = { id: 'library-cli', name: 'review-library', kind: 'cli', status: 'enabled', version: '12.34.56-beta.1',
     recipe: { backend: 'mise', binary: 'review-library', version: '12.34.56-beta.1', requirements: ['nodejs'],
       source: { githubUrl: updated.githubUrl, type: 'npm', package: 'review-library', subpath: '', ref: 'HEAD' } },
@@ -74,9 +93,30 @@ evaluate(`
   window.fetch = async (input, options) => {
     const url = new URL(String(input), location.href);
     if (url.pathname === '/api/ai/chat') {
-      if (options.headers.authorization !== 'Bearer ' + 'p'.repeat(43)) throw new Error('Chat must send the pairing token.');
+      if (options.headers.authorization || options.headers.accept !== 'application/x-ndjson') throw new Error('Chat must request streaming without a browser token.');
       const request = JSON.parse(options.body);
       window.__chatRequests.push(request);
+      if (request.message === 'Show a formatted example.' || request.message === 'Stop this example.') {
+        const encode = new TextEncoder();
+        const emit = (stream, event) => stream.enqueue(encode.encode(JSON.stringify(event) + '\\n'));
+        return new Response(new ReadableStream({ start(stream) {
+          options.signal.addEventListener('abort', () => { window.__chatAborted = true; stream.error(options.signal.reason); }, { once: true });
+          emit(stream, { type: 'ready' });
+          emit(stream, { type: 'activity', id: 0, tool: 'list_components', state: 'running' });
+          window.__finishReply = () => {
+            emit(stream, { type: 'activity', id: 0, tool: 'list_components', state: 'done' });
+            const fence = String.fromCharCode(96).repeat(3);
+            const reply = ['## Installed tools', '', 'Use **ripgrep** to search your workspace.', '', '1. Open a terminal.',
+              '2. Run the command:', '', fence + 'bash', 'rg --files', fence, '', '| Tool | Status |', '| --- | --- |',
+              '| ripgrep | Ready |', '', '[Documentation](https://github.com/BurntSushi/ripgrep)'].join('\\n');
+            // Split a record mid-line to exercise the browser reader's buffering.
+            const record = JSON.stringify({ type: 'answer', reply });
+            stream.enqueue(encode.encode(record.slice(0, 18)));
+            stream.enqueue(encode.encode(record.slice(18) + '\\n'));
+            stream.close();
+          };
+        } }), { headers: { 'content-type': 'application/x-ndjson' } });
+      }
       if (request.installCardId) {
         if (window.__chatRequests.filter(turn => turn.installCardId).length === 1) {
           await new Promise(resolve => { window.__finishInstall = resolve; });
@@ -86,7 +126,7 @@ evaluate(`
         ] });
         const id = 'fixture-plan-' + window.__chatRequests.length;
         const receipt = request.installCardId === updated.id ? miseReceipt : receipts.includes(skill) ? cliReceipt : skill;
-        const description = receipt === miseReceipt ? 'Install review-library via mise.' : receipt === cliReceipt ? 'Install CLI review from nixpkgs.' : 'Install review from skills/review for Codex and Claude.';
+        const description = receipt === miseReceipt ? 'Install review-library via DotCode’s separate mise.' : receipt === cliReceipt ? 'Install CLI review from nixpkgs.' : 'Install review from skills/review for Codex and Claude.';
         const plan = { id, link: '/#plan-' + id, status: 'pending', action: 'install', description, version: receipt.version, expiresAt: Date.now() + 3600000 };
         planReceipts.set(id, receipt);
         window.__pendingPlans.push(plan);
@@ -108,6 +148,10 @@ evaluate(`
     }
     if (url.pathname === '/api/catalog/cards') {
       const request = JSON.parse(options.body);
+      if (options.method === 'DELETE') {
+        window.__savedCards = window.__savedCards.filter(item => item.id !== request.id);
+        return new Response(null, { status: 204 });
+      }
       if (request.refreshDetection) {
         window.__refreshRequests.push(request.refreshDetection);
         const evidence = request.refreshDetection;
@@ -151,7 +195,7 @@ evaluate(`
         return Response.json({ ok: true });
       }
       window.__installRequests.push([url.pathname, body]);
-      if (options.headers.authorization !== 'Bearer ' + 'p'.repeat(43)) throw new Error('Decisions must send the pairing token.');
+      if (options.headers.authorization) throw new Error('Browser decisions do not use a bearer.');
       window.__pendingPlans = window.__pendingPlans.filter(plan => plan.id !== body.planId);
       const receipt = planReceipts.get(body.planId);
       planReceipts.delete(body.planId);
@@ -161,6 +205,9 @@ evaluate(`
         if (receipt !== miseReceipt) window.__savedCards = window.__savedCards.map(item => item.id === card.id ? { ...item, githubUrl: card.githubUrl + '.GIT/',
           ...(receipt === skill && { detection: { ...verified.detection, source: undefined } }),
         } : item);
+        return Response.json({ ok: true, installed: [{ name: receipt.name, version: receipt.version,
+          ...(receipt.kind === 'cli' && { cli: { backend: receipt.recipe.backend, path: receipt.activations.cli.path } }),
+        }] });
       }
       return Response.json({ ok: true });
     }
@@ -171,7 +218,7 @@ evaluate(`
     const services = [window.__service, window.__createdService].filter(Boolean);
     if (url.pathname === '/api/installer') return Response.json({ receipts: [...receipts, ...services] });
     if (url.pathname === '/api/installer/services') return Response.json({ services: services.map(service => ({ componentId: service.id, ...service.service })) });
-    if (url.pathname === '/api/installer/models') return Response.json({ models: [] });
+    if (url.pathname === '/api/installer/models') return Response.json({ models: [{ path: '/models/local-fixture.gguf', name: 'local-fixture.gguf', size: 42, quant: 'Q4_K_M', mmproj: null }] });
     if (url.pathname === '/api/inventory') {
       return Response.json({ installations: [{ githubUrl: legacy.githubUrl, installed: true, version: '1.2.3', method: 'legacy', location: '/fixture/review' }] });
     }
@@ -279,7 +326,7 @@ try {
   else command('keypress', '--key', 'Escape');
   assert.equal(evaluate(`
     const composer = document.querySelector('#assistant .chat-composer');
-    return composer === window.__composer && !composer.closest('dialog') && document.activeElement.textContent === 'Open Settings';
+    return composer === window.__composer && !composer.closest('dialog') && document.activeElement.id === 'chat-input';
   `), true, 'Closing Search after attaching restores the same Assistant and focuses its composer');
   for (const [name, badge] of [['review-hook', 'Hook'], ['review-library', 'Library']]) {
     const selector = `.tool-card[aria-label="${name}"]`;
@@ -312,20 +359,7 @@ try {
     await new Promise(resolve => setTimeout(resolve, 50));
     node.form.requestSubmit(); return true;
   `);
-  assert.equal(evaluate('return !!document.querySelector("#chat-input");'), false, 'Chat must stay locked until the page is paired');
-  assert.equal(evaluate('return !!document.querySelector("#assistant #assistant-token");'), false);
-  click('#assistant .chat-connect button');
-  command('wait', '--selector', 'dialog:modal #assistant-token');
-  assert.match(evaluate('return document.querySelector("#assistant-token-help").textContent;'), /^Paste the token from DOTCODE_HOME\/assistant-token /, 'The pairing hint must respect DOTCODE_HOME');
-  evaluate(`
-    const node = document.querySelector('#assistant-token');
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(node, ${JSON.stringify('p'.repeat(43))});
-    node.dispatchEvent(new Event('input', { bubbles: true }));
-    await new Promise(resolve => setTimeout(resolve, 50));
-    node.form.requestSubmit(); return true;
-  `);
-  command('wait', '--selector', '#chat-input');
-  assert.equal(evaluate('return document.body.textContent.includes(' + JSON.stringify('p'.repeat(43)) + ');'), false, 'The pairing token must not be rendered');
+  assert.equal(evaluate('return !!document.querySelector("#chat-input");'), true, 'Chat is ready without pairing');
   sendChat('Compare these repositories.');
   command('wait', '--text', 'The README describes a code review library.');
   assert.equal(evaluate(`
@@ -375,13 +409,71 @@ try {
   navigate('services', 'Services');
   command('wait', '--text', 'No services configured');
   navigate('models', 'Models');
-  command('wait', '--selector', '[aria-labelledby="model-files"]');
+  const modelTabs = '[aria-label="Model view"]';
+  assert.deepEqual(evaluate(`return Array.from(document.querySelectorAll('${modelTabs} button'), button => button.textContent);`), ['On disk', 'Discover']);
+  command('wait', '--text', 'local-fixture.gguf');
+  click(`${modelTabs} button:nth-child(2)`);
+  command('wait', '--selector', '#model-query');
+  assert.equal(evaluate('return document.activeElement.id;'), 'model-query');
+  assert.equal(evaluate('return !!document.querySelector(".model-results");'), false);
+  evaluate(`
+    const query = document.querySelector('#model-query');
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(query, 'Qwen');
+    query.dispatchEvent(new Event('input', { bubbles: true }));
+    query.form.requestSubmit();
+    return true;
+  `);
+  command('wait', '--text', 'Qwen2.5 Coder 7B');
+  click('.model-results button');
+  command('wait', '--text', 'Downloads are not connected');
+  click(`${modelTabs} button:first-child`);
+  command('wait', '--text', 'local-fixture.gguf');
+  click('.model-files .row-actions button:last-child');
+  command('wait', '--selector', 'dialog:modal[aria-label="Try model"]');
+  assert.match(evaluate('return document.querySelector("dialog:modal").textContent;'), /local-fixture\.gguf.*simulated/s);
+  click('dialog:modal [aria-label="Close Try model"]');
+  assert.equal(evaluate('return !!document.querySelector("dialog:modal");'), false);
   navigate('unmanaged', 'Unmanaged');
   command('wait', '--selector', '.unmanaged-warnings');
+  assert.equal(evaluate('return document.querySelector(".unmanaged-warnings").open;'), false);
+  click('.unmanaged-warnings summary');
+  assert.equal(evaluate('return document.querySelector(".unmanaged-warnings").open;'), true);
   assert.match(evaluate('return document.querySelector(".unmanaged-warnings").textContent;'), /Port 20128 is declared by/);
   assert.match(evaluate('return document.querySelector(".workspace-row").textContent;'), /dotcode-9router\.service.*20128/s);
   evaluate('document.querySelector(".workspace-list").scrollIntoView({ block: "end" }); return true;');
   capture('unmanaged', ['service and declared port', 'port conflict warning']);
+  const savedBeforeMigration = evaluate('return window.__savedCards;');
+  click('.workspace-row .row-actions .button');
+  const migration = 'dialog:modal[aria-label^="Migrate"]';
+  command('wait', '--selector', `${migration} [aria-label="Search GitHub"]`);
+  assert.equal(evaluate('return document.activeElement.value;'), 'dotcode-9router');
+  click(`${migration} .discovery-search button`);
+  const useRepo = '[aria-label="Use example/review for migration"]';
+  command('wait', '--selector', `${migration} ${useRepo}`);
+  assert.equal(evaluate('return window.__searchCalls.at(-1);'), 'dotcode-9router');
+  capture('migration-search', ['Prefilled search', 'Use repository instead of Add to Library']);
+  click(`${migration} ${useRepo}`);
+  assert.match(evaluate('return document.querySelector("dialog:modal .workspace-facts").textContent;'), /https:\/\/github\.com\/example\/review.*dotcode-9router\.service/s);
+  click(`${migration} footer .primary`);
+  command('wait', '--text', '1 migration draft');
+  assert.deepEqual(evaluate('return window.__savedCards;'), savedBeforeMigration, 'Saving a draft does not change the Library');
+  const chatCount = evaluate('return window.__chatRequests.length;');
+  click('.workspace-row .row-actions .button');
+  command('wait', '--text', 'Prepare migration');
+  click(`${migration} footer .primary`);
+  command('wait', '--selector', '#assistant:not([hidden]) #chat-input');
+  assert.match(evaluate('return document.querySelector("#chat-input").value;'), /prepare a migration.*https:\/\/github\.com\/example\/review/);
+  assert.match(evaluate('return document.querySelector(".workspace-attachments").textContent;'), /dotcode-9router\.service/);
+  assert.match(evaluate('return document.querySelector(\'[aria-label="Attached repositories"]\').textContent;'), /example\/review/);
+  assert.equal(evaluate('return window.__chatRequests.length;'), chatCount, 'Prepare opens an editable request without sending');
+  capture('migration-assistant', ['Existing installation and repo attached', 'Editable prompt without automatic send']);
+  click('[aria-label="Clear chat"]');
+  command('wait', '--selector', 'dialog:modal[aria-label="Clear chat?"]');
+  click('dialog:modal footer button:last-child');
+  click('[aria-label="Chat history"]');
+  command('wait', '--selector', '#chat-history li:last-child button');
+  click('#chat-history li:last-child button');
+  click('[aria-label="Close assistant"]');
   navigate('library', 'Library');
   assert.ok(evaluate('return Array.from(document.querySelectorAll(".kind-filter option"), option => option.value).includes("desktop-app");'));
   const reads = evaluate('return window.__catalogReads;');
@@ -412,7 +504,8 @@ try {
   assert.match(evaluate('return document.querySelector(\'.tool-card[aria-label="review"]\').textContent;'), /Skill.*Not installed.*Install/s);
   assert.doesNotMatch(evaluate('return document.querySelector(\'.tool-card[aria-label="review"]\').textContent;'), /Skill directory/);
   const reviewCard = cardSelector('review');
-  const install = `${reviewCard} .rt-primary`;
+  const manage = `${reviewCard} .card-manage`;
+  const install = `${reviewCard} :is(.rt-primary, [aria-label="Install CLI"])`;
   const choice = '[aria-label="Suggested answers"] .chat-choice';
   const lastRequest = () => evaluate('return window.__chatRequests.at(-1);');
   const pendingPlan = () => evaluate('return window.__pendingPlans.at(-1).id;');
@@ -420,10 +513,11 @@ try {
     assert.equal(lastRequest().message, message);
     assert.equal(lastRequest().installCardId, 'fixture-review');
     assert.equal(lastRequest().history.at(-1).text, 'Which setup do you need?');
+    assert.ok(lastRequest().history.filter(turn => turn.role === 'user').every(turn => !turn.text.startsWith('[example/')));
   };
   click('[aria-label="Remove example/review from chat"]');
   click(install);
-  command('wait', '--text', 'Waiting for Codex');
+  command('wait', '--text', 'Preparing the Install request');
   activateAttachment(attach('example/review-library'));
   assert.deepEqual(attachedRepos(), ['example/review-library']);
   assert.deepEqual(evaluate('return [window.__savedCards.length, window.__installRequests.length, window.__chatRequests.length];'), [4, 0, 5], 'Attaching during Install does not Add, Install or send');
@@ -444,28 +538,38 @@ try {
   assertAnswer('Default');
   assert.deepEqual(evaluate('return window.__installRequests;'), [], 'Install and choices must only start or continue chat');
   const rejected = pendingPlan();
-  navigate('services', 'Services');
-  click(`a[href="/#plan-${rejected}"]`);
-  command('wait', '--selector', `#plan-${rejected} button`);
-  assert.equal(evaluate('return document.querySelector("main h1").textContent;'), 'Library');
-  capture('plan', ['Install opened the selected Card in chat', 'Plan details', 'Approval and rejection controls']);
-  click(`#plan-${rejected} button:last-child`);
+  const planCard = id => `#assistant .chat-message.assistant #plan-${id}`;
+  const navigateWithPlan = id => evaluate(`location.hash = '#plan-${id}'; return true;`);
+  click('[aria-label="Close assistant"]');
+  navigateWithPlan(rejected);
+  command('wait', '--selector', `${planCard(rejected)} button:last-child`);
+  assert.equal(evaluate(`return document.activeElement.id;`), `plan-${rejected}`);
+  assert.equal(evaluate('return document.querySelector("main .pending-plans");'), null);
+  capture('plan', ['Plan details and approval controls appear directly under the Assistant reply']);
+  click(`#assistant #plan-${rejected} button:last-child`);
   command('wait', '--text', 'Plan rejected.');
+  assert.equal(evaluate(`return document.querySelector('#plan-${rejected} [role=status]').textContent;`), 'Plan rejected.');
   click(install);
   command('wait', '--selector', choice);
   sendChat('Use the default skill');
-  command('wait', '--selector', '.pending-plans li button');
+  command('wait', '--selector', '#assistant .chat-plan button');
   assertAnswer('Use the default skill');
   const approvedSkill = pendingPlan();
   click(`#plan-${approvedSkill} button:first-child`);
+  command('wait', '--selector', `${manage} summary`);
+  assert.equal(evaluate(`return document.querySelector('${manage}').open;`), false, 'Installation controls start collapsed');
+  click(`${manage} summary`);
   command('wait', '--selector', `${reviewCard} [aria-label="Enable review for Codex"]`);
-  assert.doesNotMatch(evaluate(`return document.querySelector('${reviewCard}').textContent;`), /Install CLI/);
+  click(`${manage} summary`);
+  assert.equal(evaluate(`return document.querySelector('${reviewCard} [aria-label="Install CLI"]');`), null);
   open();
   const refreshReview = '[aria-label="Refresh detection for example/review"]';
   input('verified'); submit(); command('wait', '--selector', refreshReview);
   click(refreshReview); command('wait', '--selector', '[aria-label="example/review is in Library"]');
   close();
-  command('wait', '--text', 'Install CLI');
+  click(`${manage} summary`);
+  command('wait', '--selector', `${reviewCard} [aria-label="Install CLI"]`);
+  click(`${manage} summary`);
   open();
   input('mixed'); submit(); command('wait', '--selector', refreshReview);
   click(refreshReview); command('wait', '--selector', '[aria-label="example/review is in Library"]');
@@ -473,29 +577,47 @@ try {
   const desktopApps = '.library-quick-filters button';
   click(desktopApps);
   assert.deepEqual(evaluate('return [...document.querySelectorAll(".card-grid article")].map(card => card.getAttribute("aria-label"));'), ['review']);
-  command('wait', '--text', 'Install desktop app');
+  click(`${manage} summary`);
+  command('wait', '--selector', `${reviewCard} [aria-label="Install desktop app"]`);
   click(desktopApps);
-  command('wait', '--text', 'Install CLI');
+  command('wait', '--selector', `${reviewCard} [aria-label="Install CLI"]`);
   click(install);
   command('wait', '--selector', choice);
   assert.equal(lastRequest().message, 'Install a CLI from review.');
   click(`${choice}:last-of-type`);
-  command('wait', '--selector', '.pending-plans li button');
+  command('wait', '--selector', '#assistant .chat-plan button');
   assertAnswer('Alternative');
   const approvedCli = pendingPlan();
   click(`#plan-${approvedCli} button:first-child`);
   command('wait', '--selector', `${reviewCard} .status.disabled`);
+  evaluate(`const details = document.querySelector('${manage}'); if (!details.open) details.querySelector('summary').click(); return details.open;`);
   assert.match(evaluate(`return document.querySelector('${reviewCard}').textContent;`), /CLI.*Installed · Disabled.*bbbbbbbbbbbbnix.*nixpkgs#review · bbbbbbbbbbbb · disabled/s);
   assert.equal(evaluate(`return document.querySelector('${reviewCard} [aria-label="Enable review for Codex"]').getAttribute('aria-checked');`), 'true');
+  assert.equal(evaluate(`
+    const card = document.querySelector('${reviewCard}');
+    const controls = card.querySelector('[aria-busy]');
+    const attach = card.querySelector('footer [aria-label="Attach example/review to chat"]');
+    return card.scrollWidth <= card.clientWidth
+      && controls.getBoundingClientRect().height > 0
+      && controls.getBoundingClientRect().left === attach.getBoundingClientRect().left
+      && controls.getBoundingClientRect().top >= attach.getBoundingClientRect().bottom;
+  `), true, 'Expanded controls with a long activation path fit below the footer actions');
   const miseCard = cardSelector('review-library');
   click(`${miseCard} .rt-primary`);
   command('wait', '--selector', choice);
   click(`${choice}:first-child`);
-  command('wait', '--text', 'Install review-library via mise.');
+  command('wait', '--text', 'Install review-library via DotCode’s separate mise.');
   const approvedMise = pendingPlan();
   command('wait', '--selector', `#plan-${approvedMise} button`);
   assert.equal(evaluate(`return document.querySelector('#plan-${approvedMise} code').textContent;`), '12.34.56-beta.1');
+  const chatRequestsBeforeApproval = evaluate('return window.__chatRequests.length;');
   click(`#plan-${approvedMise} button:first-child`);
+  command('wait', '--text', 'Installed review-library 12.34.56-beta.1.');
+  assert.match(evaluate(`return [...document.querySelectorAll('#assistant article[aria-label="DotCode"]')].at(-1).textContent;`),
+    /Installed review-library 12\.34\.56-beta\.1.*\/fixture\/bin\/review-library.*separate mise/s);
+  assert.equal(evaluate('return window.__chatRequests.length;'), chatRequestsBeforeApproval, 'Approval reports the installer outcome without a model call');
+  command('wait', '--selector', `${miseCard} .card-manage summary`);
+  click(`${miseCard} .card-manage summary`);
   command('wait', '--selector', `${miseCard} [aria-label="Enable review-library on PATH"]`);
   assert.match(evaluate(`return document.querySelector('${miseCard}').textContent;`), /mise \(npm:review-library\) · 12\.34\.56-beta\.1/);
   assert.deepEqual(evaluate('return window.__installRequests;'), [
@@ -548,7 +670,100 @@ try {
     return false;
   `), true, 'Confirmed removal must remove the service card');
   assert.deepEqual(evaluate('return window.__serviceRequests.at(-1);'), { planId: 'remove-service-fixture', approvedRemovals: [] });
+  navigate('library', 'Library');
+  const removeCard = `${legacyCard} .card-remove`;
+  const savedBefore = evaluate('return window.__savedCards.length;');
+  click(removeCard);
+  assert.match(evaluate('return document.querySelector("dialog:modal").textContent;'), /Installed Components, files and settings stay in place/);
+  click('dialog:modal footer button:first-child');
+  assert.equal(evaluate('return window.__savedCards.length;'), savedBefore);
+  click(removeCard);
+  click('dialog:modal footer button:last-child');
+  command('wait', '--text', 'Installations were not changed.');
+  assert.equal(evaluate(`return !!document.querySelector(${JSON.stringify(legacyCard)});`), false);
+  assert.equal(evaluate('return window.__savedCards.length;'), savedBefore - 1);
+  evaluate(`
+    if (document.querySelector('#assistant').hidden) document.querySelector('.assistant-toggle').click();
+    return true;
+  `);
+  sendChat('Stop this example.');
+  command('wait', '--text', 'Read installed Components…');
+  click('[aria-label="Stop response"]');
+  command('wait', '--text', 'Response stopped.');
+  assert.equal(evaluate(`return window.__chatAborted && document.querySelector('#chat-input').value === 'Stop this example.';`), true);
+  sendChat('Show a formatted example.');
+  command('wait', '--text', 'Read installed Components…');
+  capture('assistant-running', ['Live activity before the answer', 'Stop response']);
+  evaluate('window.__finishReply(); return true;');
+  command('wait', '--selector', '.chat-code pre');
+  assert.equal(evaluate(`
+    const block = document.querySelector('.chat-code');
+    const reply = block.closest('.chat-prose');
+    return reply.querySelector('h2').textContent === 'Installed tools' && reply.querySelector('strong').textContent === 'ripgrep'
+      && reply.querySelector('ol li').textContent === 'Open a terminal.' && reply.querySelector('table td').textContent === 'ripgrep'
+      && block.querySelector('code').textContent.trim() === 'rg --files';
+  `), true);
+  const activity = '.chat-message.assistant:last-child .chat-activity';
+  click(`${activity} summary`);
+  assert.match(evaluate(`return document.querySelector('${activity}[open]').textContent;`), /Read installed ComponentsDone/);
+  evaluate(`
+    const log = document.querySelector('.chat-messages');
+    log.querySelector('.chat-message.assistant:last-child').scrollIntoView({ block: 'start' });
+    return true;
+  `);
+  capture('assistant-answer', ['Rendered Markdown and copyable code', 'Completed activity disclosure']);
+  evaluate(`
+    const clipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async text => { window.__copiedCode = text; } } });
+    document.querySelector('.chat-code button').click();
+    if (clipboard) Object.defineProperty(navigator, 'clipboard', clipboard); else delete navigator.clipboard;
+    return true;
+  `);
+  command('wait', '--text', 'Copied');
+  assert.equal(evaluate('return window.__copiedCode.trim();'), 'rg --files');
+  assert.deepEqual(evaluate(`
+    const turn = [...document.querySelectorAll('.chat-message.user')].at(-1);
+    return [turn.querySelector('p').textContent, ...[...turn.querySelectorAll('.chat-message-references strong')].map(ref => ref.textContent)];
+  `), ['Show a formatted example.', 'example/review-library', 'review.service']);
+  evaluate(`
+    const turn = [...document.querySelectorAll('.chat-message.user')].at(-1);
+    turn.scrollIntoView({ block: 'start' });
+    return true;
+  `);
+  capture('assistant-attachments', ['GitHub and service cards separate from the user message']);
+  click('[aria-label="New chat"]');
+  command('wait', '--text', 'What would you like to manage?');
+  assert.deepEqual(attachedRepos(), []);
+  assert.equal(evaluate('return document.querySelectorAll(".chat-message").length;'), 0);
+  sendChat('Describe the remaining repository.');
+  command('wait', '--text', 'This repository contains a review skill.');
+  assert.deepEqual(lastRequest().history, [], 'New chats do not send history from older chats');
+  const history = '[aria-label="Chat history"]';
+  click(history);
+  command('wait', '--selector', '#chat-history:not([hidden]) li button');
+  assert.deepEqual(evaluate('return [...document.querySelectorAll("#chat-history li button span")].map(title => title.textContent);'),
+    ['Describe the remaining repository.', 'Compare these repositories.']);
+  capture('assistant-history', ['Two local chats', 'Current conversation marked', 'History hidden from the transcript']);
+  click('#chat-history li:last-child button');
+  command('wait', '--selector', '.chat-code pre');
+  assert.deepEqual(attachedRepos(), ['example/review-library', 'Servicereview.service']);
+  click('[aria-label="Clear chat"]');
+  command('wait', '--selector', 'dialog:modal[aria-label="Clear chat?"]');
+  click('dialog:modal footer button:first-child');
+  assert.ok(evaluate('return !!document.querySelector(".chat-code pre");'), 'Cancel must keep the conversation');
+  click('[aria-label="Clear chat"]');
+  click('dialog:modal footer button:last-child');
+  click(history);
+  assert.deepEqual(evaluate('return [...document.querySelectorAll("#chat-history li button span")].map(title => title.textContent);'),
+    ['Describe the remaining repository.'], 'Clear removes only the selected chat');
+  click('#chat-history li button');
+  command('wait', '--text', 'This repository contains a review skill.');
+  command('reload');
+  command('wait', '--selector', '.assistant-toggle');
+  evaluate(`if (document.querySelector('#assistant').hidden) document.querySelector('.assistant-toggle').click(); return true;`);
+  command('wait', '--text', 'This repository contains a review skill.');
+  assert.equal(evaluate('return document.querySelectorAll(".chat-message").length;'), 2, 'Reload restores only the retained conversation');
   console.log('GitHub and workspace UI checks passed.');
 } finally {
-  evaluate('window.fetch = window.__searchOriginalFetch; return true;');
+  evaluate('if (window.__searchOriginalFetch) window.fetch = window.__searchOriginalFetch; return true;');
 }

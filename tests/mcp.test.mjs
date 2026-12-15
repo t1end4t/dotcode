@@ -59,7 +59,7 @@ test('MCP answers read-only questions only with the owner-only bearer token', as
   const files = {
     'catalog.json': JSON.stringify([card('some_org.x', 'lib'), card('Example', 'Tool')]),
     'receipts.json': JSON.stringify({ receipts: [] }),
-    'inventory.json': JSON.stringify({ installations: [{ name: 'Old Tool', githubUrl: 'https://github.com/example/old-tool', installed: true, location: '/fixture/old-tool', uninstallCommand: 'bash uninstall.sh' }], runs: [] }),
+    'inventory.json': JSON.stringify({ installations: [{ name: 'Old Tool', githubUrl: 'https://github.com/example/old-tool', installed: true, location: 'fixture/old-tool', uninstallCommand: 'bash uninstall.sh' }], runs: [] }),
   };
   const { directory, port } = await serve(t, '127.0.0.1', files);
   const unchanged = async () => {
@@ -85,7 +85,7 @@ test('MCP answers read-only questions only with the owner-only bearer token', as
   assert.equal((await call(1, 'initialize', initialize.params)).protocolVersion, '2025-06-18');
   assert.equal((await post(base, auth, { jsonrpc: '2.0', method: 'notifications/initialized' })).status, 202);
   const tools = (await call(2, 'tools/list')).tools;
-  assert.deepEqual(tools.map(tool => tool.name), ['search', 'repo_info', 'detect', 'list_components', 'list_models', 'list_unmanaged', 'service_status', 'plan', 'plan_status']);
+  assert.deepEqual(tools.map(tool => tool.name), ['search', 'repo_info', 'detect', 'list_components', 'list_models', 'list_unmanaged', 'service_status', 'existing_service_status', 'plan', 'plan_status']);
   assert.ok(tools.every(tool => tool.annotations.readOnlyHint === (tool.name !== 'plan')));
 
   const tool = async (name, args) => {
@@ -104,13 +104,13 @@ test('MCP answers read-only questions only with the owner-only bearer token', as
   const models = await tool('list_models', {});
   assert.deepEqual(models, { models: [] });
   assert.deepEqual(await (await fetch(`http://127.0.0.1:${port}/api/installer/models`)).json(), models);
-  const unmanaged = { items: [{ kind: 'app', name: 'Old Tool', path: '/fixture/old-tool' }], warnings: [] };
+  const unmanaged = { items: [{ kind: 'app', name: 'Old Tool', path: 'fixture/old-tool' }], warnings: [] };
   assert.deepEqual(await tool('list_unmanaged', {}), unmanaged);
   assert.deepEqual(await (await fetch(`http://127.0.0.1:${port}/api/installer/unmanaged`)).json(), unmanaged);
   const invalid = await call(4, 'tools/call', { name: 'repo_info', arguments: { githubUrl: 'https://example.test/x' } });
   assert.ok(invalid.isError);
   await unchanged();
-  assert.deepEqual((await readdir(directory)).sort(), ['assistant-token', 'catalog.json', 'inventory.json', 'mcp-token', 'receipts.json', 'workspace'], 'MCP must not write the Library or Receipts');
+  assert.deepEqual((await readdir(directory)).sort(), ['catalog.json', 'inventory.json', 'mcp-token', 'receipts.json', 'workspace'], 'MCP must not write the Library or Receipts');
 
   const hold = holdSlow();
   const pending = post(`http://127.0.0.1:${port}/api/installer/detect`, {}, { githubUrl: 'https://github.com/slow/tool' });

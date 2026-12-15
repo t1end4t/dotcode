@@ -233,6 +233,21 @@ test('inventory records with a missing or absent location do not block install, 
   await assert.rejects(installer.plan({ action: 'install', githubUrl, subpath: 'skills/review' }), { code: 'CONFLICT', message: /Unmanaged Old review blocks/ });
 });
 
+test('deleted legacy npm installs disappear from inventory and unmanaged scan without rewriting history', async t => {
+  let installations = [];
+  const { installer, root } = await fixture(t, { loadInstallations: async () => installations });
+  const location = path.join(root, 'npm/lib/node_modules/9router');
+  await mkdir(location, { recursive: true });
+  const record = { name: '9router', githubUrl: 'https://github.com/decolua/9router', installed: true, version: '0.5.116', location };
+  installations = [record];
+  assert.deepEqual(await installer.inventory(installations), [record]);
+  assert.ok((await installer.unmanaged()).items.some(item => item.path === location));
+  await rm(location, { recursive: true });
+  assert.deepEqual(await installer.inventory(installations), []);
+  assert.equal((await installer.unmanaged()).items.some(item => item.path === location), false);
+  assert.equal(record.installed, true, 'historical record is not mutated');
+});
+
 test('PATH entries that resolve to the same directory, like /bin and /usr/bin on merged /usr, are scanned once', async t => {
   const root = await mkdtemp(path.join(tmpdir(), 'dotcode-path-'));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -327,6 +342,8 @@ test('only the matching installation is hidden when a repo has a Receipt', async
     { name: receipt.name, githubUrl: 'https://github.com/EXAMPLE/SKILLS.GIT/', installed: true, location: receipt.activations.claude.path },
     { name: 'Store record', githubUrl, installed: true, location: receipt.storePath },
   ];
+  await mkdir(records[0].location);
+  await mkdir(records[1].location);
   const legacyApps = async () => (await installer.unmanaged(records)).items.filter(item => item.kind === 'app').map(item => item.name);
   assert.deepEqual(await legacyApps(), ['Old desktop app', receipt.name]);
   await rm(receipt.activations.claude.path);
@@ -473,17 +490,10 @@ test('changing the returned plan cannot change the server-side action', async t 
   assert.equal(await readFile(path.join(current.storePath, 'SKILL.md'), 'utf8'), '# Review');
 });
 
-test('Detector uses GitHub CLI credentials when GITHUB_TOKEN is absent, without persisting them', async t => {
-  const previous = process.env.GITHUB_TOKEN;
-  delete process.env.GITHUB_TOKEN;
-  t.after(() => { if (previous === undefined) delete process.env.GITHUB_TOKEN; else process.env.GITHUB_TOKEN = previous; });
+test('Detector uses an explicitly supplied GitHub token without including it in the Plan', async t => {
   const authorization = [];
   const { installer } = await fixture(t, {
-    run: async (program, args) => {
-      assert.equal(program, 'gh');
-      assert.deepEqual(args, ['auth', 'token', '--hostname', 'github.com']);
-      return { stdout: 'private-test-token\n' };
-    },
+    getGithubToken: async () => 'private-test-token',
     fetchRemote: async (url, options) => {
       authorization.push(options.headers.authorization);
       return new Response(JSON.stringify(url.includes('/commits/') ? { sha: commit } : { tree: [{ path: 'SKILL.md', type: 'blob', mode: '100644' }] }));

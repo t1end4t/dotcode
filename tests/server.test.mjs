@@ -31,31 +31,32 @@ function startServer(t, directory, env) {
   };
 }
 
-test('development defaults to 127.0.0.1, opens the browser, and serves HMR', { timeout: 15000 }, async t => {
+test('development serves the connected UI and Assistant API on the same loopback origin', { timeout: 15000 }, async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'dotcode-dev-'));
+  const urlPattern = /DotCode: (http:\/\/127\.0\.0\.1:[1-9]\d*)/;
+  const waitFor = startServer(t, directory, { NODE_ENV: 'development', BROWSER: 'none' });
+  const url = (await waitFor(urlPattern)).match(urlPattern)[1];
+  const html = await fetch(url);
+  assert.equal(html.status, 200);
+  assert.match(await html.text(), /src="\/src\/main\.tsx"/);
+  const main = await fetch(`${url}/src/main.tsx`);
+  assert.equal(main.status, 200);
+  assert.match(await main.text(), /"MODE":\s*"development"/);
+  const chat = await fetch(`${url}/api/ai/chat`, {
+    method: 'POST', headers: { origin: url, 'content-type': 'application/json' }, body: '{}',
+  });
+  assert.equal(chat.status, 400);
+  assert.match((await chat.json()).error, /Enter a message/);
+  await assert.rejects(fetch(url.replace('127.0.0.1', '127.0.0.2')), error => error.cause?.code === 'ECONNREFUSED');
+});
+
+test('the development browser opens the local app without a pairing URL', { timeout: 15000 }, async t => {
   const directory = await mkdtemp(path.join(tmpdir(), 'dotcode-browser-'));
   const browser = path.join(directory, 'browser.js');
-  await writeFile(browser, `
-    const url = process.argv.at(-1);
-    fetch(url + '/api/health').then(response => {
-      if (!response.ok) process.exit(1);
-      console.log('BROWSER_OPEN:' + url);
-    });
-  `);
+  await writeFile(browser, `console.log('BROWSER_OPEN:' + process.argv.at(-1));`);
   const waitFor = startServer(t, directory, { NODE_ENV: 'development', BROWSER: browser });
-  const output = await waitFor(/BROWSER_OPEN:http:\/\/127\.0\.0\.1:[1-9]\d*/);
-  const opened = output.match(/BROWSER_OPEN:(\S+)/)[1];
-  assert.ok(output.includes(`DotCode: ${opened}`));
-  await assert.rejects(fetch(opened.replace('127.0.0.1', '127.0.0.2')), error => error.cause?.code === 'ECONNREFUSED');
-  const html = await (await fetch(opened)).text();
-  assert.match(html, /src="\/src\/main\.tsx"/, "The default app must serve the Library UI.");
-  const socket = new WebSocket(opened.replace(/^http/, 'ws'), 'vite-hmr');
-  try {
-    const [message] = await once(socket, 'message', { signal: AbortSignal.timeout(3000) });
-    assert.equal(JSON.parse(message.data).type, 'connected');
-    assert.doesNotMatch(output, /WebSocket server error/);
-  } finally {
-    socket.close();
-  }
+  const launchPattern = /BROWSER_OPEN:(http:\/\/127\.0\.0\.1:[1-9]\d*)\n/;
+  await waitFor(launchPattern);
 });
 
 test('explicit HOST exposes the listener but writes still require a loopback peer', { timeout: 15000 }, async t => {

@@ -79,29 +79,29 @@ test('an undetectable repository keeps its metadata and does not hide healthy se
   assert.equal((await installer.search('https://github.com/example/empty')).results.length, 1);
 });
 
-test('credentials prefer the environment, fall back to gh, and never enter results or errors', async t => {
-  for (const useEnvironment of [true, false]) {
-    let ghCalls = 0;
+test('GitHub uses only the supplied credential and never includes it in results or errors', async t => {
+  for (const manual of [false, true]) {
     const headers = [];
     const { installer } = await fixture(t, {
-      env: useEnvironment ? { GITHUB_TOKEN: 'env-secret' } : { GH_HOST: 'github.example.com' },
-      run: async (program, args) => { ghCalls++; assert.equal(program, 'gh'); assert.deepEqual(args, ['auth', 'token', '--hostname', 'github.com']); return { stdout: 'gh-secret\n' }; },
+      env: { GITHUB_TOKEN: 'env-secret' },
+      ...(manual && { getGithubToken: async () => 'manual-secret' }),
+      run: async program => assert.fail(`Unexpected credential lookup: ${program}`),
       fetchRemote: async (url, options) => {
         assert.equal(new URL(url).origin, 'https://api.github.com');
         headers.push(options.headers.authorization);
         return Response.json({ items: [] });
       },
     });
-    assert.deepEqual(await installer.search('review'), { results: [], warning: '' });
-    assert.equal(ghCalls, useEnvironment ? 0 : 1);
-    assert.deepEqual(headers, [useEnvironment ? 'Bearer env-secret' : 'Bearer gh-secret']);
-    assert.doesNotMatch(JSON.stringify(await installer.snapshot()), /env-secret|gh-secret/);
+    const result = await installer.search('review');
+    assert.equal(Boolean(result.warning), !manual);
+    assert.deepEqual(headers, [manual ? 'Bearer manual-secret' : undefined]);
+    assert.doesNotMatch(JSON.stringify(await installer.snapshot()), /env-secret|manual-secret/);
   }
   for (const status of [403, 429]) {
     const { installer } = await fixture(t, { fetchRemote: async () => new Response('env-secret', { status }) });
     await assert.rejects(installer.search('review'), /GitHub rate limit/);
   }
-  const { installer } = await fixture(t, { env: { GITHUB_TOKEN: 'env-secret' }, fetchRemote: async () => { throw new Error('request headers: env-secret'); } });
+  const { installer } = await fixture(t, { getGithubToken: async () => 'env-secret', fetchRemote: async () => { throw new Error('request headers: env-secret'); } });
   await assert.rejects(installer.search('review'), error => !error.message.includes('env-secret') && /connection/.test(error.message));
 });
 

@@ -26,6 +26,17 @@ test('results show all requested metadata, Detector badges and duplicate-safe Ad
   assert.match(empty, /No repositories found/);
 });
 
+test('migration search starts with a suggested query and only offers repository selection', () => {
+  const result = INITIAL_ITEMS[0];
+  const onSelect = () => {};
+  const search = renderToStaticMarkup(<GitHubSearch initialQuery={result.name} onSelect={onSelect} />);
+  assert.match(search, /aria-label="Find a replacement repository"/);
+  assert.ok(search.includes(`value="${result.name}"`));
+  const results = renderToStaticMarkup(<GitHubResults results={[result]} onSelect={onSelect} />);
+  assert.ok(results.includes(`aria-label="Use ${result.repo} for migration"`));
+  assert.doesNotMatch(results, /to Library|Attach .* to chat|Refresh detection/);
+});
+
 test('Search offers to refresh legacy evidence even when detection results are unchanged', () => {
   const legacy = { ...INITIAL_ITEMS[0], detection: { checkedAt: '2026-11-21T12:00:00Z', commit: 'a'.repeat(40), badges: ['Skill', 'npm CLI'], skillPaths: ['skills/review'] } };
   const verified = { ...legacy, detection: { ...legacy.detection, source: 'github-detector' as const } };

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { addAbortListener } from 'node:events';
-import { lstat, mkdir, readFile, readdir, realpath, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { lstat, mkdir, open, readFile, readdir, realpath, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -11,7 +12,7 @@ import { detectorSource, githubKey as catalogKey, githubRepo } from './github.mj
 import { maxSubagentCandidates, subagentFormat } from './subagent.mjs';
 import { maxPluginCandidates, validPluginCandidate } from './plugin.mjs';
 import { validBinary } from './mise.mjs';
-import { attachMcp, fileBearer, hasBearer, newBearer } from './mcp.mjs';
+import { attachMcp, fileBearer, newBearer } from './mcp.mjs';
 import { answerChat } from './chat.mjs';
 
 const textFields = ['name', 'githubUrl', 'action', 'location', 'method', 'configurationNotes', 'version'];
@@ -199,7 +200,25 @@ export function attachApi(app, {
     const installations = (await discoverInstallations(directory, state.installations)).map(({ installCommand, updateCommand, uninstallCommand, verificationCommand, ...item }) => item);
     return { ...state, installations };
   };
-  const installer = createInstaller({ ...installerOptions, directory, loadInstallations: async () => (await loadInstallations()).installations });
+  const githubTokenPath = path.join(directory, 'github-token.json');
+  const validGithubToken = value => typeof value === 'string' && /^[a-zA-Z0-9_]{1,255}$/.test(value);
+  const getGithubToken = async () => {
+    try {
+      checkDirectory(await realpath(directory));
+      const file = await open(githubTokenPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      try {
+        const info = await file.stat();
+        if (!info.isFile() || info.uid !== process.getuid?.() || (info.mode & 0o777) !== 0o600 || info.nlink !== 1 || info.size > 512) throw new Error();
+        const token = JSON.parse(await file.readFile('utf8'));
+        if (!validGithubToken(token)) throw new Error();
+        return token;
+      } finally { await file.close(); }
+    } catch (error) {
+      if (error.code === 'ENOENT') return '';
+      throw new Error('Could not read the saved GitHub token. Replace or remove it in Settings.');
+    }
+  };
+  const installer = createInstaller({ ...installerOptions, directory, getGithubToken, loadInstallations: async () => (await loadInstallations()).installations });
   const save = async (state, file = statePath, signal) => {
     await prepare();
     signal?.throwIfAborted();
@@ -216,8 +235,6 @@ export function attachApi(app, {
   const prepared = prepare();
   const token = prepared.then(() => fileBearer(path.join(directory, 'mcp-token')));
   token.catch(error => console.error(`DotCode MCP disabled: ${error.message}`));
-  const pairingToken = prepared.then(() => fileBearer(path.join(directory, 'assistant-token'), { pairing: true }));
-  pairingToken.catch(error => console.error(`DotCode Assistant disabled: ${error.message}`));
   const githubUrlSchema = { type: 'string', description: 'GitHub repository URL, e.g. https://github.com/owner/repo' };
   const whenIdle = call => (...args) => {
     if (busy || initializingCatalog) throw new InstallerError('BUSY', 'Another task is running. Wait for it to finish.');
@@ -231,6 +248,15 @@ export function attachApi(app, {
   });
   const installerFailure = (res, error) => res.status(['CONFLICT', 'BUSY', 'FILES_CHANGED'].includes(error.code) ? 409 : error.code === 'NOT_FOUND' ? 404 : 400)
     .json({ error: error.message, code: error.code });
+  // Callers hold the busy lock. Re-read at approval so a proposal cannot overwrite later Library edits.
+  const saveNewCard = async (candidate, items) => {
+    items ??= await loadCatalog() ?? [];
+    const existing = items.find(item => catalogKey(item.githubUrl) === catalogKey(candidate.githubUrl));
+    if (existing) return { item: existing, added: false };
+    const updated = validateCatalog([...items, candidate]);
+    await save(updated, catalogPath);
+    return { item: updated.at(-1), added: true };
+  };
   // Callers hold the busy lock; `cards` is the Library that `card` was read from.
   const refreshCard = async (cards, card, { signal, force } = {}) => {
     const refreshed = await installer.refreshDetection(card, { requireFresh: true, signal, force });
@@ -255,11 +281,23 @@ export function attachApi(app, {
     }
     return current;
   };
+  const scopedDetection = async (scope, cards, card) => {
+    if (scope.card?.id === card.id) return currentScopedCard(cards, scope.card);
+    const captured = scope.detectedCards.get(card.id);
+    if (captured) {
+      currentScopedCard(cards, captured.card);
+      return captured.prepared;
+    }
+    const prepared = await installer.refreshDetection(card, { requireFresh: true, signal: scope.signal,
+      force: !card.detection?.badges.some(badge => ['CLI', 'npm CLI', 'Nix flake', 'AppImage'].includes(badge)) });
+    scope.detectedCards.set(card.id, { card, prepared });
+    return prepared;
+  };
   // MCP clients open the link outside the DotCode page, so it needs the server origin.
   const mcpPlan = ({ id, link, ...plan }, req) => ({ planId: id, ...plan, link: (localOrigin(req) || '') + link });
   // Opt in by name on both sides of MCP so the Assistant bearer cannot reach other tools.
   let assistant;
-  const readTools = ['search', 'repo_info', 'detect', 'list_components', 'list_models', 'service_status'];
+  const readTools = ['search', 'repo_info', 'detect', 'list_components', 'list_models', 'list_unmanaged', 'service_status', 'existing_service_status'];
   const serviceActions = ['create-service', 'start', 'stop', 'enable', 'disable', 'autostart', 'uninstall', 'attach-model'];
   attachMcp(app, { isLocal: isLocalRequest, token, assistant: () => assistant, tools: [
     { name: 'search', description: 'Search GitHub repositories (or inspect one URL / owner/repo) with Detector badges, like DotCode Search.',
@@ -272,14 +310,17 @@ export function attachApi(app, {
         const card = (await loadCatalog() ?? []).find(card => catalogKey(card.githubUrl) === catalogKey(githubUrl)) ?? null;
         return { ...info, card };
       } },
-    { name: 'detect', description: 'Return ranked candidate Recipes, host compatibility facts and reasons for excluded release assets. Does not install anything.',
+    { name: 'detect', description: 'Return skill directories, ranked candidate Recipes, host compatibility facts and reasons for excluded release assets. Does not install anything.',
       inputSchema: { type: 'object', properties: { githubUrl: githubUrlSchema, ref: { type: 'string' } }, required: ['githubUrl'] },
       call: exclusive(async ({ githubUrl, ref }, scope) => {
-        const card = scope?.card;
-        if (card && `https://github.com/${githubRepo(githubUrl)}` === catalogKey(card.githubUrl)) {
-          if (ref !== undefined && ref !== 'HEAD') throw new InstallerError('INVALID_INPUT', 'Use the selected Card’s detected commit.');
-          const current = currentScopedCard(await loadCatalog(scope.signal) ?? [], card);
-          return installer.detect({ githubUrl, ref }, current.detection, scope.signal);
+        if (scope && (ref === undefined || ref === 'HEAD')) {
+          const key = `https://github.com/${githubRepo(githubUrl)}`;
+          const cards = await loadCatalog(scope.signal) ?? [];
+          const card = cards.find(item => catalogKey(item.githubUrl) === key);
+          if (card) {
+            const prepared = await scopedDetection(scope, cards, card);
+            return installer.detect({ githubUrl, ref }, prepared.detection, scope.signal);
+          }
         }
         return installer.detect({ githubUrl, ref }, undefined, scope?.signal);
       }) },
@@ -294,10 +335,16 @@ export function attachApi(app, {
       call: whenIdle(() => installer.unmanaged()) },
     { name: 'service_status', description: 'Read user service state, declared TCP port, listener, login autostart and missing secret key names. Omit componentId to list services. Does not read logs or return secret values.',
       inputSchema: { type: 'object', properties: { componentId: { type: 'string' } } },
-      call: whenIdle(({ componentId }, scope) => installer.serviceStatus(componentId, { githubUrl: scope?.card?.githubUrl })) },
-    { name: 'plan', readOnlyHint: false, description: 'Propose service changes, repair a missing AppImage launcher, or install selected Components from a single Library Card. In chat, installs require Card Install. The user approves the Plan; this tool never executes it.',
+      call: whenIdle(({ componentId }) => installer.serviceStatus(componentId)) },
+    { name: 'existing_service_status', description: 'Check the actual systemd state and adoption eligibility of a named user .service unit. Does not expose arguments, environment or logs.',
+      inputSchema: { type: 'object', additionalProperties: false, properties: { unit: { type: 'string' } }, required: ['unit'] },
+      call: whenIdle(({ unit }) => installer.existingServiceStatus(unit)) },
+    { name: 'plan', readOnlyHint: false, description: 'Propose adding a repository, installing Components, repairing a launcher, managing a service, or running a local terminal command. Adoption registers an existing active user unit without restarting or editing it. The user approves the Plan; this tool never executes it.',
       inputSchema: { type: 'object', additionalProperties: false, properties: {
-        action: { type: 'string', enum: ['install', 'repair', ...serviceActions] }, githubUrl: githubUrlSchema,
+        action: { type: 'string', enum: ['add-to-library', 'install', 'repair', 'adopt-service', 'unregister-service', 'terminal', ...serviceActions] }, githubUrl: githubUrlSchema,
+        command: { type: 'string', maxLength: 8192, description: 'Exact non-interactive shell command for terminal. Runs locally only after explicit approval; do not include secrets.' },
+        cwd: { type: 'string', description: 'Optional absolute directory inside the user’s home for terminal. Defaults to home.' },
+        unit: { type: 'string', description: 'Exact existing user service name for adopt-service. Also provide the existing Library Card GitHub URL.' },
         componentId: { type: 'string', description: 'Desktop app Receipt ID for repair, CLI Receipt ID for create-service, or service Receipt ID for other service operations.' },
         args: { type: 'array', items: { type: 'string' }, description: 'Literal arguments, one per array item, for create-service. No shell; omit the CLI binary itself.' },
         port: { type: 'integer', minimum: 1, maximum: 65535, description: 'Optional TCP port for create-service. The CLI arguments must still configure the listener.' },
@@ -310,25 +357,54 @@ export function attachApi(app, {
           description: 'Selected skill directories from Detector skillPaths. Use an empty string entry for a root skill.' },
         recipe: { type: 'object', description: 'Optional CLI, AppImage, MCP, subagent or plugin Recipe exactly as returned in detect candidates[].recipe. May be used with subpaths for standalone skills. Do not supply a separate agent for a subagent or plugin Recipe.' },
         agent: { type: 'string', enum: ['codex', 'claude'], description: 'Required for an MCP Recipe. The coding agent whose user config will be changed.' },
+        sideBySide: { type: 'boolean', description: 'For a CLI install: use a private DotCode launcher and keep the existing installation, PATH and services unchanged.' },
       }, required: ['action'] },
       call: exclusive(async (args, scope, req) => {
         const { action, githubUrl, recipe } = args;
-        if (action === 'repair' || serviceActions.includes(action)) {
-          const fields = ['action', 'componentId', ...(action === 'create-service' ? ['args', 'port', 'secretKeys'] : action === 'autostart' ? ['autostart'] : action === 'attach-model' ? ['modelPath'] : [])];
-          if (Object.keys(args).some(key => !fields.includes(key))) throw new InstallerError('INVALID_INPUT', 'Only supply fields for the selected operation.');
-          const proposal = await installer.plan(args, undefined, 'mcp', false, scope?.signal, scope?.card?.githubUrl);
+        if (action === 'terminal') {
+          if (!scope || Object.keys(args).some(key => !['action', 'command', 'cwd'].includes(key))) throw new InstallerError('INVALID_INPUT', 'Terminal Plans must come from Assistant with only a command and optional working directory.');
+          const proposal = await installer.planTerminal(args.command, args.cwd, scope.signal);
+          scope.planIds.add(proposal.id);
+          return mcpPlan(proposal, req);
+        }
+        if (action === 'adopt-service') {
+          if (Object.keys(args).some(key => !['action', 'unit', 'githubUrl'].includes(key))) throw new InstallerError('INVALID_INPUT', 'Supply the exact user unit name and the Library repository URL.');
+          const key = `https://github.com/${githubRepo(githubUrl)}`;
+          const card = (await loadCatalog(scope?.signal) ?? []).find(card => catalogKey(card.githubUrl) === key);
+          if (!card) throw new InstallerError('INVALID_INPUT', 'Add the repository to the Library first.');
+          const proposal = await installer.plan({ ...args, githubUrl: card.githubUrl }, undefined, 'mcp', false, scope?.signal);
           scope?.planIds.add(proposal.id);
           return mcpPlan(proposal, req);
         }
-        if (action !== 'install' || scope && !scope.card || Object.keys(args).some(key => !['action', 'githubUrl', 'subpath', 'subpaths', 'recipe', 'agent'].includes(key))) {
+        if (action === 'repair' || action === 'unregister-service' || serviceActions.includes(action)) {
+          const fields = ['action', 'componentId', ...(action === 'create-service' ? ['args', 'port', 'secretKeys'] : action === 'autostart' ? ['autostart'] : action === 'attach-model' ? ['modelPath'] : [])];
+          if (Object.keys(args).some(key => !fields.includes(key))) throw new InstallerError('INVALID_INPUT', 'Only supply fields for the selected operation.');
+          const proposal = await installer.plan(args, undefined, 'mcp', false, scope?.signal);
+          scope?.planIds.add(proposal.id);
+          return mcpPlan(proposal, req);
+        }
+        if (action === 'add-to-library') {
+          if (Object.keys(args).some(key => !['action', 'githubUrl'].includes(key))) throw new InstallerError('INVALID_INPUT', 'Only supply the GitHub repository URL.');
+          const key = `https://github.com/${githubRepo(githubUrl)}`;
+          const cards = await loadCatalog(scope?.signal) ?? [];
+          if (cards.some(card => catalogKey(card.githubUrl) === key)) return { status: 'already-in-library', githubUrl: key };
+          const candidate = await installer.inspect(key, scope?.signal);
+          scope?.signal.throwIfAborted();
+          const existing = cards.find(card => catalogKey(card.githubUrl) === catalogKey(candidate.githubUrl));
+          if (existing) return { status: 'already-in-library', githubUrl: existing.githubUrl };
+          const proposal = installer.planLibraryAdd(validateCatalog([...cards, candidate]).at(-1), saveNewCard);
+          scope?.planIds.add(proposal.id);
+          return mcpPlan(proposal, req);
+        }
+        if (action !== 'install' || Object.keys(args).some(key => !['action', 'githubUrl', 'subpath', 'subpaths', 'recipe', 'agent', 'sideBySide'].includes(key))) {
           throw new InstallerError('INVALID_INPUT', 'Select detected Components for an install Plan.');
         }
         const key = `https://github.com/${githubRepo(githubUrl)}`;
-        if (scope && catalogKey(scope.card.githubUrl) !== key) throw new InstallerError('INVALID_INPUT', 'Choose the selected Card from the Library.');
         const cards = await loadCatalog(scope?.signal) ?? [];
-        const card = scope ? currentScopedCard(cards, scope.card) : cards.find(card => catalogKey(card.githubUrl) === key);
-        if (!card) throw new InstallerError('INVALID_INPUT', 'Choose the selected Card from the Library.');
-        const detected = scope ? card : await refreshCard(cards, card, { force: recipe?.backend === 'mise' });
+        const card = cards.find(card => catalogKey(card.githubUrl) === key);
+        if (!card) throw new InstallerError('INVALID_INPUT', 'Add and approve this repository in the Library before proposing an install.');
+        // Ordinary chat may propose the same install without writing Detector evidence to the Library.
+        const detected = scope ? await scopedDetection(scope, cards, card) : await refreshCard(cards, card, { force: recipe?.backend === 'mise' });
         const proposal = await installer.plan({ ...args, githubUrl: card.githubUrl }, detected.detection, 'mcp', true, scope?.signal);
         scope?.planIds.add(proposal.id);
         return mcpPlan(proposal, req);
@@ -345,18 +421,19 @@ export function attachApi(app, {
     if (req.method !== 'GET' && !req.is('application/json')) return res.status(415).json({ error: 'JSON required.' });
     next();
   });
-  let chatRunning = false;
-  // Loopback proves where a request came from, not which local user sent it.
-  const requirePairing = async (req, res, next) => {
+  // The UI trusts local clients, not requests carrying an MCP credential. Keep Plan decisions explicit.
+  const localUi = (req, res, next) => {
     res.setHeader('cache-control', 'no-store');
-    let paired;
-    try { paired = hasBearer(req, await pairingToken); }
-    catch { return res.status(503).json({ error: 'Assistant pairing is unavailable. Check DOTCODE_HOME/assistant-token and the server log.' }); }
-    if (!paired) return res.status(401).set('www-authenticate', 'Bearer').json({ error: 'Pair this page with DOTCODE_HOME/assistant-token.', code: 'PAIRING_REQUIRED' });
+    if (req.headers.authorization !== undefined || (req.headers['sec-fetch-site'] !== undefined && req.headers['sec-fetch-site'] !== 'same-origin')) {
+      return res.status(403).json({ error: 'Use the local DotCode UI for this action.' });
+    }
     next();
   };
-  app.post('/api/ai/chat', requirePairing, express.json({ limit: '128kb' }), async (req, res) => {
+  let chatRunning = false;
+  app.post('/api/ai/chat', localUi, express.json({ limit: '128kb' }), async (req, res) => {
     const { message, githubUrls = [], installCardId, history = [], workspace = [] } = req.body ?? {};
+    const stream = req.accepts(['json', 'application/x-ndjson']) === 'application/x-ndjson';
+    const emit = event => { if (!res.destroyed) res.write(JSON.stringify(event) + '\n'); };
     if (typeof message !== 'string' || !message.trim() || message.length > 4000 || !Array.isArray(history) || history.length > 8 ||
         history.some(entry => !['user', 'assistant'].includes(entry?.role) || typeof entry.text !== 'string' || entry.text.length > 4000)) {
       return res.status(400).json({ error: 'Enter a message of up to 4,000 characters.' });
@@ -420,24 +497,54 @@ export function attachApi(app, {
       }
       signal.throwIfAborted();
       const tools = [...readTools, 'plan', 'plan_status'];
-      const scope = assistant = { token: newBearer(), tools, card, planIds: new Set(), signal };
+      const scope = assistant = { token: newBearer(), tools, card, detectedCards: new Map(), planIds: new Set(), signal };
+      if (stream) {
+        res.set('content-type', 'application/x-ndjson; charset=utf-8');
+        emit({ type: 'ready' });
+      }
       const { reply, choices } = await answerChat({ message: message.trim(), githubUrls: card ? [card.githubUrl] : repos, card,
         ...(resolvedWorkspace.length && { workspace: resolvedWorkspace }),
         history: history.map(({ role, text }) => ({ role, text })), mcpUrl: `${origin}/mcp`,
-        token: scope.token, tools, signal, createCodex });
+        token: scope.token, tools, signal, createCodex, onActivity: stream ? step => emit({ type: 'activity', ...step }) : undefined });
+      signal.throwIfAborted();
       const plans = installer.listPlans().filter(plan => scope.planIds.has(plan.id));
-      if (!res.destroyed) res.json({ reply, ...(choices.length && { choices }), ...((card || plans.length) && { plans }) });
+      const result = { reply, ...(choices.length && { choices }), ...((card || plans.length) && { plans }) };
+      if (!res.destroyed) {
+        if (stream) { emit({ type: 'answer', ...result }); res.end(); }
+        else res.json(result);
+      }
     } catch (error) {
       // SDK errors can contain raw provider responses, URLs or credentials.
       const auth = /\b(?:401|unauthorized|authentication|not logged in|api key)\b/i.test(error.message);
-      if (!res.destroyed) res.status(signal.aborted ? 504 : 502).json({ error: signal.aborted
+      const message = signal.aborted
         ? (assistant ? 'Codex took too long to answer. Try again.' : 'Preparing the Card for Install took too long. Try again.') : auth
           ? 'Codex sign-in failed. Set CODEX_API_KEY or sign in with the default file-backed Codex credential store.'
-          : 'Could not reach Codex or DotCode MCP. Check the connection and try again.' });
+          : 'Could not reach Codex or DotCode MCP. Check the connection and try again.';
+      if (!res.destroyed) {
+        if (res.headersSent) { emit({ type: 'error', error: message }); res.end(); }
+        else res.status(signal.aborted ? 504 : 502).json({ error: message });
+      }
     } finally { assistant = undefined; chatRunning = false; }
   });
   app.use('/api/ai/chat', (error, _req, res, _next) => res.status(error.type === 'entity.too.large' ? 413 : 400)
     .json({ error: error.type === 'entity.too.large' ? 'Chat request is too large.' : 'Invalid chat request.' }));
+  const githubSettings = '/api/settings/github-token';
+  app.use(githubSettings, localUi, express.json({ limit: '2kb' }));
+  app.get(githubSettings, async (_req, res) => {
+    try { res.json({ configured: Boolean(await getGithubToken()) }); }
+    catch { res.json({ configured: true, unreadable: true }); }
+  });
+  app.put(githubSettings, async (req, res) => {
+    const token = typeof req.body?.token === 'string' ? req.body.token.trim() : null;
+    if (!validGithubToken(token)) return res.status(400).json({ error: 'Enter a GitHub personal access token without spaces.' });
+    try { await save(token, githubTokenPath); res.json({ configured: true }); }
+    catch { res.status(500).json({ error: 'Could not save the GitHub token. Check DOTCODE_HOME permissions.' }); }
+  });
+  app.delete(githubSettings, async (_req, res) => {
+    try { await prepare(); await rm(githubTokenPath, { force: true }); res.json({ configured: false }); }
+    catch { res.status(500).json({ error: 'Could not remove the GitHub token. Check DOTCODE_HOME permissions.' }); }
+  });
+  app.use(githubSettings, (error, _req, res, _next) => res.status(error.type === 'entity.too.large' ? 413 : 400).json({ error: 'Invalid GitHub token request.' }));
   app.use('/api', express.json({ limit: '512kb' }));
   // ponytail: keep only the latest search batch; superseded refreshes require a new Search.
   let searchCards = [];
@@ -489,6 +596,7 @@ export function attachApi(app, {
     try {
       let body = req.body;
       let detection;
+      if (req.body?.action === 'adopt-service') throw new InstallerError('INVALID_INPUT', 'Propose adoption in Assistant and approve the Plan in DotCode.');
       if (req.body?.action === 'install') {
         const cards = await loadCatalog() ?? [];
         const card = cards.find(card => typeof req.body.githubUrl === 'string' && catalogKey(card.githubUrl) === catalogKey(req.body.githubUrl));
@@ -513,8 +621,8 @@ export function attachApi(app, {
     catch (error) { installerFailure(res, error); }
   };
   app.post('/api/installer/execute', planDecision(exclusive((id, approvedRemovals) => installer.execute(id, 'ui', approvedRemovals))));
-  app.post('/api/installer/approve', requirePairing, planDecision(exclusive(id => installer.execute(id, 'mcp'))));
-  app.post('/api/installer/reject', requirePairing, planDecision(whenIdle(installer.reject)));
+  app.post('/api/installer/approve', localUi, planDecision(exclusive(id => installer.execute(id, 'mcp'))));
+  app.post('/api/installer/reject', localUi, planDecision(whenIdle(installer.reject)));
 
   app.get('/api/inventory', async (_req, res) => {
     try {
@@ -538,10 +646,12 @@ export function attachApi(app, {
         return res.status(404).json({ error: 'Repository is not in the catalog or inventory.' });
       }
       const repo = new URL(key).pathname.slice(1);
+      const credential = await getGithubToken();
       const response = await fetchRelease(`https://api.github.com/repos/${repo}/releases/latest`, {
-        headers: { accept: 'application/vnd.github+json', 'user-agent': 'DotCode' },
+        headers: { accept: 'application/vnd.github+json', 'user-agent': 'DotCode', ...(credential && { authorization: `Bearer ${credential}` }) },
         redirect: 'error', signal: AbortSignal.timeout(10000),
-      });
+      }).catch(() => { throw new Error('Could not read GitHub. Check your connection and retry.'); });
+      if (response.status === 401) throw new Error('GitHub token was rejected. Replace or remove it in Settings.');
       if (response.status === 404) return res.json({ githubUrl, checkedAt: new Date().toISOString(), error: 'No public stable release found.' });
       if (!response.ok) throw new Error(response.status === 403 || response.status === 429
         ? 'GitHub rate limit or access restriction. Try again later.' : `GitHub release check failed (HTTP ${response.status}).`);
@@ -586,13 +696,23 @@ export function attachApi(app, {
       }
       if (existing) return res.json({ item: existing });
       const candidate = found ?? await installer.inspect(`https://github.com/${repo}`);
-      const saved = items.find(item => catalogKey(item.githubUrl) === catalogKey(candidate.githubUrl));
-      if (saved) return res.json({ item: saved });
-      const updated = validateCatalog([...items, candidate]);
-      await save(updated, catalogPath);
-      res.status(201).json({ item: updated.at(-1) });
+      const { item, added } = await saveNewCard(candidate, items);
+      res.status(added ? 201 : 200).json({ item });
     } catch (error) { installerFailure(res, error); }
     finally { busy = false; }
+  });
+
+  app.delete('/api/catalog/cards', async (req, res) => {
+    const { id } = req.body ?? {};
+    if (typeof id !== 'string' || !id.trim() || id.length > 16000) return res.status(400).json({ error: 'Choose a Card from the Library.' });
+    try {
+      await exclusive(async () => {
+        const items = await loadCatalog() ?? [];
+        const remaining = items.filter(item => item.id !== id);
+        if (remaining.length !== items.length) await save(remaining, catalogPath);
+      })();
+      res.status(204).end();
+    } catch (error) { installerFailure(res, error); }
   });
 
   app.put('/api/catalog', async (req, res) => {

@@ -34,7 +34,7 @@ A Model is registered in place in `DOTCODE_MODELS` (default: `~/LOCAL-AI-MODELS`
 
 ## Unmanaged
 
-DotCode makes a read-only inventory of PATH, units in `~/.config/systemd/user/`, skill and agent directories, and installed plugins. Anything pointing into `/nix/store` belongs to Nix and is excluded. Everything else without a Receipt is Unmanaged. If an existing installation conflicts with a new one, DotCode tells the user to resolve it before retrying. DotCode does not take over anything without a Receipt or run old lifecycle scripts. The `dotcode-9router.service` unit created by the old Runtime flow is also Unmanaged.
+DotCode makes a read-only inventory of PATH, units in `~/.config/systemd/user/`, skill and agent directories, and installed plugins. Anything pointing into `/nix/store` belongs to Nix and is excluded. Everything else without a Receipt is Unmanaged. If an existing installation conflicts with a new one, DotCode tells the user to resolve it before retrying. DotCode does not run old lifecycle scripts. An active systemd user service can be adopted in place after the user approves a Plan linked to its Library Card. DotCode records the unit identity, not its commands or secrets. It leaves the running process, unit file, links and CLI untouched; only start, stop and unregister are available afterward. A changed unit requires unregistering and reviewing adoption again. Drop-ins and units that have pending config reloads are not supported. The `dotcode-9router.service` unit created by the old Runtime flow is Unmanaged until adopted.
 
 ## Alternatives considered
 

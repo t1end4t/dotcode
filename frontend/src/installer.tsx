@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Cpu, Plus, Server, Terminal } from 'lucide-react';
-import { AttachReference, WorkspaceDialog } from './components/LocalWorkspace';
+import { BookOpen, Box, Cpu, HardDrive, Monitor, Pin, PinOff, Play, Plus, Plug, RefreshCw, RotateCcw, Server, Terminal, Trash2, UserRound } from 'lucide-react';
+import { AttachReference, ModelMetrics, ModelWorkspace, WorkspaceDialog } from './components/LocalWorkspace';
 import { workspaceDrag, type WorkspaceAttachment } from './workspaceAttachment';
 import type { ManageableItem } from './data/items';
 
@@ -32,6 +32,7 @@ export type CliReceipt = ReceiptFields & {
     | { backend: 'mise'; binary: string; version: string; requirements: string[]; variant?: ReleaseVariant; source: Source & { type: 'npm' | 'pipx' | 'cargo' | 'go' | 'github'; package: string; asset?: string } };
   activations: { cli: Activation };
   needsPath?: boolean;
+  sideBySide?: boolean;
 };
 
 export type DesktopAppReceipt = ReceiptFields & {
@@ -64,7 +65,8 @@ type ServiceStatus = { state: string; enabled?: boolean; autostart?: boolean; po
 export const serviceRunning = (state: string) => ['active', 'activating', 'reloading', 'refreshing'].includes(state);
 export type ServiceReceipt = Omit<ReceiptFields, 'storePath'> & {
   kind: 'service';
-  recipe: { backend: 'systemd'; source: Source; cliId: string; args: string[]; secretKeys?: string[]; modelPath?: string };
+  recipe: { backend: 'systemd'; source: Source; cliId: string; args: string[]; secretKeys?: string[]; modelPath?: string }
+    | { backend: 'systemd-existing'; source: Source; cliId?: never; args?: never; modelPath?: never };
   activations: { unit: Activation };
   service: ServiceStatus;
 };
@@ -88,8 +90,8 @@ export function mergeInstallerReceipts(items: ManageableItem[], receipts: Receip
 }
 
 export function installationState(item: ManageableItem) {
-  if (!item.installed) return 'available';
   const receipts = item.installedComponents ?? [];
+  if (!item.installed && !receipts.some(receipt => receipt.kind === 'service' && receipt.recipe.backend === 'systemd-existing')) return 'available';
   if (!receipts.length) return 'unmanaged';
   const primary = primaryReceipt(receipts);
   if (primary && primary.kind !== 'skill') return primary.status;
@@ -221,6 +223,7 @@ function ServiceControls({ receipt, cli, onChanged, onAttach }: { receipt: Servi
   const locked = working || Boolean(approval);
   const dialog = useRef<HTMLDialogElement>(null);
   const info = receipt.service;
+  const adopted = receipt.recipe.backend === 'systemd-existing';
   const enabled = info.enabled ?? receipt.activations.unit.enabled;
   const running = serviceRunning(info.state);
   const failed = info.state === 'failed';
@@ -243,19 +246,20 @@ function ServiceControls({ receipt, cli, onChanged, onAttach }: { receipt: Servi
   });
   return <article className="tool-card service-preview-card" aria-label={receipt.name} {...workspaceDrag(attachment)}>
     <header><span className="row-icon"><Server size={18} aria-hidden="true" /></span><h2>{receipt.name}</h2><span className={`status ${failed || info.error ? 'conflict' : running ? 'enabled' : 'available'}`}><span className="status-dot" />{info.error ? 'Unavailable' : failed ? 'Failed' : running ? 'Running' : info.state === 'inactive' ? 'Stopped' : info.state}</span></header>
-    <dl className="workspace-facts"><dt>CLI</dt><dd><code>{cli?.name ?? 'Unavailable'}</code></dd><dt>Monitored port</dt><dd>{info.port === undefined ? 'None' : <>TCP {info.port}{info.listening !== undefined && (info.listening ? ' · listening' : ' · not listening')}</>}</dd>{receipt.recipe.modelPath && <><dt>Model</dt><dd title={receipt.recipe.modelPath}>{receipt.recipe.modelPath.split('/').at(-1)}</dd></>}</dl>
+    <dl className="workspace-facts"><dt>{adopted ? 'Registration' : 'CLI'}</dt><dd>{adopted ? 'Existing user unit' : <code>{cli?.name ?? 'Unavailable'}</code>}</dd><dt>Monitored port</dt><dd>{info.port === undefined ? 'None' : <>TCP {info.port}{info.listening !== undefined && (info.listening ? ' · listening' : ' · not listening')}</>}</dd>{receipt.recipe.modelPath && <><dt>Model</dt><dd title={receipt.recipe.modelPath}>{receipt.recipe.modelPath.split('/').at(-1)}</dd></>}</dl>
     <details className="workspace-disclosure"><summary>Configuration</summary>
-      {receipt.recipe.args?.length > 0 && <p><code>{receipt.recipe.args.join(' · ')}</code></p>}
+      {Boolean(receipt.recipe.args?.length) && <p><code>{receipt.recipe.args?.join(' · ')}</code></p>}
       {info.secretFile && <p className="break-all text-xs">Secrets file: <code>{info.secretFile}</code></p>}
-      <button type="button" role="switch" aria-label={`Enable ${receipt.name}`} aria-checked={enabled} disabled={blocked} className="button" onClick={() => change(enabled ? 'disable' : 'enable')}>Unit: {enabled ? 'On' : 'Off'}</button>
+      {adopted ? <p>Configuration stays in <code>{receipt.activations.unit.path}</code>.</p> : <button type="button" role="switch" aria-label={`Enable ${receipt.name}`} aria-checked={enabled} disabled={blocked} className="button" onClick={() => change(enabled ? 'disable' : 'enable')}>Unit: {enabled ? 'On' : 'Off'}</button>}
     </details>
     {Boolean(info.missingKeys?.length) && <p role="status" className="text-xs">Fill in before starting: <code>{info.missingKeys?.join(', ')}</code></p>}
     {(actionError || info.error || info.secretError) && <p role="alert" className="library-error">{actionError || info.error || info.secretError}</p>}
     {notice && <p role="status" className="text-xs">{notice}</p>}
-    <div className="service-login"><span>Start at login</span><button type="button" role="switch" aria-label={`Start ${receipt.name} at login`} aria-checked={Boolean(info.autostart)} disabled={blocked || !enabled} className="enable-switch" onClick={() => change('autostart', { autostart: !info.autostart })}><span className="switch-track"><span /></span></button></div>
+    {adopted ? <p className="section-meta">Login behavior is managed outside DotCode.</p> : <div className="service-login"><span>Start at login</span><button type="button" role="switch" aria-label={`Start ${receipt.name} at login`} aria-checked={Boolean(info.autostart)} disabled={blocked || !enabled} className="enable-switch" onClick={() => change('autostart', { autostart: !info.autostart })}><span className="switch-track"><span /></span></button></div>}
     {approval && <UninstallApproval plan={approval} disabled={working} onCancel={() => setApproval(undefined)} onApprove={paths => void apply(() => postInstaller('execute', { planId: approval.id, approvedRemovals: paths }))} />}
     <footer><AttachReference item={attachment} onAttach={onAttach} /><div className="row-actions">
-      <button type="button" className="text-button" aria-label={`Remove ${receipt.name}`} disabled={blocked} onClick={planRemoval}>Remove</button>
+      {adopted ? <button type="button" className="text-button" disabled={locked} onClick={() => change('unregister-service')}>Unregister</button>
+        : <button type="button" className="text-button" aria-label={`Remove ${receipt.name}`} disabled={blocked} onClick={planRemoval}>Remove</button>}
       <button className="button" aria-label={`Logs for ${receipt.name}`} onClick={() => dialog.current?.showModal()}><Terminal size={14} />Logs</button>
       <button type="button" aria-label={`${running ? 'Stop' : 'Start'} ${receipt.name}`} disabled={blocked || !enabled || info.state === 'deactivating' || !running && Boolean(info.secretError || info.missingKeys?.length)} className={`button${running ? '' : ' primary'}`} onClick={() => change(running ? 'stop' : 'start')}>{running ? 'Stop' : 'Start'}</button>
     </div></footer>
@@ -266,18 +270,43 @@ function ServiceControls({ receipt, cli, onChanged, onAttach }: { receipt: Servi
 export type Model = { path: string; name: string; size: number; quant: string | null; mmproj: { path: string; name: string; size: number } | null; mmprojConflict?: boolean };
 
 const modelAttachment = (path: string, name: string): WorkspaceAttachment => ({ kind: 'model', id: path, label: name });
-export function ModelList({ models, services, locked, onAction, onAttach }: { models: Model[]; services: ServiceReceipt[]; locked: boolean; onAction: (body: Record<string, unknown>) => void; onAttach?: Attach }) {
+export function modelRuntimeConfig(args: string[] = []) {
+  const setting = (flags: string[]) => {
+    let value: string | undefined;
+    for (const [index, arg] of args.entries()) {
+      const [flag, inline] = arg.split('=', 2);
+      if (flags.includes(flag)) value = inline ?? args[index + 1];
+    }
+    return value;
+  };
+  const context = setting(['-c', '--ctx-size']);
+  const offload = setting(['-ngl', '--gpu-layers', '--n-gpu-layers']);
+  return {
+    context: context && /^\d{1,9}$/.test(context) ? (+context > 0 ? `${Number(context).toLocaleString()} tokens` : 'From model') : 'Runtime default',
+    offload: offload && /^(?:auto|all|-1|\d{1,9})$/.test(offload) ? (offload === '-1' ? 'All layers' : /^\d/.test(offload) ? `${Number(offload)} layers` : offload === 'all' ? 'All layers' : 'Auto') : 'Runtime default',
+  };
+}
+
+const formatModelSize = (bytes: number) => {
+  const power = Math.min(4, Math.max(0, bytes > 0 ? Math.floor(Math.log2(bytes) / 10) : 0));
+  return `${(bytes / 1024 ** power).toLocaleString(undefined, { maximumFractionDigits: 2 })} ${['B', 'KiB', 'MiB', 'GiB', 'TiB'][power]}`;
+};
+export function ModelList({ models, services, locked, onAction, onAttach, onTry }: { models: Model[]; services: ServiceReceipt[]; locked: boolean; onAction: (body: Record<string, unknown>) => void; onAttach?: Attach; onTry?: (name: string, quant: string | null) => void }) {
+  const largest = models.reduce((max, model) => Math.max(max, model.size), 1);
   return models.length ? <ul aria-label="Models">{models.map(model => {
     const attached = services.filter(service => service.recipe.modelPath === model.path);
     const reference = modelAttachment(model.path, model.name);
-    return <li key={model.path} {...workspaceDrag(reference)}><Cpu size={16} aria-hidden="true" /><div>
-      <h3>{model.name}</h3><p>{model.size.toLocaleString()} bytes{model.quant && ` · ${model.quant}`}{model.mmproj && ` · mmproj: ${model.mmproj.name} (${model.mmproj.size.toLocaleString()} bytes)`}</p>
-      {onAttach && <AttachReference item={reference} onAttach={onAttach} />}
+    return <li key={model.path} {...workspaceDrag(reference)}><HardDrive size={16} aria-hidden="true" /><div>
+      <h3>{model.name}</h3><p>{model.quant && <><code>{model.quant}</code> · </>}GGUF{model.mmproj && ` · mmproj: ${model.mmproj.name} (${formatModelSize(model.mmproj.size)})`}</p>
+      <div className="model-storage" tabIndex={0} aria-label={`${model.name}: ${model.size.toLocaleString()} bytes, relative to the largest GGUF file`}>
+        <meter aria-hidden="true" min={0} max={largest} value={model.size} /><span>{formatModelSize(model.size)}</span><span className="storage-tooltip" aria-hidden="true">{model.size.toLocaleString()} bytes</span>
+      </div>
+      {(onAttach || onTry) && <div className="row-actions">{onAttach && <AttachReference item={reference} onAttach={onAttach} />}{onTry && <button type="button" className="text-button" onClick={() => onTry(model.name, model.quant)}>Try model</button>}</div>}
       <details className="workspace-disclosure"><summary>Manage file</summary><p><code>{model.path}</code></p>
         {attached.length > 0 && <p>Attached to {attached.map(service => service.name).join(', ')}. Replace the Model or remove the service before deleting.</p>}
         {model.mmprojConflict && <p>Multiple mmproj files match. Keep one match or use an exact filename match before attaching.</p>}
         <div className="row-actions">
-          {services.filter(service => !attached.includes(service) && service.status !== 'conflict').map(service => <button key={service.id} type="button" className="button" disabled={locked || model.mmprojConflict} onClick={() => onAction({ action: 'attach-model', componentId: service.id, modelPath: model.path })}>{service.recipe.modelPath ? 'Replace Model for' : 'Attach to'} {service.name}</button>)}
+          {services.filter(service => service.recipe.backend === 'systemd' && !attached.includes(service) && service.status !== 'conflict').map(service => <button key={service.id} type="button" className="button" disabled={locked || model.mmprojConflict} onClick={() => onAction({ action: 'attach-model', componentId: service.id, modelPath: model.path })}>{service.recipe.modelPath ? 'Replace Model for' : 'Attach to'} {service.name}</button>)}
           <button type="button" className="button" disabled={locked || attached.length > 0} onClick={() => onAction({ action: 'delete-model', modelPath: model.path })}>Delete {model.name}</button>
         </div>
       </details>
@@ -302,6 +331,7 @@ export function Models({ receipts, onChanged, onAttach }: { receipts: Receipt[];
   }, [refresh]);
   const { services, error: serviceError } = useServiceStates(receipts);
   const active = services.filter(service => service.recipe.modelPath && serviceRunning(service.service.state));
+  const diskBytes = models?.reduce((sum, model) => sum + model.size, 0);
   const action = async (body: Record<string, unknown>) => {
     setWorking(true); setError('');
     try {
@@ -317,10 +347,11 @@ export function Models({ receipts, onChanged, onAttach }: { receipts: Receipt[];
     catch (failure) { setError(failure instanceof Error ? failure.message : 'Installer request failed.'); }
     finally { setWorking(false); }
   };
-  return <>
-    <div className="library-heading"><div><h1>Models</h1><p>{active.length} running{models && ` · ${models.length} on disk`}</p></div>
-      <button type="button" className="button" disabled={working || Boolean(approval)} onClick={() => setRefresh(value => value + 1)}>Refresh Models</button>
-    </div>
+  return <ModelWorkspace onAttach={onAttach} local={{
+    runningCount: active.length,
+    fileCount: models?.length,
+    refresh: <button type="button" className="button" disabled={working || Boolean(approval)} onClick={() => setRefresh(value => value + 1)}>Refresh Models</button>,
+    disk: openTrial => <>
     {(error || serviceError) && <p role="alert" className="library-error">{error || serviceError}</p>}
     {approval && <section className="update-approval" aria-label="Review model action">
       <strong>{approval.action === 'delete-model' ? 'Delete model' : 'Attach model'}</strong>
@@ -329,23 +360,35 @@ export function Models({ receipts, onChanged, onAttach }: { receipts: Receipt[];
       <div className="flex flex-wrap gap-2"><button type="button" className="rt-button rt-primary" disabled={working} onClick={() => void approve()}>Approve {approval.action === 'delete-model' ? 'deletion' : 'attachment'}</button>
       <button type="button" className="rt-button" disabled={working} onClick={() => setApproval(undefined)}>Cancel</button></div>
     </section>}
-    <div className="model-workspace">
+    <div className="model-overview" aria-label="Model overview"><ModelMetrics values={[
+      { label: 'Running services', value: active.length, note: 'With a model attached' },
+      { label: 'GGUF files', value: models?.length ?? '—', note: 'Detected on this machine' },
+      { label: 'Model weights', value: diskBytes === undefined ? '—' : formatModelSize(diskBytes), note: 'On disk · excludes companions' },
+    ]} /></div>
+    <div className="model-workspace live-models">
       <section className="running-models" aria-labelledby="running-models"><h2 id="running-models">Running models</h2>{active.length ? active.map(service => {
         const path = service.recipe.modelPath!;
         const model = models?.find(entry => entry.path === path);
         const reference = modelAttachment(path, model?.name ?? path.split('/').at(-1)!);
+        const { context, offload } = modelRuntimeConfig(service.recipe.args ?? []);
         return <article className="running-model" key={service.id} {...workspaceDrag(reference)}>
-          <header><span className="row-icon"><Cpu size={20} aria-hidden="true" /></span><div><h3>{reference.label}</h3><p>{service.name}{model?.quant && ` · ${model.quant}`}</p></div><span className="status enabled"><span className="status-dot" />Running</span></header>
-          <dl className="workspace-facts"><dt>Generation speed</dt><dd>Not measured</dd><dt>Time to first token</dt><dd>Not measured</dd><dt>Peak RAM / VRAM</dt><dd>Not measured</dd></dl>
-          <footer><AttachReference item={reference} onAttach={onAttach} /></footer>
+          <header><span className="row-icon"><Cpu size={20} aria-hidden="true" /></span><div><h3>{reference.label}</h3><p>{service.name}{model?.quant && ` · ${model.quant}`}{service.service.port && ` · TCP ${service.service.port}`}</p></div><span className={`status ${service.service.state === 'active' ? 'enabled' : 'available'}`}><span className="status-dot" />{service.service.state === 'active' ? 'Running' : service.service.state}</span></header>
+          <dl className="workspace-facts"><dt>Context configured</dt><dd>{context}</dd><dt>GPU offload configured</dt><dd>{offload}</dd></dl>
+          <ModelMetrics values={[
+            { label: 'Generation speed', value: '—', note: 'tok/s · Not measured' },
+            { label: 'Time to first token', value: '—', note: 'ms · Not measured' },
+            { label: 'Peak RAM / VRAM', value: '—', note: 'GiB · Not measured' },
+          ]} />
+          <footer><AttachReference item={reference} onAttach={onAttach} /><button type="button" className="button primary" onClick={() => openTrial(reference.label, model?.quant)}><Play size={14} />Try model</button></footer>
         </article>;
-      }) : <p className="model-empty-note">No models running. Start a service with a Model attached.</p>}</section>
+      }) : <div className="model-idle"><Cpu size={20} aria-hidden="true" /><h3>No models running</h3><p>Attach a GGUF file to a compatible service, then start it.</p><a className="button" href="#services">Open Services</a></div>}</section>
       <section className="model-files" aria-labelledby="model-files"><h2 id="model-files">Files on disk</h2>
-        <p className="section-meta">Attach to services that support llama.cpp Model flags.</p>
-        {models ? <ModelList models={models} services={services} locked={working || Boolean(approval)} onAction={body => void action(body)} onAttach={onAttach} /> : !error && <p role="status">Loading models…</p>}
+        {Boolean(models?.length) && <p className="section-meta">Weight file sizes · compared with the largest file</p>}
+        {models ? <ModelList models={models} services={services} locked={working || Boolean(approval)} onAction={body => void action(body)} onAttach={onAttach} onTry={openTrial} /> : !error && <p role="status">Loading models…</p>}
       </section>
     </div>
-  </>;
+    </>,
+  }} />;
 }
 
 export function InstallerControls({ item, onChanged, onInstall, installDisabled }: { item: ManageableItem; onChanged: () => Promise<void>; onInstall?: (kind?: InstallKind) => void; installDisabled?: boolean }) {
@@ -369,8 +412,11 @@ export function InstallerControls({ item, onChanged, onInstall, installDisabled 
     !receipts.some(receipt => receipt.kind === 'plugin' && receipt.agent === (agent ?? 'claude') && receipt.name === name && receipt.recipe.source.subpath === subpath && receipt.recipe.marketplacePath === marketplacePath));
   const hasRemainingSkill = detection?.skillPaths.some(subpath =>
     !receipts.some(receipt => receipt.kind === 'skill' && receipt.recipe.source.subpath === subpath));
-  const installButton = (label: string, kind?: InstallKind) => <button type="button" disabled={working || Boolean(approval) || installDisabled}
-    className="rt-button rt-primary" onClick={() => onInstall?.(kind)}>{label}</button>;
+  const installButton = (label: string, kind?: InstallKind) => {
+    const Icon = kind && { cli: Terminal, 'desktop-app': Monitor, mcp: Plug, subagent: UserRound, plugin: Box, skill: BookOpen }[kind];
+    return <button key={kind} type="button" disabled={working || Boolean(approval) || installDisabled} className={`rt-button${kind ? ' component-install' : ' rt-primary'}`}
+      aria-label={kind ? `Install ${label}` : undefined} onClick={() => onInstall?.(kind)}>{Icon && <Icon size={15} aria-hidden="true" />}{label}</button>;
+  };
   const apply = async (operation: () => Promise<InstallerResult>) => {
     if (working) return;
     setWorking(true);
@@ -388,39 +434,56 @@ export function InstallerControls({ item, onChanged, onInstall, installDisabled 
   };
   const act = (body: Record<string, unknown>) => apply(() => executeInstallerAction(body));
   const locked = working || Boolean(approval);
-  const versionControls = (receipt: SkillReceipt | CliReceipt | DesktopAppReceipt | PluginReceipt) => {
+  const receiptActions = (receipt: Exclude<Receipt, ServiceReceipt>, uninstallDisabled: boolean) => {
     const disabled = locked || receipt.status === 'conflict';
     const pinned = Boolean(receipt.pinnedVersion);
+    const versioned = receipt.kind !== 'subagent' && receipt.kind !== 'mcp';
     const change = (action: string) => act({ action, componentId: receipt.id });
-    return <>
-      {pinned && <span className="text-xs">Pinned</span>}
-      <button type="button" className="rt-button" disabled={disabled || pinned}
-        aria-label={`Check for updates for ${receipt.name}`} onClick={() => change('update')}>Check for updates</button>
-      {receipt.previous && <button type="button" className="rt-button" disabled={disabled}
-        aria-label={`Roll back ${receipt.name} to ${displayVersion(receipt.previous.version)}`} onClick={() => change('rollback')}>Rollback</button>}
-      <button type="button" className="rt-button" disabled={disabled}
-        aria-label={`${pinned ? 'Unpin' : 'Pin'} ${receipt.name}`} onClick={() => change(pinned ? 'unpin' : 'pin')}>{pinned ? 'Unpin' : 'Pin'}</button>
-    </>;
+    return <div className="receipt-actions">
+      {versioned && <>
+        <button type="button" className="rt-button" disabled={disabled || pinned} title="Check for updates"
+          aria-label={`Check for updates for ${receipt.name}`} onClick={() => change('update')}><RefreshCw size={14} aria-hidden="true" />Check updates</button>
+        {receipt.previous && <button type="button" className="rt-button receipt-quiet" disabled={disabled}
+          aria-label={`Roll back ${receipt.name} to ${displayVersion(receipt.previous.version)}`} onClick={() => change('rollback')}><RotateCcw size={14} aria-hidden="true" />Rollback</button>}
+        <button type="button" className="rt-button receipt-quiet" disabled={disabled}
+          aria-label={`${pinned ? 'Unpin' : 'Pin'} ${receipt.name}`} title={pinned ? 'Version pinned' : undefined} onClick={() => change(pinned ? 'unpin' : 'pin')}>
+          {pinned ? <PinOff size={14} aria-hidden="true" /> : <Pin size={14} aria-hidden="true" />}{pinned ? 'Unpin' : 'Pin'}
+        </button>
+      </>}
+      <button type="button" className="rt-button receipt-quiet receipt-remove" disabled={uninstallDisabled}
+        aria-label={`Uninstall ${receipt.name}`} onClick={() => change('uninstall')}><Trash2 size={14} aria-hidden="true" />Uninstall</button>
+    </div>;
   };
-  return <div className="skill-controls flex flex-col gap-2" onClick={event => event.stopPropagation()} aria-busy={working}>
+  const activationSwitch = (label: string, accessibleLabel: string, activation: Activation, disabled: boolean, change: () => void) =>
+    <button type="button" className="enable-switch receipt-switch" role="switch" aria-label={accessibleLabel} aria-checked={activation.enabled} disabled={disabled} onClick={change}>
+      {label}<span className="switch-track" aria-hidden="true"><span /></span>
+    </button>;
+  const additionalInstalls = [
+    !hasCli && mayHaveCli && installButton('CLI', 'cli'),
+    !hasDesktopApp && mayHaveDesktopApp && installButton('desktop app', 'desktop-app'),
+    mayHaveMcp && installButton('MCP server', 'mcp'),
+    hasRemainingSubagent && installButton('subagent', 'subagent'),
+    hasRemainingPlugin && installButton('plugin', 'plugin'),
+    hasRemainingSkill && installButton('skill', 'skill'),
+  ].filter(Boolean);
+  return <div className="skill-controls" onClick={event => event.stopPropagation()} aria-busy={working}>
     {receipts.map(receipt => {
-      if (receipt.kind === 'service') return null;
+      if (receipt.kind === 'service') return receipt.recipe.backend === 'systemd-existing' ? <p key={receipt.id} className="receipt-controls"><code>{receipt.name}</code> <a className="workspace-link" href="#services">Manage in Services</a></p> : null;
       const hasService = receipt.kind === 'cli' && receipts.some(item => item.kind === 'service' && item.recipe.cliId === receipt.id);
       const variantText = 'variant' in receipt.recipe && receipt.recipe.variant
         ? ` · ${variantLabels[receipt.recipe.variant]} (${receipt.recipe.source.asset})` : '';
-      return receipt.kind === 'cli' ? <div key={receipt.id} className="flex flex-wrap items-center gap-2">
-      <span className="text-xs">CLI {receipt.name} · {receipt.recipe.backend === 'mise' ? `mise (${receipt.recipe.source.type}:${receipt.recipe.source.package})` : receipt.recipe.source.type === 'flake' ? 'repository flake' : `nixpkgs#${receipt.recipe.source.attribute}`} · {displayVersion(receipt.version)}{variantText} · {receipt.status}</span>
-      <code className="text-xs">{receipt.activations.cli.path}</code>
-      {/* One wrapper per CLI: the switch adds or removes DotCode's own wrapper; the Store version stays. */}
-      <button type="button" role="switch" aria-label={`Enable ${receipt.name} on PATH`} aria-checked={receipt.activations.cli.enabled}
-        disabled={locked || receipt.status === 'conflict' || (hasService && receipt.activations.cli.enabled)} className="rt-button" onClick={() => act({ action: receipt.activations.cli.enabled ? 'disable' : 'enable', componentId: receipt.id })}>
-        PATH: {receipt.activations.cli.enabled ? 'On' : 'Off'}
-      </button>
-      {versionControls(receipt)}
-      <button type="button" disabled={locked || hasService} className="rt-button" onClick={() => act({ action: 'uninstall', componentId: receipt.id })}>Uninstall</button>
+      return receipt.kind === 'cli' ? <div key={receipt.id} className="receipt-controls">
+      <span>CLI {receipt.name} · {receipt.recipe.backend === 'mise' ? `mise (${receipt.recipe.source.type}:${receipt.recipe.source.package})` : receipt.recipe.source.type === 'flake' ? 'repository flake' : `nixpkgs#${receipt.recipe.source.attribute}`} · {displayVersion(receipt.version)}{variantText} · {receipt.status}</span>
+      <code className="receipt-path">{receipt.activations.cli.path}</code>
+      {/* The switch changes DotCode's wrapper, not the Store version. */}
+      {activationSwitch(receipt.sideBySide ? 'DotCode launcher' : 'Add to PATH', `Enable ${receipt.name}${receipt.sideBySide ? ' launcher' : ' on PATH'}`, receipt.activations.cli,
+        locked || receipt.status === 'conflict' || (hasService && receipt.activations.cli.enabled),
+        () => act({ action: receipt.activations.cli.enabled ? 'disable' : 'enable', componentId: receipt.id }))}
+      {receiptActions(receipt, locked || hasService)}
       {hasService ? <p className="w-full text-xs">Manage the service in <a className="workspace-link" href="#services">Services</a>. Remove it before disabling or uninstalling this CLI.</p>
         : receipt.status === 'enabled' && <a className="workspace-link" href="#services">Run as a service</a>}
-      {receipt.needsPath && <p className="text-xs">Add {receipt.activations.cli.path.slice(0, receipt.activations.cli.path.lastIndexOf('/'))} to PATH to run {receipt.name}.</p>}
+      {receipt.sideBySide ? <p className="text-xs">Run the managed CLI using the launcher above. Your existing PATH and services are unchanged.</p>
+        : receipt.needsPath && <p className="text-xs">Add {receipt.activations.cli.path.slice(0, receipt.activations.cli.path.lastIndexOf('/'))} to PATH to run {receipt.name}.</p>}
       {receipt.error && <p role="alert" className="text-xs text-(--ctp-red)">{receipt.error}</p>}
     </div> : receipt.kind !== 'skill' ? (() => {
       const activation = receipt.kind === 'desktop-app' ? receipt.activations.launcher
@@ -428,45 +491,31 @@ export function InstallerControls({ item, onChanged, onInstall, installDisabled 
       const kindLabel = { 'desktop-app': 'AppImage', subagent: 'Subagent', plugin: 'Plugin', mcp: 'MCP' }[receipt.kind];
       const label = receipt.kind === 'desktop-app' ? 'Launcher' : receipt.agent === 'codex' ? 'Codex' : 'Claude Code';
       const context = receipt.kind === 'desktop-app' ? 'in the application menu' : `for ${label}`;
-      return <div key={receipt.id} className="flex flex-wrap items-center gap-2">
-        <span className="text-xs">{kindLabel} {receipt.name} · {displayVersion(receipt.version)}{variantText} · {receipt.status}</span>
-        {receipt.kind === 'desktop-app' && receipt.unverified && <span className="text-xs" title="The release did not provide a digest">Unverified</span>}
-        <code className="text-xs">{activation.path}</code>
-        <button type="button" role="switch" aria-label={`Enable ${receipt.name} ${context}`} aria-checked={activation.enabled}
-          disabled={locked || receipt.status === 'conflict'} className="rt-button" onClick={() => act({ action: activation.enabled ? 'disable' : 'enable', componentId: receipt.id })}>
-          {label}: {activation.enabled ? 'On' : 'Off'}
-        </button>
-        {(receipt.kind === 'desktop-app' || receipt.kind === 'plugin') && versionControls(receipt)}
-        <button type="button" disabled={locked || receipt.status === 'conflict'} className="rt-button" onClick={() => act({ action: 'uninstall', componentId: receipt.id })}>Uninstall</button>
+      return <div key={receipt.id} className="receipt-controls">
+        <span>{kindLabel} {receipt.name} · {displayVersion(receipt.version)}{variantText} · {receipt.status}</span>
+        {receipt.kind === 'desktop-app' && receipt.unverified && <span title="The release did not provide a digest">Unverified</span>}
+        <code className="receipt-path">{activation.path}</code>
+        {activationSwitch(label, `Enable ${receipt.name} ${context}`, activation, locked || receipt.status === 'conflict',
+          () => act({ action: activation.enabled ? 'disable' : 'enable', componentId: receipt.id }))}
+        {receiptActions(receipt, locked || receipt.status === 'conflict')}
         {receipt.error && <p role="alert" className="text-xs text-(--ctp-red)">{receipt.error}</p>}
       </div>;
-    })() : <div key={receipt.id} className="flex flex-wrap items-center gap-2">
-      <span className="text-xs">{receipt.name} · {displayVersion(receipt.version)}</span>
+    })() : <div key={receipt.id} className="receipt-controls">
+      <span>{receipt.name} · {displayVersion(receipt.version)}</span>
       {(['codex', 'claude'] as const).map(agent => {
         const activation = receipt.activations[agent];
         const label = agent === 'codex' ? 'Codex' : 'Claude';
-        return <button key={agent} type="button" role="switch"
-          aria-label={`Enable ${receipt.name} for ${label}`} aria-checked={activation.enabled}
-          disabled={locked || receipt.status === 'conflict'} className="rt-button" onClick={() => act({ action: activation.enabled ? 'disable' : 'enable', componentId: receipt.id, agent })}>
-          {label}: {activation.enabled ? 'On' : 'Off'}
-        </button>;
+        return <div key={agent}>{activationSwitch(label, `Enable ${receipt.name} for ${label}`, activation, locked || receipt.status === 'conflict',
+          () => act({ action: activation.enabled ? 'disable' : 'enable', componentId: receipt.id, agent }))}</div>;
       })}
-      {versionControls(receipt)}
-      <button type="button" aria-label={`Uninstall ${receipt.name}`} disabled={locked || receipt.status === 'conflict'} className="rt-button" onClick={() => act({ action: 'uninstall', componentId: receipt.id })}>Uninstall</button>
+      {receiptActions(receipt, locked || receipt.status === 'conflict')}
       {receipt.error && <p role="alert" className="text-xs text-(--ctp-red)">{receipt.error}</p>}
     </div>;
     })}
     {/* Without a Receipt, an existing installation remains display-only. */}
     {item.installed && !receipts.length
       ? <span className="text-xs" title="Installed without DotCode. Manage it with the tool that installed it.">Unmanaged · display only</span>
-      : !receipts.length ? installButton('Install') : <>
-        {!hasCli && mayHaveCli && installButton('Install CLI', 'cli')}
-        {!hasDesktopApp && mayHaveDesktopApp && installButton('Install desktop app', 'desktop-app')}
-        {mayHaveMcp && installButton('Install MCP server', 'mcp')}
-        {hasRemainingSubagent && installButton('Install subagent', 'subagent')}
-        {hasRemainingPlugin && installButton('Install plugin', 'plugin')}
-        {hasRemainingSkill && installButton('Install skill', 'skill')}
-      </>}
+      : !receipts.length ? installButton('Install') : null}
     {approval && (approval.action === 'uninstall'
       ? <UninstallApproval plan={approval} disabled={working} onCancel={() => setApproval(undefined)}
           onApprove={paths => void apply(() => postInstaller('execute', { planId: approval.id, approvedRemovals: paths }))} />
@@ -474,5 +523,9 @@ export function InstallerControls({ item, onChanged, onInstall, installDisabled 
           onApprove={() => void apply(() => postInstaller('execute', { planId: approval.id, approvedRemovals: approval.removedFiles }))} />)}
     {notice && <p role="status" className="text-xs">{notice}</p>}
     {error && <p role="alert" className="text-xs text-(--ctp-red)">{error}</p>}
+    {receipts.length > 0 && additionalInstalls.length > 0 && <div className="component-installs">
+      <p>Add components</p>
+      <div className="component-install-grid" role="group" aria-label="Add components">{additionalInstalls}</div>
+    </div>}
   </div>;
 }
