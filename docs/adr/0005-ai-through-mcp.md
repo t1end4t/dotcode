@@ -5,7 +5,7 @@ AI does not run shell commands or write files itself. It calls only DotCode’s 
 - **In-app chat uses the Codex SDK in v1.** The SDK runs chat; `/mcp` is the common interface for in-app chat, Codex CLI, and Claude Code.
 - **The installer runs in the server, not in a separate process.** It writes Store contents, Activation, and Receipts, and holds pending Plans.
 - **Operations that change state only create Plans.** AI can supply a Recipe or propose a fix to Activation. The tool returns a `planId` and a link to the UI. The user approves the Plan in the UI, and AI tracks it with `plan_status`. No tool can approve a Plan. Repository Q&A uses read-only tools and does not require approval.
-- Chat does not bypass Plans by writing files or running shell commands itself. Installer-generated wrappers and Recipe build or preparation steps do not grant AI arbitrary shell access; that permission remains undecided.
+- By default, chat cannot bypass Plans by writing files or running shell commands itself. Assistant can propose a Terminal Plan for a task not covered by built-in operations. The UI shows the command and directory before approval; output stays local. A trusted single-user server can explicitly opt into native Codex execution with `DOTCODE_ASSISTANT_LOCAL_ACCESS=1`. In that mode guidance favors DotCode tools for Receipt-producing operations, but cannot enforce isolation or Plan approval against native commands.
 
 ## Security
 
@@ -13,7 +13,7 @@ The installer can run code on the machine, so `/mcp` is a trust boundary. Reposi
 
 - `/mcp` uses the same local-request checks as the installer API: a loopback IP, a localhost `Host`, and a same-origin `Origin`. These checks block requests from other machines on the network and DNS rebinding from the browser.
 - Use a randomly generated bearer token stored in `DOTCODE_HOME/mcp-token` with mode `0600`. MCP clients do not send `Origin`, so the origin check cannot establish which clients are authorized. The token blocks other users on the same machine who cannot read the file.
-- In-app chat needs a separate Assistant pairing token in `DOTCODE_HOME/assistant-token` (`0600`) because loopback checks cannot distinguish local users. Codex gets a different MCP bearer token that is kept only in memory and changes every time the server starts. The server limits that token to allowlisted read-only tools.
+- In-app chat and Plan decisions use the local UI trust boundary without browser pairing. This assumes a single-user machine: loopback checks cannot distinguish OS users. Do not put DotCode behind a proxy or port forward. Codex gets a separate in-memory MCP bearer for each turn, limited to allowlisted tools that can read data or propose (but never approve) Plans.
 - `HOST` defaults to `127.0.0.1`. All write routes, including Library writes, check that requests are local even if the user changes `HOST`.
 
 ## Alternatives considered

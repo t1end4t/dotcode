@@ -74,6 +74,9 @@ _Avoid_: external, foreign, legacy
 A deliberate transition from an **Unmanaged** installation to a **Component** installed and managed by DotCode, with an explicit decision about what happens to the original installation.
 _Avoid_: import, takeover in place
 
+**Service adoption**:
+Registering an existing running **Service** in DotCode without replacing its installation or taking ownership of its configuration. Unregistering it returns it to **Unmanaged** without stopping it.
+
 ## Assistant
 
 **Assistant pairing token**:

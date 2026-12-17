@@ -32,7 +32,7 @@ test('all HTTP write routes require a local Host, same Origin if present, and JS
     req.end(body);
   });
   for (const [method, route] of [
-    ['PUT', '/api/catalog'], ['POST', '/api/catalog/cards'], ['POST', '/api/installer/detect'],
+    ['PUT', '/api/catalog'], ['POST', '/api/catalog/cards'], ['DELETE', '/api/catalog/cards'], ['POST', '/api/installer/detect'],
     ['POST', '/api/installer/plan'], ['POST', '/api/installer/execute'],
   ]) {
     for (const headers of [
@@ -52,6 +52,53 @@ test('all HTTP write routes require a local Host, same Origin if present, and JS
   assert.deepEqual(await (await fetch(`${base}/api/catalog`)).json(), { items: [] });
 });
 
+test('GitHub settings save a write-only token for API calls until explicitly removed', async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'dotcode-github-settings-'));
+  const requests = [];
+  const app = express();
+  attachApi(app, { directory, installerOptions: {
+    env: { GITHUB_TOKEN: 'ignored_environment', GH_TOKEN: 'ignored_cli_environment' },
+    run: async () => assert.fail('Must not read credentials from gh'),
+    fetchRemote: async (url, options) => {
+      assert.equal(new URL(url).origin, 'https://api.github.com');
+      assert.equal(options.redirect, 'error');
+      requests.push(options.headers.authorization);
+      return Response.json({ items: [] });
+    },
+  } });
+  const server = app.listen(0, '127.0.0.1');
+  t.after(async () => {
+    await new Promise(resolve => server.close(resolve));
+    await rm(directory, { recursive: true, force: true });
+  });
+  await new Promise(resolve => server.once('listening', resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const endpoint = `${base}/api/settings/github-token`;
+  const secret = 'github_pat_fixture_only';
+  const change = (method, token, headers = {}) => fetch(endpoint, { method,
+    headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify({ token }) });
+  const search = () => fetch(`${base}/api/installer/search?q=test`);
+  assert.deepEqual(await (await fetch(endpoint)).json(), { configured: false });
+  assert.match((await (await search()).json()).warning, /anonymous/);
+  assert.equal((await change('PUT', secret, { origin: 'http://example.test' })).status, 403);
+  assert.equal((await change('PUT', secret, { authorization: 'Bearer test-mcp-credential' })).status, 403);
+  assert.equal((await change('PUT', 'invalid token')).status, 400);
+  const saved = await change('PUT', ` ${secret} `, { origin: base });
+  assert.equal(saved.headers.get('cache-control'), 'no-store');
+  assert.deepEqual(await saved.json(), { configured: true });
+  const file = path.join(directory, 'github-token.json');
+  assert.equal((await lstat(file)).mode & 0o777, 0o600);
+  assert.equal(JSON.parse(await readFile(file, 'utf8')), secret);
+  assert.deepEqual(await (await fetch(endpoint)).json(), { configured: true });
+  assert.deepEqual(await (await search()).json(), { results: [], warning: '' });
+  assert.equal((await change('PUT', 'bad replacement')).status, 400);
+  assert.equal(JSON.parse(await readFile(file, 'utf8')), secret);
+  assert.deepEqual(await (await change('DELETE')).json(), { configured: false });
+  await assert.rejects(lstat(file), { code: 'ENOENT' });
+  assert.equal((await search()).status, 200);
+  assert.deepEqual(requests, [undefined, `Bearer ${secret}`, undefined]);
+});
+
 test('catalog persists as validated JSON outside app source', async () => {
   const directory = await mkdtemp(path.join(tmpdir(), 'dotcode-catalog-'));
   const app = express().use(express.json());
@@ -68,6 +115,16 @@ test('catalog persists as validated JSON outside app source', async () => {
     assert.deepEqual(JSON.parse(await readFile(path.join(directory, 'catalog.json'), 'utf8')), [saved]);
     assert.equal((await fetch(`${base}/api/catalog`, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ items: [{ ...item, githubUrl: 'https://evil.example' }] }) })).status, 400);
     assert.deepEqual(await (await fetch(`${base}/api/catalog`)).json(), { items: [saved] });
+    const sibling = { ...saved, id: 'other', repo: 'example/other', githubUrl: 'https://github.com/example/other' };
+    await writeFile(path.join(directory, 'catalog.json'), JSON.stringify([saved, sibling]));
+    const inventory = JSON.stringify({ installations: [{ githubUrl: url, installed: true }], runs: [] });
+    await writeFile(path.join(directory, 'inventory.json'), inventory);
+    const remove = id => fetch(`${base}/api/catalog/cards`, { method: 'DELETE', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id }) });
+    assert.equal((await remove('')).status, 400);
+    assert.equal((await remove(saved.id)).status, 204);
+    assert.equal((await remove(saved.id)).status, 204);
+    assert.deepEqual(await (await fetch(`${base}/api/catalog`)).json(), { items: [sibling] });
+    assert.equal(await readFile(path.join(directory, 'inventory.json'), 'utf8'), inventory);
     await writeFile(path.join(directory, 'catalog.json'), 'broken JSON');
     assert.equal((await fetch(`${base}/api/catalog`)).status, 500);
     assert.equal(await readFile(path.join(directory, 'catalog.json'), 'utf8'), 'broken JSON');
@@ -198,6 +255,7 @@ test('inventory shows old installs without a Receipt as display-only and never e
 
   await rm(profile);
   const desktop = { ...legacy, kind: 'desktop-app', name: 'Old Tool desktop app', location: path.join(root, 'old-app') };
+  await mkdir(desktop.location);
   await saveInstallations([desktop]);
   const skill = await post('plan', request);
   assert.equal(skill.status, 200);

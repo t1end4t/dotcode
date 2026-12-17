@@ -9,24 +9,32 @@ const app = express();
 const server = createHttpServer(app);
 const port = Number(process.env.PORT ?? 3000);
 const host = process.env.HOST ?? "127.0.0.1";
-let vite: import("vite").ViteDevServer | undefined;
+if (process.env.DOTCODE_ASSISTANT_LOCAL_ACCESS === '1' && !['127.0.0.1', '::1'].includes(host)) {
+  throw new Error('Assistant local access requires a loopback HOST (127.0.0.1 or ::1).');
+}
 
 const stopAgent = attachApi(app);
 app.get("/api/health", (_req, res) => res.json({ ok: true }));
 app.use("/api", (_req, res) => res.status(404).json({ error: "Unknown API endpoint. Restart DotCode if the frontend was updated." }));
 
-if (process.env.NODE_ENV !== "production") {
-  const { createServer } = await import("vite");
-  vite = await createServer({
-    server: { middlewareMode: true, proxy: {}, hmr: { server } },
-    appType: "spa",
-    root: path.resolve(__dirname, "../frontend"),
-  });
+const frontend = path.resolve(__dirname, "../frontend");
+const vite = process.env.NODE_ENV === "development" ? await (await import("vite")).createServer({
+  root: frontend,
+  mode: "development",
+  server: {
+    middlewareMode: true,
+    hmr: { server },
+    fs: { deny: [".env", ".env.*", "*.{crt,pem}", "**/.git/**", "assistant-token", "mcp-token", "github-token.json*", "dotcode-pair.html"] },
+  },
+  appType: "spa",
+}) : undefined;
+
+if (vite) {
   app.use(vite.middlewares);
 } else {
-  const distPath = path.resolve(__dirname, "../frontend/dist");
+  const distPath = path.join(frontend, "dist");
   app.use(express.static(distPath));
-  app.get("*", (_req, res) => res.sendFile(path.resolve(distPath, "index.html")));
+  app.get("*", (_req, res) => res.sendFile(path.join(distPath, "index.html")));
 }
 
 server.listen(port, host, () => {
@@ -34,7 +42,7 @@ server.listen(port, host, () => {
   if (!address || typeof address === "string") return;
   const url = `http://127.0.0.1:${address.port}`;
   console.log(`DotCode: ${url}`);
-  if (vite) {
+  if (vite && address.address === "127.0.0.1" && process.env.BROWSER?.toLowerCase() !== "none") {
     vite.resolvedUrls = { local: [url], network: [] };
     vite.openBrowser();
   }

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -14,7 +15,7 @@ const otherDownload = `${otherRepo}/releases/download/${version}/${asset}`;
 const cdn = 'https://release-assets.githubusercontent.com/example';
 const digest = 'sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad'; // SHA-256 of abc
 
-async function fixture(t, sourceDigest = digest) {
+async function fixture(t, sourceDigest = digest, payload = 'abc') {
   const root = await mkdtemp(path.join(tmpdir(), 'dotcode-appimage-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const directory = path.join(root, 'data space%');
@@ -29,7 +30,6 @@ async function fixture(t, sourceDigest = digest) {
   const downloads = [];
   const builds = [];
   let release = { tag: version, assetName: asset, sourceDigest };
-  let payload = 'abc';
   let releaseOnly = false;
   const options = { directory, home, searchPath: '', env: { GITHUB_TOKEN: 'fixture-secret' }, nixRoots: [nixStore],
     run: async (file, args) => {
@@ -53,7 +53,7 @@ async function fixture(t, sourceDigest = digest) {
       if (pathname.includes('/git/trees/')) return Response.json({ tree: [] });
       if (pathname.includes('/releases/')) return Response.json({ tag_name: release.tag, assets: [
         { id: 1, name: `Viewer-${process.arch === 'arm64' ? 'x86_64' : 'aarch64'}.AppImage`, digest, size: 3 },
-        { id: 2, name: release.assetName, digest: release.sourceDigest, size: 3 },
+        { id: 2, name: release.assetName, digest: release.sourceDigest, size: Buffer.byteLength(payload) },
       ] });
       return Response.json({ full_name: 'example/viewer', topics: [] });
     },
@@ -97,6 +97,38 @@ test('AppImage is downloaded and gets a menu launcher only after user approval',
   const store = receipt.storePath.replaceAll('%', '%%');
   assert.ok(desktopEntry.includes(`Exec="${store}/requirements/appimage-run/bin/appimage-run" "${store}/app.AppImage"\n`));
   assert.equal(await readFile(config, 'utf8'), '# do not modify\n');
+});
+
+test('AppImage repair adds the bundled icon without redownloading and keeps the launcher managed', async t => {
+  const image = Buffer.alloc(65);
+  Buffer.from('7f454c4602010100414902', 'hex').copy(image);
+  image.writeBigUInt64LE(64n, 40);
+  const hash = 'sha256:' + createHash('sha256').update(image).digest('hex');
+  const { installer, options, downloads, home } = await fixture(t, hash, image);
+  const { candidates: [{ recipe }] } = await installer.detect({ githubUrl });
+  await installer.execute((await installer.plan({ action: 'install', githubUrl, recipe })).id);
+  const [receipt] = (await installer.snapshot()).receipts;
+  const launcher = receipt.activations.launcher.path;
+  const legacy = await readFile(launcher, 'utf8');
+  assert.doesNotMatch(legacy, /^Icon=/m);
+
+  const tool = path.join(home, 'unsquashfs');
+  await writeFile(tool, '', { mode: 0o755 });
+  const icon = Buffer.from('89504e470d0a1a0a', 'hex');
+  const repaired = createInstaller({ ...options, searchPath: home, run: async (file, args) => {
+    assert.equal(file, tool);
+    assert.deepEqual(args, ['-processors', '1', '-offset', '64', '-cat', path.join(receipt.storePath, 'app.AppImage'), '.DirIcon']);
+    return { stdout: icon };
+  } });
+  const apply = async action => repaired.execute((await repaired.plan({ action, componentId: receipt.id })).id);
+  await apply('repair');
+  const iconPath = path.join(receipt.storePath, 'icon.png');
+  assert.deepEqual(await readFile(iconPath), icon);
+  assert.equal(await readFile(launcher, 'utf8'), legacy.replace('X-DotCode-Component=', `Icon=${iconPath}\nX-DotCode-Component=`));
+  assert.equal((await repaired.snapshot()).receipts[0].status, 'enabled');
+  await apply('uninstall');
+  await assert.rejects(stat(iconPath), { code: 'ENOENT' });
+  assert.deepEqual(downloads, [downloadUrl, cdn]);
 });
 
 test('AppImage updates verify before switching, retain one rollback, and carry its Pin', async t => {

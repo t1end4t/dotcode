@@ -20,7 +20,7 @@ npm install
 npm run dev
 ```
 
-Open **http://127.0.0.1:3000**. The development server opens your browser automatically; set `BROWSER=none` to disable this.
+The development server opens **http://127.0.0.1:3000**. To set up Codex credentials, see [Ask the Assistant](#ask-the-assistant).
 
 For production:
 
@@ -37,31 +37,48 @@ latest release date and Detector badges. **Add** saves a Card with a suggested
 category and detection results, without AI or installation. Adding the same repo
 again keeps the existing Card. Install refreshes detection older than 24 hours.
 
-GitHub requests use `GITHUB_TOKEN`, or `gh auth token` when available. Without a
-token, search still works with lower anonymous limits and shows a warning.
-Credentials stay on the server and are sent only to `api.github.com`.
+To raise GitHub API limits, add a personal access token in **Settings → GitHub token**.
+DotCode does not read `GITHUB_TOKEN` or import credentials from `gh`. Without a token,
+public repository search uses anonymous API limits. The saved token stays on the
+server and is sent only to `api.github.com`. It is not part of a setup export.
 
 The **Unmanaged** section shows local CLIs, user units, skills, subagents, plugins,
 and older app installs without a Receipt. The scan is read-only and flags name
 and port conflicts. If an existing install blocks a new one, resolve it yourself;
-DotCode does not remove it or run its old lifecycle scripts.
+DotCode does not remove it or run its old lifecycle scripts. Ask Assistant to adopt
+an existing running user service under its Library Card. Approval registers the
+unit without restarting it or changing its files, CLI or login behavior. Services
+can then start, stop or unregister it; unregistering does not stop it.
 
 ### Ask the Assistant
 
 Select **Attach to chat** on a Card or GitHub search result, or drag it into the
 **Assistant**. Attach multiple repositories to compare them, or include a GitHub
-repository name or URL in your question. The integrated Codex SDK reads repository
-metadata and READMEs through a server-enforced subset of DotCode’s read-only
-MCP tools. The Assistant disables Codex’s shell and code mode and starts in a
+repository name or URL in your question. The Assistant can inspect local inventory,
+verify a repository, and propose adding it to the Library or installing from an
+existing Card without starting from the Library. **Prepare migration** in a saved
+Unmanaged draft opens an editable chat request with the current installation and
+replacement source. By default, the Assistant disables native shell and code mode and starts in a
 read-only sandbox with network access and approvals disabled. This constrains
 sandboxed commands, not Codex itself: Codex still contacts its provider and
 DotCode MCP. The sandbox is not a filesystem read boundary.
 
-The first time you open the Assistant on a page, paste the token from
-`DOTCODE_HOME/assistant-token` (owner-only, `0600`). The page keeps it in memory
-and sends it only with chat requests; reload to forget it. DotCode gives Codex a
-separate per-start MCP bearer that can call only the tools listed above. To rotate
-the pairing token, delete the file and restart DotCode.
+Open the local app and send a message. No browser pairing is required. The transcript
+shows tool activity as it happens, then renders the completed answer as Markdown
+with copyable code blocks. You can stop a response from the composer. DotCode gives
+Codex a separate per-turn MCP bearer, and proposed Plans still require explicit
+approval in the UI. For tasks without a built-in action, Assistant can propose a
+**Terminal Plan**. Approving runs the displayed non-interactive command as your
+local account, outside the Codex sandbox. Review the command and working directory
+before approval. Output is displayed locally and is not sent back to Codex.
+
+For a trusted single-user setup, launch with `DOTCODE_ASSISTANT_LOCAL_ACCESS=1`
+(for example, `direnv exec . env DOTCODE_ASSISTANT_LOCAL_ACCESS=1 npm run dev`).
+This enables Codex's native commands outside the sandbox with the app user's file
+and network permissions, without a per-command approval prompt. DotCode still
+shows approval controls for Plans proposed through its tools. Use only on loopback,
+never on a shared machine or through a proxy. Repository files and tool output
+can contain prompt injections; this mode is not a security boundary.
 
 Set `CODEX_API_KEY` in the server environment, or sign in with `codex login`
 using Codex’s default file-backed credential store. Codex ignores
@@ -70,8 +87,10 @@ using Codex’s default file-backed credential store. Codex ignores
 `config.toml`, including any setting that changes the credential store, so a
 keyring-only login is not sufficient. It also ignores rules, hooks, plugins,
 memories, and your MCP servers. Codex still reads `$CODEX_HOME/AGENTS.md` and
-may read personal skills. Chat history stays in the open page; each request
-sends recent turns to Codex, and reloading clears it.
+may read personal skills. Completed chats are saved in this browser for this DotCode
+address. **New chat** keeps the old conversation in **Chat history**. **Clear chat**
+deletes only the current conversation, not its Plans. Each request sends recent
+turns from the current chat and attachment scope to Codex.
 While the Assistant runs the Detector, Install and other installer actions report
 that another task is running; retry when the answer arrives.
 
@@ -84,7 +103,7 @@ DotCode keeps managed data outside this repository, under `~/.dotcode` by defaul
   catalog.json     Your library, notes, and tags
   inventory.json   Installation records and run logs
   mcp-token        Bearer token for /mcp (owner read/write only)
-  assistant-token  Pairing token for the in-app Assistant (owner read/write only)
+  github-token.json  Optional GitHub token set in Settings (owner read/write only)
 ```
 
 This directory holds machine-local data, not application source. Keep it out of Git.
@@ -102,12 +121,11 @@ Set environment variables when starting the server. See `.env.example` for basic
 | `HOST` | `127.0.0.1` | HTTP bind address. |
 | `PORT` | `3000` | HTTP port. |
 | `DOTCODE_HOME` | `~/.dotcode` | Managed data directory. |
-| `BROWSER` | Default browser | Set to `none` to skip opening the browser in development. |
-| `GITHUB_TOKEN` | Unset | Optional token for higher GitHub API limits; falls back to `gh auth token`. |
+| `BROWSER` | Default browser | Set to `none` to skip automatic browser launch in development. |
 
 **Keep DotCode local.** Do not expose it as an unauthenticated public service, including through a reverse proxy. DotCode listens only on loopback by default. Changing `HOST` changes the listener address; API writes still require a loopback connection, a local `Host`, and a same-origin `Origin` header if sent.
 
-The loopback check uses the immediate socket peer. A reverse proxy that connects to DotCode over loopback is inside that trust boundary: DotCode sees the proxy as the peer even when the original client is remote. The Assistant’s chat route also requires the pairing token, so another local OS user who cannot read `DOTCODE_HOME/assistant-token` cannot start Codex. Other UI routes still rely on the loopback and same-origin checks.
+The browser UI (including chat and Plan decisions) trusts local clients on a single-user machine. Loopback checks cannot distinguish OS users; do not run DotCode on a shared host. Do not expose it through a reverse proxy or port forward: DotCode checks the immediate socket peer, which may be on loopback even when the original client is remote. `/mcp` still requires its own bearer token.
 
 ## Ask an agent over MCP
 
@@ -118,13 +136,14 @@ DotCode serves an MCP endpoint at `http://127.0.0.1:3000/mcp`
 | --- | --- |
 | `search` | GitHub search results with Detector badges, like Search in the UI. |
 | `repo_info` | Repository metadata, README, and the Library Card if one exists. |
-| `detect` | Ranked candidate Recipes from the Detector. |
+| `detect` | Skill directories and ranked candidate Recipes from the Detector. |
 | `list_components` | Installed Components from Receipts, with Activation status. |
 | `list_unmanaged` | The read-only Unmanaged inventory and its conflict warnings. |
-| `plan` | One install Plan for selected skill directories (`subpaths`) and/or a detected CLI, AppImage, MCP or subagent `recipe` from one Card, with a link for approval in DotCode. |
+| `existing_service_status` | Actual systemd state and eligibility for adopting a named user service. No logs, commands or environment values. |
+| `plan` | Proposes adding a repository to the Library, installing selected Components from a saved Card, repairing an AppImage launcher, or managing a service, including adoption. Each Plan needs approval in DotCode. |
 | `plan_status` | The status of an existing Plan. |
 
-No tool adds Cards, writes Receipts, or installs anything. `search` and `detect`
+No tool executes a Plan. Adding a Card does not adopt or install anything. `search` and `detect`
 may evaluate a repository's flake, which can fetch its source into the Nix store.
 
 Each request needs a loopback connection, a local `Host`, no foreign `Origin`,
@@ -156,22 +175,18 @@ Built with React, TypeScript, Vite, and Express. Server code is in `backend/`, t
 
 ### Workspace UI
 
-`direnv exec . npm run dev` serves the connected workspace at **http://127.0.0.1:3000/**.
-Create or control services from installed CLIs, review local GGUF files, and search detected Unmanaged installations. Service logs stay local; the Logs button shows the `journalctl` command. Migration drafts do not change existing installations.
+Create or control services from installed CLIs, review local GGUF files, and search detected Unmanaged installations. Models **On disk** reads local files; **Discover** uses a sample catalog and **Try model** simulates a conversation without loading a model. Service logs stay local; the Logs button shows the `journalctl` command. Migration drafts do not change existing installations.
 Settings can export repository and Component references or save an import as a browser-local restore list; importing does not install anything.
-`npm run build` bundles the workspace for `npm start`.
 
-Run `direnv exec . npm run dev:ui` for the standalone UI preview at
-**http://127.0.0.1:5173/**. It uses sample data, does not call the backend,
-and resets when reloaded. With the preview open in an Orca browser tab, run
-`direnv exec . node tests/check-ui.mjs <browserPageId> [width] [height]` for its interaction check.
 For Search/Add and Assistant, run `node tests/check-github-ui.mjs <browserPageId>`
 against a local app tab. Browser fixtures cover Search/Add and chat replies,
 sign-in errors, and connection errors without writing Cards or calling Codex.
+For the offline UI fixture, run `direnv exec . npm exec -- vite frontend --mode prototype`, then run
+`direnv exec . node tests/check-ui.mjs <browserPageId> [width] [height]` against its tab.
 
 | Command | Purpose |
 | --- | --- |
-| `npm run dev` | Start development mode with file watching. |
+| `npm run dev` | Start the connected workspace with file watching. |
 | `npm test` | Run tests with Node's built-in test runner. |
 | `npm run test:watch` | Rerun tests as files change. |
 | `npm run lint` | Check TypeScript types. |
@@ -306,6 +321,10 @@ and create a launcher in `~/.local/share/applications`.
 DotCode rejects a mismatched release digest. If GitHub supplies no digest,
 DotCode records the download's SHA-256 in the Receipt and labels it **Unverified**.
 This badge describes digest verification, not whether the app is safe to run.
+
+When `unsquashfs` is on `PATH`, DotCode uses the AppImage's PNG `.DirIcon` if
+present. **Repair** rebuilds an existing or missing launcher without downloading
+or launching the app.
 
 The Launcher switch only adds or removes DotCode's own desktop entry. Uninstall
 also removes the Store installation and Receipt, leaving the Card, app data,

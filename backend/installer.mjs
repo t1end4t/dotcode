@@ -5,7 +5,7 @@ import { createAgentMcp } from './agent-mcp.mjs';
 import { createCodexPlugin } from './codex-plugin.mjs';
 import { maxSubagentBytes, subagentExtensions, subagentFormat, subagentName, subagentRecipe } from './subagent.mjs';
 import { createClaudePlugin, fileIdentity, localPluginPath, marketplaceManifest, pinnedPlugin, pluginAgentLabel, pluginCheckout, pluginManifest, pluginRecipe, validPluginCandidate, validPluginName } from './plugin.mjs';
-import { createService, listeningTcpPorts, validSecretKeys, validServiceArgs, validServicePort } from './service.mjs';
+import { createService, listeningTcpPorts, validExistingUnit, validSecretKeys, validServiceArgs, validServicePort } from './service.mjs';
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { constants, createReadStream } from 'node:fs';
@@ -68,7 +68,7 @@ const runCommand = async (file, args, options) => {
   }
 };
 
-export function createInstaller({ directory, home = homedir(), run = runCommand, fetchRemote = globalThis.fetch, now = Date.now, searchPath = process.env.PATH ?? '', env = process.env, nixRoots = ['/nix/store'], loadInstallations = async () => [], readMachine } = {}) {
+export function createInstaller({ directory, home = homedir(), run = runCommand, fetchRemote = globalThis.fetch, now = Date.now, searchPath = process.env.PATH ?? '', env = process.env, nixRoots = ['/nix/store'], loadInstallations = async () => [], readMachine, getGithubToken } = {}) {
   home = path.resolve(home);
   directory = path.resolve(directory ?? process.env.DOTCODE_HOME ?? path.join(home, '.dotcode'));
   const contains = (root, target) => target === root || target.startsWith(root + path.sep);
@@ -132,7 +132,12 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
       if (!kind || !kind.validReceipt(receipt, value, ids) || !validVersionHistory(receipt, kind, value)) throw new Error('Invalid stored Receipt. File unchanged.');
       ids.add(receipt.id);
     }
+    const unitPaths = new Set();
     for (const receipt of value.receipts.filter(item => item.kind === 'service')) {
+      const target = receipt.activations.unit.path;
+      if (unitPaths.has(target)) throw new Error('Duplicate service Receipt. File unchanged.');
+      unitPaths.add(target);
+      if (receipt.recipe.backend === 'systemd-existing') continue;
       const cli = value.receipts.find(item => item.kind === 'cli' && item.id === receipt.recipe.cliId);
       if (!cli || !isDeepStrictEqual(receipt, serviceReceipt(cli, receipt.recipe, receipt.installedAt))) {
         throw new Error('Invalid stored service Receipt. File unchanged.');
@@ -181,7 +186,8 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
       const kind = kinds.get(receipt.kind);
       if (receipt.kind === 'service') {
         const status = await service.status(receipt, false);
-        return { ...receipt, service: status, activations: { unit: { path: receipt.activations.unit.path, enabled: Boolean(status.enabled) } },
+        const { fingerprint: _fingerprint, ...recipe } = receipt.recipe;
+        return { ...receipt, recipe, service: status, activations: { unit: { path: receipt.activations.unit.path, enabled: Boolean(status.enabled) } },
           status: status.error ? 'conflict' : status.enabled ? 'enabled' : 'disabled', error: status.error };
       }
       // A Receipt records history; lstat establishes current Activation ownership.
@@ -230,6 +236,13 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     if (!item?.installed || typeof item.githubUrl !== 'string') return false;
     const location = installationPath(item);
     const target = path.isAbsolute(location) ? path.resolve(location) : location;
+    if (path.isAbsolute(target)) {
+      const present = await stat(target).catch(error => {
+        if (['ENOENT', 'ENOTDIR'].includes(error.code)) return null;
+        throw error;
+      });
+      if (!present) return false;
+    }
     if (path.isAbsolute(target) && (fromNix(target) || fromNix(await resolved(target)))) {
       // The old DotCode workspace had its own Nix profiles, but did not create Receipts.
       const workspace = await resolved(path.join(directory, 'workspace'));
@@ -409,12 +422,16 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     return planStatus(id);
   }
 
-  async function plan(body, detection, origin = 'ui', pinDetection = false, signal, scopedGithubUrl) {
+  async function plan(body, detection, origin = 'ui', pinDetection = false, signal) {
     signal?.throwIfAborted();
-    if (!body || !['install', 'enable', 'disable', 'uninstall', 'repair', ...versionActions, ...serviceActions, 'delete-model'].includes(body.action)) throw new InstallerError('INVALID_INPUT', 'Invalid installer action.');
+    if (!body || !['install', 'enable', 'disable', 'uninstall', 'repair', ...versionActions, ...serviceActions, 'delete-model', 'adopt-service', 'unregister-service'].includes(body.action)) throw new InstallerError('INVALID_INPUT', 'Invalid installer action.');
     const { action, githubUrl, subpath, subpaths, recipe, ref, agent } = body;
     if (action === 'delete-model') return planDeleteModel(body, origin);
+    if (action === 'adopt-service') return planAdoption(body, origin, signal);
     const installing = action === 'install';
+    if (body.sideBySide !== undefined && (typeof body.sideBySide !== 'boolean' || !installing || !['mise', 'nix'].includes(recipe?.backend))) {
+      throw new InstallerError('INVALID_INPUT', 'Side-by-side mode requires a CLI install Recipe.');
+    }
     let selections = [body];
     if (origin === 'mcp' && installing) {
       const paths = subpaths ?? (subpath === undefined ? [] : [subpath]);
@@ -442,16 +459,20 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
       signal?.throwIfAborted();
       let receipt, kind, activationKey, current;
       if (action === 'create-service' || !installing && action !== 'repair' && saved.receipts.some(item => item.id === body.componentId && item.kind === 'service')) {
-        entries.push(await planService(body, saved.receipts, scopedGithubUrl, origin));
+        entries.push(await planService(body, saved.receipts, origin));
         continue;
       }
-      if (serviceActions.includes(action) || origin === 'mcp' && !installing && action !== 'repair') throw new InstallerError('INVALID_INPUT', 'Choose a service or a CLI to run as a service.');
+      if (action === 'unregister-service' || serviceActions.includes(action) || origin === 'mcp' && !installing && action !== 'repair') throw new InstallerError('INVALID_INPUT', 'Choose a service or a CLI to run as a service.');
       if (installing) {
         const value = source(selection);
         kind = kinds.get(isSubagentRecipe(selection.recipe) ? 'subagent' : installKinds.get(selection.recipe ? selection.recipe.backend : 'files'));
         if (!kind) throw new InstallerError('INVALID_INPUT', 'Unsupported Backend.');
         if (pinDetection && value.ref !== 'HEAD') throw new InstallerError('INVALID_INPUT', 'Use the selected Card’s detected commit.');
         receipt = await kind.planInstall({ value, recipe: selection.recipe, agent: selection.agent, detection, receipts: saved.receipts, pinDetection, signal });
+        if (body.sideBySide === true && receipt.kind === 'cli') {
+          receipt.sideBySide = true;
+          receipt.activations.cli.path = sideBySidePath(receipt);
+        }
         for (const { path: target } of Object.values(receipt.activations)) {
           if (targets.has(target)) throw new InstallerError('CONFLICT', `Selected Components share an Activation path: ${target}`);
           targets.add(target);
@@ -460,12 +481,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
       } else {
         receipt = saved.receipts.find(receipt => receipt.id === body.componentId);
         if (!receipt) throw new InstallerError('INVALID_INPUT', 'Choose an installed Component.');
-        if (action === 'repair') {
-          if (receipt.kind !== 'desktop-app') throw new InstallerError('INVALID_INPUT', 'Choose an installed AppImage desktop app.');
-          if (scopedGithubUrl && githubKey(receipt.recipe.source.githubUrl) !== githubKey(scopedGithubUrl)) {
-            throw new InstallerError('INVALID_INPUT', 'Choose a Component from the selected Card.');
-          }
-        }
+        if (action === 'repair' && receipt.kind !== 'desktop-app') throw new InstallerError('INVALID_INPUT', 'Choose an installed AppImage desktop app.');
         kind = kinds.get(receipt.kind);
         checkCliDependents(receipt, saved.receipts, action);
         if (action === 'enable' || action === 'disable' || action === 'repair') {
@@ -473,7 +489,6 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
           if (!activationKey) throw new InstallerError('INVALID_INPUT', 'Choose an agent.');
         }
         current = await activations(receipt, kind);
-        if (action === 'repair' && current.launcher.enabled) throw new InstallerError('INVALID_INPUT', 'The launcher is already present.');
         await checkStore(receipt, kind);
       }
       const versionPlan = versionActions.includes(action) ? await planVersion(receipt, kind, action, signal) : undefined;
@@ -482,21 +497,61 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     signal?.throwIfAborted();
     const components = entries.map(({ receipt, candidate, autostart, updated }) => ({ componentId: receipt.id, version: candidate?.version ?? receipt.version,
       ...(receipt.recipe.variant && { variant: { name: receipt.recipe.variant, asset: receipt.recipe.source.asset } }),
-      description: receipt.kind === 'service' ? describeService(action, receipt, autostart, updated)
-        : action === 'repair' ? `Restore the menu launcher for ${receipt.name} ${receipt.version} at ${receipt.activations.launcher.path}. Reuse the installed AppImage without downloading it.`
+      description: installing && receipt.sideBySide ? `${describeInstall(receipt)} Use the separate launcher at ${receipt.activations.cli.path}. The existing CLI, PATH order and running services stay unchanged.`
+        : receipt.kind === 'service' ? describeService(action, receipt, autostart, updated)
+        : action === 'repair' ? `Rebuild the menu launcher for ${receipt.name} ${receipt.version} at ${receipt.activations.launcher.path}. Reuse the installed AppImage without downloading it.`
           : installing && (receipt.recipe.variant || origin === 'mcp' || ['desktop-app', 'mcp', 'subagent', 'plugin'].includes(receipt.kind)) ? describeInstall(receipt) : `${action} ${receipt.name}` }));
-    const id = randomUUID();
-    const proposal = { id, link: `/#plan-${id}`, source: origin, status: 'pending', action,
+    return recordPlan(origin, { action,
       ...(components.length === 1 ? components[0] : { components, description: components.map(component => component.description).join(' ') }),
       ...(entries[0].candidate && { componentName: entries[0].receipt.name, currentVersion: entries[0].receipt.version }),
       ...(entries[0].removedFiles && { removedFiles: entries[0].removedFiles }),
       ...(entries[0].dataFile && { dataPaths: [entries[0].dataFile.path] }),
-      expiresAt: now() + planLifetime[origin] };
+    }, { entries, raw: saved.raw });
+  }
+
+  function planLibraryAdd(card, saveCard) {
+    return recordPlan('mcp', { action: 'add-to-library',
+      description: `Add ${card.repo} (${card.githubUrl}) to the Library. No software will be installed or changed.`,
+    }, { saveCard: () => saveCard(card) });
+  }
+
+  async function planTerminal(command, cwd = home, signal) {
+    if (typeof command !== 'string' || !command.trim() || command.length > 8192 || /[\x00-\x08\x0b-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/u.test(command) ||
+        typeof cwd !== 'string' || !path.isAbsolute(cwd) || !validServiceArgs([cwd])) {
+      throw new InstallerError('INVALID_INPUT', 'Supply a command of up to 8,192 characters and an absolute working directory.');
+    }
+    const target = await realpath(cwd);
+    const root = await realpath(home);
+    const identity = await stat(target);
+    if (!contains(root, target) || !identity.isDirectory() || !validServiceArgs([target])) throw new InstallerError('INVALID_INPUT', 'Choose a working directory inside your home directory.');
+    signal?.throwIfAborted();
+    return recordPlan('mcp', { action: 'terminal', command, cwd: target,
+      description: 'Run this shell command as your local account. It is not sandboxed and can change files, services, or contact the network.' }, { terminal: { dev: identity.dev, ino: identity.ino } });
+  }
+
+  async function runTerminal({ public: { command, cwd }, terminal: { dev, ino } }) {
+    const identity = await stat(cwd).catch(() => null);
+    if (identity?.dev !== dev || identity.ino !== ino || await realpath(cwd) !== cwd) throw new InstallerError('CONFLICT', 'The working directory changed. Create a new Plan.');
+    const terminalEnv = Object.fromEntries(['PATH', 'USER', 'LOGNAME', 'LANG', 'LC_ALL', 'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'XDG_STATE_HOME']
+      .filter(key => env[key] !== undefined).map(key => [key, env[key]]));
+    const output = ({ stdout = '', stderr = '' }) => ({ stdout: String(stdout).slice(-8000), stderr: String(stderr).slice(-8000) });
+    try {
+      const result = await run('/bin/sh', ['-c', `exec </dev/null\n${command}`], { cwd, env: { ...terminalEnv, HOME: home }, timeout: 120_000, maxBuffer: 256 * 1024 });
+      return { ok: true, ...output(result) };
+    } catch (error) {
+      // Show output locally. Never forward shell errors or output to the model through plan_status.
+      return { ok: false, ...output(error), message: typeof error.code === 'number' ? `Command exited with status ${error.code}.` : 'Command did not complete. It may have timed out or exceeded the output limit.' };
+    }
+  }
+
+  function recordPlan(origin, details, record) {
+    const id = randomUUID();
+    const proposal = { id, link: `/#plan-${id}`, source: origin, status: 'pending', ...details, expiresAt: now() + planLifetime[origin] };
     // ponytail: keep recent statuses in memory; add persistence only if Plans must survive restarts.
     for (const [key, record] of plans) {
       if (record.public.status !== 'running' && record.public.expiresAt + planLifetime.mcp < now()) plans.delete(key);
     }
-    plans.set(id, { public: proposal, entries, raw: saved.raw });
+    plans.set(id, { public: proposal, ...record });
     return planStatus(id);
   }
 
@@ -520,16 +575,16 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     if (receipt.recipe.backend === 'mise') {
       const { requirements } = receipt.recipe;
       const launcher = receipt.runtime ? ' Use nix-alien via Nix if the installed executable needs a loader the host does not provide.' : '';
-      return `Install ${receipt.name} ${receipt.version}${receipt.prerelease ? ' (prerelease)' : ''} via mise (${type}:${packageName}) from ${githubUrl}${variant ? ` (${variant})` : ''}${requirements.length ? ` (${requirements.join(', ')} via Nix)` : ''}.${launcher}`;
+      return `Install ${receipt.name} ${receipt.version}${receipt.prerelease ? ' (prerelease)' : ''} via DotCode’s separate mise (${type}:${packageName}) from ${githubUrl}${variant ? ` (${variant})` : ''}${requirements.length ? ` (${requirements.join(', ')} via Nix)` : ''}.${launcher}`;
     }
     if (receipt.kind === 'cli') return `Install CLI ${receipt.name} from ${type === 'flake' ? `the ${githubUrl} flake` : `nixpkgs#${attribute}`} as ${receipt.activations.cli.path}.`;
     return `Install ${receipt.name} from ${githubUrl} (${subpath || 'repository root'}) for Codex and Claude.`;
   }
 
   async function checkInstall(receipt, kind, receipts) {
-    await checkUnmanagedInstall(receipt.recipe.source, receipt.kind, receipts, receipt.id);
+    if (!receipt.sideBySide) await checkUnmanagedInstall(receipt.recipe.source, receipt.kind, receipts, receipt.id);
     const current = await activations(receipt, kind, receipts);
-    if (receipt.kind === 'cli') await checkCliShadow(receipt, receipts);
+    if (receipt.kind === 'cli' && !receipt.sideBySide) await checkCliShadow(receipt, receipts);
     await checkStore(receipt, kind, true);
     return current;
   }
@@ -573,8 +628,8 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     approved.public.status = 'running';
     executing = true;
     try {
-      const result = await applyPlan(approved, removeData);
-      approved.public.status = 'done';
+      const result = await (approved.terminal ? runTerminal(approved) : approved.saveCard ? approved.saveCard() : applyPlan(approved, removeData));
+      approved.public.status = result.ok === false ? 'failed' : 'done';
       return result;
     } catch (error) {
       approved.public.status = 'failed';
@@ -587,15 +642,32 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     const saved = await state();
     if (saved.raw !== approved.raw) throw new InstallerError('CONFLICT', 'Receipts changed. Create a new plan.');
     if (action === 'delete-model') return deleteModel(entries[0], saved.receipts);
-    if (entries[0].receipt.kind === 'service') return applyService(entries[0], action, saved.receipts, removeData);
+    const { receipt } = entries[0];
+    if (action === 'adopt-service') {
+      if ((await service.inspect(receipt)).state !== 'active') fail('CONFLICT', 'The service is no longer running. Review its current state first.');
+      await save([...saved.receipts, receipt]);
+      return { ok: true };
+    }
+    if (action === 'unregister-service') {
+      await save(saved.receipts.filter(item => item.id !== receipt.id));
+      return { ok: true };
+    }
+    if (receipt.kind === 'service') return applyService(entries[0], action, saved.receipts, removeData);
     for (const { receipt, current } of entries) {
       const kind = kinds.get(receipt.kind);
       const latest = action === 'install' ? await checkInstall(receipt, kind, saved.receipts) : await activations(receipt, kind);
       if (!isDeepStrictEqual(latest, current)) throw new InstallerError('CONFLICT', 'Activations changed. Create a new plan.');
     }
-    if (action === 'install') await installComponents(entries, saved);
-    else if (action === 'update' || action === 'rollback') return changeVersion(entries[0], saved);
-    else await manageComponent(entries[0], action, saved);
+    if (action === 'install') {
+      await installComponents(entries, saved);
+      return { ok: true, installed: entries.map(({ receipt }) => {
+        const { name, version, kind, recipe, activations } = receipt;
+        const cli = kind === 'cli' ? { backend: recipe.backend, path: activations.cli.path } : undefined;
+        return { name, version, ...(cli && { cli }) };
+      }) };
+    }
+    if (action === 'update' || action === 'rollback') return changeVersion(entries[0], saved);
+    await manageComponent(entries[0], action, saved);
     return { ok: true };
   }
 
@@ -629,7 +701,10 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     if (receipt.kind === 'plugin') {
       if (retained) await verifyVersion(candidate, kind);
       else await activations(candidate, kind, []);
-    } else if (!retained) candidate.activations = receipt.activations;
+    } else if (!retained) {
+      candidate.activations = receipt.activations;
+      if (receipt.sideBySide) candidate.sideBySide = true;
+    }
     await checkStore(candidate, kind, !retained);
     if (!skillSource) return { candidate };
     const prefix = selected.subpath ? `${selected.subpath}/` : '';
@@ -708,6 +783,16 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     }
   }
 
+  async function replaceActivation(from, to, kind, target) {
+    const temporary = `${target}.dotcode-${randomUUID()}`;
+    await createActivation(to, kind, temporary);
+    try {
+      const info = await optionalStat(target);
+      if (!info || !await kind.ownsActivation(from, target, info)) conflict(target);
+      await rename(temporary, target);
+    } finally { await rm(temporary, { force: true }); }
+  }
+
   async function switchVersion(receipt, candidate, kind, current, saved, removedFiles) {
     const currentStore = await checkStore(receipt, kind);
     await checkStore(candidate, kind);
@@ -721,18 +806,9 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
       throw new InstallerError('FILES_CHANGED', 'The list of files to remove changed. Review a new Plan before continuing.');
     }
     const switched = [];
-    const replaceActivation = async (from, to, target) => {
-      const temporary = `${target}.dotcode-${randomUUID()}`;
-      await createActivation(to, kind, temporary);
-      try {
-        const info = await optionalStat(target);
-        if (!info || !await kind.ownsActivation(from, target, info)) conflict(target);
-        await rename(temporary, target);
-      } finally { await rm(temporary, { force: true }); }
-    };
     try {
       for (const { path: target, enabled } of Object.values(current)) if (enabled) {
-        await replaceActivation(receipt, candidate, target);
+        await replaceActivation(receipt, candidate, kind, target);
         switched.push(target);
       }
       await save(saved.receipts.map(item => {
@@ -744,7 +820,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
       }));
     } catch (error) {
       for (const target of switched.reverse()) {
-        try { await replaceActivation(candidate, receipt, target); }
+        try { await replaceActivation(candidate, receipt, kind, target); }
         catch (recovery) {
           throw new InstallerError('RECOVERY_FAILED', `Could not restore Activation at ${target}: ${recovery.message}. Both Store versions were kept.`);
         }
@@ -915,6 +991,10 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
       return;
     }
     const target = current[activationKey].path;
+    if (action === 'repair' && current[activationKey].enabled) {
+      await replaceActivation(receipt, receipt, kind, target);
+      return;
+    }
     const enabled = action === 'enable' || action === 'repair';
     if (enabled === current[activationKey].enabled) return;
     if (enabled) await createActivation(receipt, kind, target, current);
@@ -1229,6 +1309,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     }
   }
   const cliDirectory = () => path.join(home, onPath(path.join(home, '.local/bin')) ? '.local/bin' : '.dotcode/bin');
+  const sideBySidePath = receipt => path.join(directory, 'bin', receipt.id, receipt.name);
   const shellQuote = value => "'" + value.replaceAll("'", "'\\''") + "'";
   const requirementsDir = receipt => path.join(receipt.storePath, 'requirements');
   const binaryPath = receipt => path.join(receipt.storePath, 'bin', receipt.name);
@@ -1259,7 +1340,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     `p: assert (p.type or null) == "derivation"; { ${nixCliFields} outputPath = (p.bin or p).outPath; }`,
     ...(flake ? ['--no-accept-flake-config', '--no-write-lock-file', '--option', 'pure-eval', 'true', '--option', 'allow-import-from-derivation', 'false'] : []),
   ], signal);
-  const github = createGithub({ fetchRemote, run, now, env, readMachine, probeFlakeCli: async (repo, commit, signal) => {
+  const github = createGithub({ fetchRemote, now, getGithubToken, readMachine, probeFlakeCli: async (repo, commit, signal) => {
     const reference = `github:${repo}/${commit}`;
     let metadata;
     try { metadata = await nixPackage(`${reference}#`, true, signal); }
@@ -1286,7 +1367,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     const value = source(body);
     if (cardDetection) requirePinnedDetection(cardDetection);
     const commit = cardDetection?.commit;
-    const { detection: { badges, commit: version, error, subagents = [], plugins = [] }, recipes, mcpExecutables, appImages, warnings,
+    const { detection: { badges, commit: version, error, skillPaths, subagents = [], plugins = [] }, recipes, mcpExecutables, appImages, warnings,
       releaseCandidates, excludedAssets, machine } = await github.detect(value.githubUrl, {
       ref: commit ?? value.ref,
       // Inspect the pinned tree and release, not a newer HEAD or a different latest release.
@@ -1318,7 +1399,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
       const evidence = releaseEvidence(recipe);
       candidates.push({ kind: 'desktop-app', recipe, ...evidence, reason: `${evidence.reason} Launch with appimage-run on NixOS.${recipe.source.digest ? '' : ' No source digest.'}` });
     }
-    const result = { candidates, version, warnings, ...(machine && { machine, excludedAssets }) };
+    const result = { candidates, version, warnings, ...(skillPaths.length && { skillPaths }), ...(machine && { machine, excludedAssets }) };
     if (!error && referenceBadge(badges)) return result;
     const candidate = (type, attribute, reason) => ({ kind: 'cli', recipe: { backend: 'nix', source: { ...value, type, attribute } }, reason });
     // ponytail: flake detection offers the default package; enumerate variants when selection is supported.
@@ -1614,8 +1695,10 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     activationKeys: ['cli'],
     activationKey: () => 'cli',
     validReceipt(receipt, value, ids) {
-      return [path.join(home, '.local/bin', receipt.name), path.join(home, '.dotcode/bin', receipt.name)].includes(receipt.activations?.cli?.path)
-        && cliBackends.get(receipt.recipe.backend)?.validReceipt(receipt, value, ids);
+      if (!cliBackends.get(receipt.recipe.backend)?.validReceipt(receipt, value, ids)) return false;
+      const target = receipt.activations?.cli?.path;
+      return receipt.sideBySide === true ? target === sideBySidePath(receipt) : receipt.sideBySide === undefined &&
+        [path.join(home, '.local/bin', receipt.name), path.join(home, '.dotcode/bin', receipt.name)].includes(target);
     },
     planInstall: input => cliBackends.get(input.recipe.backend).planInstall(input),
     installStore: receipt => cliBackends.get(receipt.recipe.backend).installStore(receipt),
@@ -1623,7 +1706,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     removeStore: (target, receipt) => cliBackends.get(receipt.recipe.backend).removeStore(target),
     createActivation: (receipt, target) => writeFile(target, wrapper(receipt), { flag: 'wx', mode: 0o755 }),
     ownsActivation: async (receipt, target, info) => info.isFile() && await readFile(target, 'utf8') === wrapper(receipt),
-    snapshotFields: receipt => ({ needsPath: !onPath(path.dirname(receipt.activations.cli.path)) }),
+    snapshotFields: receipt => ({ needsPath: !receipt.sideBySide && !onPath(path.dirname(receipt.activations.cli.path)) }),
   };
 
   const appImageId = value => componentId(value, 'desktop-app\nappimage');
@@ -1635,7 +1718,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
   const runtimePath = receipt => path.join(appImageRequirement(receipt), 'bin/appimage-run');
   async function removeAppImageStore(target) {
     const requirements = path.join(target, 'requirements');
-    for (const file of [path.join(requirements, 'appimage-run'), path.join(target, 'app.AppImage'), path.join(target, '.dotcode')]) {
+    for (const file of [path.join(requirements, 'appimage-run'), path.join(target, 'app.AppImage'), path.join(target, 'icon.png'), path.join(target, '.dotcode')]) {
       await checkParents(file);
       await unlink(file).catch(error => { if (error.code !== 'ENOENT') throw error; });
     }
@@ -1644,7 +1727,30 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
   }
   // Desktop Entry escaping applies to the whole Exec value, before Exec argument parsing.
   const desktopArg = value => '"' + value.replace(/[\\`"$]/g, '\\$&').replaceAll('\\', '\\\\').replaceAll('%', '%%') + '"';
-  const launcher = receipt => `[Desktop Entry]\nType=Application\nName=${receipt.name}\nExec=${desktopArg(runtimePath(receipt))} ${desktopArg(imagePath(receipt))}\nX-DotCode-Component=${receipt.id}\n`;
+  const appImageIcon = receipt => path.join(receipt.storePath, 'icon.png');
+  const launcher = (receipt, icon = false) => `[Desktop Entry]\nType=Application\nName=${receipt.name}\nExec=${desktopArg(runtimePath(receipt))} ${desktopArg(imagePath(receipt))}\n${icon ? `Icon=${appImageIcon(receipt).replaceAll('\\', '\\\\')}\n` : ''}X-DotCode-Component=${receipt.id}\n`;
+
+  async function prepareAppImageIcon(receipt) {
+    const icon = appImageIcon(receipt);
+    if (await optionalStat(icon)) return;
+    // ponytail: extract only the standard PNG .DirIcon from ELF64 Type 2 AppImages.
+    const tool = await executable('unsquashfs');
+    if (!tool) return;
+    const file = await open(imagePath(receipt), constants.O_RDONLY | constants.O_NOFOLLOW);
+    const header = Buffer.alloc(64);
+    let offset;
+    try {
+      if ((await file.read(header, 0, header.length, 0)).bytesRead !== header.length ||
+          header.readUInt32BE(0) !== 0x7f454c46 || header[4] !== 2 || header[5] !== 1 ||
+          !header.subarray(8, 11).equals(Buffer.from('414902', 'hex'))) return;
+      offset = Number(header.readBigUInt64LE(40)) + header.readUInt16LE(58) * header.readUInt16LE(60);
+      if (!Number.isSafeInteger(offset) || offset < header.length || offset >= (await file.stat()).size) return;
+    } finally { await file.close(); }
+    const { stdout } = await run(tool, ['-processors', '1', '-offset', String(offset), '-cat', imagePath(receipt), '.DirIcon'], {
+      encoding: 'buffer', timeout: 5000, maxBuffer: 2 * 1024 * 1024,
+    }).catch(() => ({}));
+    if (stdout?.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'))) await writeFile(icon, stdout, { flag: 'wx', mode: 0o644 });
+  }
 
   async function downloadAppImage(recipe, target) {
     const signal = AbortSignal.timeout(10 * 60_000);
@@ -1760,13 +1866,22 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
       if (!await ownsMarkedStore(receipt, target, info)) return false;
       const requirements = path.join(target, 'requirements');
       const link = path.join(requirements, 'appimage-run');
-      return (await readdir(target)).length === 3 && (await optionalStat(path.join(target, 'app.AppImage')))?.isFile()
+      const icon = await optionalStat(path.join(target, 'icon.png'));
+      return (!icon || icon.isFile()) && (await readdir(target)).length === (icon ? 4 : 3)
+        && (await optionalStat(path.join(target, 'app.AppImage')))?.isFile()
         && (await optionalStat(requirements))?.isDirectory() && (await readdir(requirements)).length === 1
         && (await optionalStat(link))?.isSymbolicLink() && fromNix(await resolved(link));
     },
     removeStore: removeAppImageStore,
-    createActivation: (receipt, target) => writeFile(target, launcher(receipt), { flag: 'wx', mode: 0o644 }),
-    ownsActivation: async (receipt, target, info) => info.isFile() && await readFile(target, 'utf8') === launcher(receipt),
+    async createActivation(receipt, target) {
+      await prepareAppImageIcon(receipt);
+      await writeFile(target, launcher(receipt, (await optionalStat(appImageIcon(receipt)))?.isFile()), { flag: 'wx', mode: 0o644 });
+    },
+    async ownsActivation(receipt, target, info) {
+      if (!info.isFile()) return false;
+      const entry = await readFile(target, 'utf8');
+      return entry === launcher(receipt) || entry === launcher(receipt, true);
+    },
   };
 
   const mcpId = (recipe, agent) => componentId(recipe.source, `mcp\n${agent}\n${recipe.source.type}\n${recipe.source.package}\n${recipe.binary}`);
@@ -1942,16 +2057,40 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
       activations: { unit: { path: service.unitPath(cli) } } };
   }
 
+  function adoptedReceipt(unit, githubUrl, fingerprint, installedAt = new Date(now()).toISOString()) {
+    const value = source({ githubUrl });
+    return { id: componentId({ githubUrl: '' }, `existing-service\n${unit}`), kind: 'service', name: unit, version: '1', installedAt,
+      recipe: { backend: 'systemd-existing', source: value, fingerprint }, activations: { unit: { path: service.existingPath(unit) } } };
+  }
+
+  async function planAdoption({ unit, githubUrl }, origin, signal) {
+    const saved = await state();
+    const { state: activeState, fingerprint } = await service.existingStatus(unit);
+    if (activeState !== 'active' || !fingerprint) fail('CONFLICT', 'Choose an active user service with an unchanged, user-owned unit and no drop-ins.');
+    const receipt = adoptedReceipt(unit, githubUrl, fingerprint);
+    if (saved.receipts.some(item => item.kind === 'service' && item.name === unit)) fail('CONFLICT', 'This unit is already registered in DotCode.');
+    signal?.throwIfAborted();
+    return recordPlan(origin, { action: 'adopt-service', componentId: receipt.id,
+      description: `Register the running ${unit} under ${receipt.recipe.source.githubUrl}. Keep the current process, unit file, arguments and environment unchanged. DotCode can start or stop the unit after registration.`,
+    }, { entries: [{ receipt }], raw: saved.raw });
+  }
+
   async function checkServiceCli(receipt, receipts) {
     const dependency = receipts.find(item => item.id === receipt.recipe.cliId);
     await checkStore(dependency, cli);
     if (!(await activations(dependency, cli)).cli.enabled) fail('CONFLICT', `Enable CLI ${dependency.name} before using its service.`);
   }
 
-  async function planService({ action, componentId, args, port, autostart, secretKeys, modelPath }, receipts, scopedGithubUrl, origin) {
+  async function planService({ action, componentId, args, port, autostart, secretKeys, modelPath }, receipts, origin) {
     let receipt = receipts.find(item => item.id === componentId);
-    if (scopedGithubUrl && (!receipt || githubKey(receipt.recipe.source.githubUrl) !== githubKey(scopedGithubUrl))) {
-      fail('INVALID_INPUT', 'Choose a Component from the selected Card.');
+    const existing = receipt?.recipe.backend === 'systemd-existing';
+    if (action === 'unregister-service') {
+      if (!existing) fail('INVALID_INPUT', 'Choose an adopted service.');
+      return { receipt };
+    }
+    if (existing) {
+      if (!['start', 'stop'].includes(action)) fail('INVALID_INPUT', 'DotCode can only start, stop or unregister an adopted service.');
+      return { receipt, current: await service.inspect(receipt) };
     }
     const creating = action === 'create-service';
     if (creating) {
@@ -1993,6 +2132,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     if (action === 'create-service') return `Create ${receipt.name} with login autostart. Command: ${JSON.stringify(receipt.command)}.${receipt.recipe.port ? ` Declared TCP port: ${receipt.recipe.port}.` : ''}`;
     if (action === 'autostart') return `Turn login autostart ${autostart ? 'on' : 'off'} for ${receipt.name}.`;
     if (action === 'uninstall') return `Stop and remove ${receipt.name}. Keep its CLI installed and preserve data by default.`;
+    if (action === 'unregister-service') return `Unregister ${receipt.name} from DotCode. Leave its unit and runtime state unchanged.`;
     if (action === 'enable') return `Create the unit for ${receipt.name} with login autostart.`;
     if (action === 'disable') return `Stop ${receipt.name} and remove its unit and login autostart.`;
     return `${action === 'start' ? 'Start' : 'Stop'} ${receipt.name}.`;
@@ -2002,6 +2142,13 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     const creating = action === 'create-service';
     const latest = await service.inspect(receipt, creating);
     if (latest.enabled !== current.enabled || latest.autostart !== current.autostart) fail('CONFLICT', 'Service Activation changed. Create a new plan.');
+    if (receipt.recipe.backend === 'systemd-existing') {
+      if (latest.state !== current.state) fail('CONFLICT', 'Service state changed. Create a new plan.');
+      if (action === 'start') await service.start(receipt);
+      else if (action === 'stop') await service.stop(receipt);
+      else fail('INVALID_INPUT', 'Unsupported action for an adopted service.');
+      return { ok: true };
+    }
     if (creating || ['enable', 'start', 'autostart'].includes(action)) await checkServiceCli(receipt, receipts);
     if (action === 'attach-model') {
       if (latest.state !== current.state) fail('CONFLICT', 'Service state changed. Create a new plan.');
@@ -2050,9 +2197,9 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     return { ok: true };
   }
 
-  async function serviceStatus(id, { logs = false, githubUrl } = {}) {
+  async function serviceStatus(id, { logs = false } = {}) {
     const { receipts } = await state();
-    const matches = receipts.filter(item => item.kind === 'service' && (!githubUrl || githubKey(item.recipe.source.githubUrl) === githubKey(githubUrl)));
+    const matches = receipts.filter(item => item.kind === 'service');
     if (id === undefined) return { services: await Promise.all(matches.map(item => service.status(item, false))) };
     const receipt = matches.find(item => item.id === id);
     if (!receipt) fail('NOT_FOUND', 'Installed service not found.');
@@ -2062,6 +2209,11 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
   const kinds = new Map([['skill', skill], ['subagent', subagent], ['plugin', plugin], ['cli', cli], ['desktop-app', appImage], ['mcp', mcp], ['service', {
     activationKeys: ['unit'], ownsActivation: service.ownsActivation,
     validReceipt(receipt, _value, ids) {
+      if (receipt.recipe.backend === 'systemd-existing') {
+        const { source, fingerprint } = receipt.recipe;
+        return !ids.has(receipt.id) && validExistingUnit(receipt.name) && typeof fingerprint === 'string' && /^[\da-f]{64}$/.test(fingerprint) &&
+          typeof receipt.installedAt === 'string' && isDeepStrictEqual(receipt, adoptedReceipt(receipt.name, source.githubUrl, fingerprint, receipt.installedAt));
+      }
       const { args, port, secretKeys, modelPath, mmprojPath } = receipt.recipe;
       return !ids.has(receipt.id) && validServiceArgs(args) && validServicePort(port) && validSecretKeys(secretKeys) &&
         (modelPath === undefined || validModelPath(modelPath) && !isProjector(path.basename(modelPath))) &&
@@ -2069,12 +2221,16 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
         Array.isArray(receipt.command) && validServiceArgs(receipt.command.slice(0, 1)) && typeof receipt.installedAt === 'string';
     },
   }]]);
-  return { listModels, snapshot, plan, planStatus, listPlans, reject, execute, retryCleanup, serviceStatus, unmanaged, inventory, info: github.info, detect,
+  return { listModels, snapshot, plan, planLibraryAdd, planTerminal, planStatus, listPlans, reject, execute, retryCleanup, serviceStatus, unmanaged, inventory, info: github.info, detect,
+    existingServiceStatus: async unit => {
+      const { state, unitFileState, fingerprint } = await service.existingStatus(unit);
+      return { unit, state, unitFileState, canAdopt: state === 'active' && Boolean(fingerprint) };
+    },
     search: async query => {
       const { results, warning } = await github.search(query);
       return { results: await Promise.all(results.map(card => withNixpkgsCli(card))), warning };
     },
-    inspect: async githubUrl => withNixpkgsCli(await github.inspect(githubUrl)),
+    inspect: async (githubUrl, signal) => withNixpkgsCli(await github.inspect(githubUrl, signal), signal),
     refreshDetection: async (card, { requireFresh = false, force = false, signal } = {}) => {
       if (!force && freshDetection(card.detection)) return withNixpkgsCli(card, signal);
       const { detection, latestReleaseAt } = await github.detect(card.githubUrl, { signal });

@@ -2,8 +2,29 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { InstallerControls, ModelList, UpdateApproval, installationState, mergeInstallerReceipts, executeInstallerAction, type CliReceipt, type SkillReceipt } from '../frontend/src/installer';
+import { InstallerControls, ModelList, Services, UpdateApproval, installationState, mergeInstallerReceipts, executeInstallerAction, modelRuntimeConfig, type CliReceipt, type ServiceReceipt, type SkillReceipt } from '../frontend/src/installer';
+
+test('model runtime summary reads explicit context and offload settings without estimating them', () => {
+  assert.deepEqual(modelRuntimeConfig(['-c', '2048', '--ctx-size=0', '--n-gpu-layers', '-1']), { context: 'From model', offload: 'All layers' });
+  assert.deepEqual(modelRuntimeConfig(['--ctx-size', '--gpu-layers=auto']), { context: 'Runtime default', offload: 'Auto' });
+  assert.deepEqual(modelRuntimeConfig(), { context: 'Runtime default', offload: 'Runtime default' });
+});
 import { INITIAL_ITEMS } from '../frontend/src/data/items';
+
+test('adopted services link from the Library and expose only runtime and registration controls', () => {
+  const item = { ...INITIAL_ITEMS[0], installed: false };
+  const receipt: ServiceReceipt = { id: 'existing-unit', kind: 'service', name: 'example.service', version: '1', status: 'enabled',
+    recipe: { backend: 'systemd-existing', source: { githubUrl: item.githubUrl, subpath: '', ref: 'HEAD' } },
+    activations: { unit: { path: '/home/.config/systemd/user/example.service', enabled: true } }, service: { state: 'active' } };
+  const [card] = mergeInstallerReceipts([item], [receipt]);
+  assert.equal(installationState(card), 'enabled');
+  assert.match(renderToStaticMarkup(<InstallerControls item={card} onChanged={async () => {}} />), /Manage in Services/);
+  const html = renderToStaticMarkup(<Services receipts={[receipt]} loaded onChanged={async () => {}} onAttach={() => {}} />);
+  assert.match(html, /Existing user unit/);
+  assert.match(html, /aria-label="Stop example.service"/);
+  assert.match(html, />Unregister</);
+  assert.doesNotMatch(html, /aria-label="(?:Enable|Remove|Start).*example\.service/);
+});
 
 test('AppImage Receipts show an unverified badge and a menu launcher switch', () => {
   const original = { ...INITIAL_ITEMS[0], installed: false };
@@ -55,7 +76,7 @@ test('a subagent Card exposes only its native switch and offers remaining subage
   const [installed] = mergeInstallerReceipts([{ ...item, detection }], [saved]);
   const html = renderToStaticMarkup(<InstallerControls item={installed} onChanged={async () => {}} onInstall={() => {}} />);
   assert.match(html, /role="switch" aria-label="Enable review for Claude Code" aria-checked="true"/);
-  assert.match(html, />Install subagent<\/button>/);
+  assert.match(html, /role="group" aria-label="Add components">.*aria-label="Install subagent"/);
   assert.doesNotMatch(html, /Codex|Check for updates/);
 });
 
@@ -80,7 +101,7 @@ test('Cards expose all three installation states and independent accessible agen
     assert.match(html, /role="switch" aria-label="Enable review for Claude" aria-checked="false"/);
     assert.match(html, new RegExp(`aria-label="Enable review for Codex" aria-checked="${status === 'enabled'}"`));
     assert.match(html, />Uninstall<\/button>/);
-    assert.doesNotMatch(html, />Install CLI<\/button>/);
+    assert.doesNotMatch(html, /aria-label="Install CLI"/);
     assert.doesNotMatch(html, /Skill directory/);
   }
   assert.equal(mergeInstallerReceipts([item], [])[0].installed, false);
@@ -91,13 +112,13 @@ test('the Card offers version controls and a Pin disables version changes', () =
     item={mergeInstallerReceipts([INITIAL_ITEMS[0]], [saved])[0]} onChanged={async () => {}} onInstall={() => {}} />);
   const previous = { version: 'b'.repeat(40) };
   const html = render({ ...receipt, previous });
-  assert.match(html, /aria-label="Check for updates for review"[^>]*>Check for updates/);
-  assert.match(html, /aria-label="Roll back review to bbbbbbbbbbbb"[^>]*>Rollback/);
-  assert.match(html, /aria-label="Pin review"[^>]*>Pin/);
+  assert.match(html, /aria-label="Check for updates for review"[^>]*>.*Check updates<\/button>/);
+  assert.match(html, /aria-label="Roll back review to bbbbbbbbbbbb"[^>]*>.*Rollback<\/button>/);
+  assert.match(html, /aria-label="Pin review"[^>]*>.*Pin<\/button>/);
   const pinned = render({ ...receipt, previous, pinnedVersion: receipt.version });
   assert.match(pinned, /disabled=""[^>]*aria-label="Check for updates for review"/);
   assert.doesNotMatch(pinned, /disabled=""[^>]*aria-label="Roll back review/);
-  assert.match(pinned, /aria-label="Unpin review"[^>]*>Unpin/);
+  assert.match(pinned, /aria-label="Unpin review"[^>]*>.*Unpin<\/button>/);
 });
 
 test('a Nix CLI Receipt shows its source, version, status and PATH switch, even alongside a skill', () => {
@@ -129,28 +150,28 @@ test('a Nix CLI Receipt shows its source, version, status and PATH switch, even 
   const mixedHtml = renderToStaticMarkup(<InstallerControls item={mixed} onChanged={async () => {}} onInstall={() => {}} />);
   assert.match(mixedHtml, /nixpkgs#hello · bbbbbbbbbbbb · disabled/);
   assert.match(mixedHtml, /aria-label="Enable review for Codex" aria-checked="true"/);
-  assert.doesNotMatch(mixedHtml, />Install(?: CLI| skill)?<\/button>/);
+  assert.doesNotMatch(mixedHtml, />Install<\/button>|aria-label="Install (?:CLI|skill)"/);
 
   const detection = { checkedAt: new Date().toISOString(), commit: 'a'.repeat(40), badges: ['Skill', 'Nix flake'], skillPaths: ['skills/review'] };
   const render = (card: typeof item) => renderToStaticMarkup(<InstallerControls item={card} onChanged={async () => {}} onInstall={() => {}} />);
-  assert.match(render({ ...item, detection }), />Install skill<\/button>/, 'A CLI installed first does not hide the skill');
+  assert.match(render({ ...item, detection }), /aria-label="Install skill"/, 'A CLI installed first does not hide the skill');
   const skillFirst = { ...item, installedComponents: [receipt], detection };
   const skillOnlyBadge = { ...detection, source: 'github-detector' as const, badges: ['Skill'] };
-  assert.doesNotMatch(render({ ...skillFirst, detection: skillOnlyBadge }), />Install CLI<\/button>/);
-  assert.match(render({ ...skillFirst, detection: { ...skillOnlyBadge, nixpkgsCli: true } }), />Install CLI<\/button>/);
-  assert.doesNotMatch(render({ ...skillFirst, detection: { ...skillOnlyBadge, source: undefined, nixpkgsCli: true } }), />Install CLI<\/button>/);
+  assert.doesNotMatch(render({ ...skillFirst, detection: skillOnlyBadge }), /aria-label="Install CLI"/);
+  assert.match(render({ ...skillFirst, detection: { ...skillOnlyBadge, nixpkgsCli: true } }), /aria-label="Install CLI"/);
+  assert.doesNotMatch(render({ ...skillFirst, detection: { ...skillOnlyBadge, source: undefined, nixpkgsCli: true } }), /aria-label="Install CLI"/);
   const appImageOnly = { ...skillOnlyBadge, badges: ['Skill', 'AppImage'] };
-  assert.match(render({ ...skillFirst, detection: appImageOnly }), />Install desktop app<\/button>/);
-  assert.doesNotMatch(render({ ...skillFirst, detection: appImageOnly }), />Install CLI<\/button>/);
+  assert.match(render({ ...skillFirst, detection: appImageOnly }), /aria-label="Install desktop app"/);
+  assert.doesNotMatch(render({ ...skillFirst, detection: appImageOnly }), /aria-label="Install CLI"/);
   for (const badge of ['CLI', 'Nix flake', 'npm CLI']) {
     const legacy = { ...detection, badges: ['Skill', badge] };
-    assert.doesNotMatch(render({ ...skillFirst, detection: legacy }), />Install CLI<\/button>/);
+    assert.doesNotMatch(render({ ...skillFirst, detection: legacy }), /aria-label="Install CLI"/);
     const verified = { ...legacy, source: 'github-detector' as const };
-    assert.match(render({ ...skillFirst, detection: verified }), />Install CLI<\/button>/);
-    assert.doesNotMatch(render({ ...skillFirst, detection: { ...verified, error: 'Detection unavailable' } }), />Install CLI<\/button>/);
+    assert.match(render({ ...skillFirst, detection: verified }), /aria-label="Install CLI"/);
+    assert.doesNotMatch(render({ ...skillFirst, detection: { ...verified, error: 'Detection unavailable' } }), /aria-label="Install CLI"/);
   }
-  assert.doesNotMatch(render({ ...mixed, detection: { ...skillOnlyBadge, nixpkgsCli: true } }), />Install(?: CLI| skill)?<\/button>/, 'Installed Components do not need another Install button');
-  assert.match(render({ ...mixed, detection: { ...detection, skillPaths: ['skills/review', ''] } }), />Install skill<\/button>/, 'A root skill can still be missing');
+  assert.doesNotMatch(render({ ...mixed, detection: { ...skillOnlyBadge, nixpkgsCli: true } }), />Install<\/button>|aria-label="Install (?:CLI|skill)"/, 'Installed Components do not need another Install button');
+  assert.match(render({ ...mixed, detection: { ...detection, skillPaths: ['skills/review', ''] } }), /aria-label="Install skill"/, 'A root skill can still be missing');
 });
 
 test('a mise Receipt shows the exact CLI version and PATH controls', () => {

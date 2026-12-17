@@ -20,4 +20,4 @@ AI does not need to inspect the repository and machine from scratch for every in
 
 - **AI does not write files directly.** Chat calls read-only tools or proposes a Plan through `/mcp` (ADR 0005). The installer executes the approved Plan and updates the Receipt. If the installer does not support the fix, AI explains the limitation instead of writing the files itself.
 - **Adding a repository does not require AI.** Search GitHub directly in the app or paste a URL. The Detector runs on Add and saves the results to the Card. On Install, it runs again if the results are more than 24 hours old.
-- **The GitHub token** comes from `GITHUB_TOKEN`, falling back to `gh auth token`. The token is never written to disk or logs. The app still works without a token, but is limited to 10 searches per minute and 60 requests per hour for other APIs.
+- **The GitHub token** is optional and explicitly set in Settings, never imported from the shell or GitHub CLI. The server keeps it in `DOTCODE_HOME/github-token.json` (`0600`), does not return it to the browser, and sends it only to the GitHub API. Without it, GitHub lookups use anonymous limits.

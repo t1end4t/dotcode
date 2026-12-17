@@ -142,7 +142,6 @@ test('a saved Card lets MCP propose a subagent without installing until approval
   const { item: card, error } = await added.json();
   assert.ok(added.ok, error);
   assert.equal(card.detection.subagents.length, 3);
-  const pairing = (await readFile(path.join(directory, 'assistant-token'), 'utf8')).trim();
   const token = (await readFile(path.join(directory, 'mcp-token'), 'utf8')).trim();
   const call = async (name, args) => {
     const response = await post('/mcp', { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } },
@@ -157,7 +156,7 @@ test('a saved Card lets MCP propose a subagent without installing until approval
   assert.equal(plan.status, 'pending');
   assert.ok(card.detection.badges.includes('Subagent'));
   assert.deepEqual(await installer.snapshot(), { receipts: [] });
-  const approved = await post('/api/installer/approve', { planId: plan.planId }, { authorization: `Bearer ${pairing}` });
+  const approved = await post('/api/installer/approve', { planId: plan.planId });
   assert.ok(approved.ok, await approved.text());
   assert.equal(await readFile(path.join(home, '.claude/agents/reviewer.md'), 'utf8'), claude);
 });

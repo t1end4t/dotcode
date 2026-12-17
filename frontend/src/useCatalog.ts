@@ -78,7 +78,17 @@ export function useCatalog() {
     }
   };
 
+  const removeCard = async (id: string) => {
+    const response = await fetch('/api/catalog/cards', { method: 'DELETE', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id }) });
+    if (response.status !== 204) {
+      await readApiJson(response);
+      throw new Error('DotCode did not confirm removal.');
+    }
+    setItems(previous => previous.filter(item => item.id !== id));
+    void refreshInventory();
+  };
+
   useEffect(() => { void refreshCatalog(); }, []);
 
-  return { items, receipts, unmanaged, inventoryError, inventoryLoaded, catalogLoaded, refreshCatalog, refreshInventory, refreshUnmanaged, checkUpdates };
+  return { items, receipts, unmanaged, inventoryError, inventoryLoaded, catalogLoaded, refreshCatalog, refreshInventory, refreshUnmanaged, checkUpdates, removeCard };
 }
