@@ -40,7 +40,8 @@ export type DesktopAppReceipt = ReceiptFields & {
   recipe: { backend: 'appimage'; version: string; variant?: ReleaseVariant; source: Source & { asset: string; size: number; digest?: string } };
   digest: string;
   unverified: boolean;
-  activations: { launcher: Activation };
+  activations: { launcher: Activation; companion?: Activation };
+  needsPath?: boolean;
 };
 type McpReceipt = ReceiptFields & {
   kind: 'mcp';
@@ -450,6 +451,8 @@ export function InstallerControls({ item, onChanged, onInstall, installDisabled 
           {pinned ? <PinOff size={14} aria-hidden="true" /> : <Pin size={14} aria-hidden="true" />}{pinned ? 'Unpin' : 'Pin'}
         </button>
       </>}
+      {receipt.kind === 'desktop-app' && <button type="button" className="rt-button receipt-quiet" disabled={disabled}
+        aria-label={`Repair integration for ${receipt.name}`} onClick={() => change('repair')}>Repair</button>}
       <button type="button" className="rt-button receipt-quiet receipt-remove" disabled={uninstallDisabled}
         aria-label={`Uninstall ${receipt.name}`} onClick={() => change('uninstall')}><Trash2 size={14} aria-hidden="true" />Uninstall</button>
     </div>;
@@ -491,12 +494,21 @@ export function InstallerControls({ item, onChanged, onInstall, installDisabled 
       const kindLabel = { 'desktop-app': 'AppImage', subagent: 'Subagent', plugin: 'Plugin', mcp: 'MCP' }[receipt.kind];
       const label = receipt.kind === 'desktop-app' ? 'Launcher' : receipt.agent === 'codex' ? 'Codex' : 'Claude Code';
       const context = receipt.kind === 'desktop-app' ? 'in the application menu' : `for ${label}`;
+      const companion = receipt.kind === 'desktop-app' ? receipt.activations.companion : undefined;
+      const binDir = companion?.path.slice(0, companion.path.lastIndexOf('/'));
+      const commandName = companion?.path.split('/').at(-1);
       return <div key={receipt.id} className="receipt-controls">
         <span>{kindLabel} {receipt.name} · {displayVersion(receipt.version)}{variantText} · {receipt.status}</span>
         {receipt.kind === 'desktop-app' && receipt.unverified && <span title="The release did not provide a digest">Unverified</span>}
         <code className="receipt-path">{activation.path}</code>
         {activationSwitch(label, `Enable ${receipt.name} ${context}`, activation, locked || receipt.status === 'conflict',
           () => act({ action: activation.enabled ? 'disable' : 'enable', componentId: receipt.id }))}
+        {companion && <>
+          <code className="receipt-path">{companion.path}</code>
+          {activationSwitch('Companion CLI', `Enable ${commandName} on PATH`, companion, locked || receipt.status === 'conflict',
+            () => act({ action: companion.enabled ? 'disable' : 'enable', componentId: receipt.id, agent: 'companion' }))}
+          {receipt.kind === 'desktop-app' && companion.enabled && receipt.needsPath && <p className="text-xs">Add {binDir} to PATH to run {commandName}.</p>}
+        </>}
         {receiptActions(receipt, locked || receipt.status === 'conflict')}
         {receipt.error && <p role="alert" className="text-xs text-(--ctp-red)">{receipt.error}</p>}
       </div>;
