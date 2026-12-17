@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readlink, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -15,7 +16,19 @@ const otherDownload = `${otherRepo}/releases/download/${version}/${asset}`;
 const cdn = 'https://release-assets.githubusercontent.com/example';
 const digest = 'sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad'; // SHA-256 of abc
 
-async function fixture(t, sourceDigest = digest, payload = 'abc') {
+const orcaUrl = 'https://github.com/stablyai/orca';
+const member = 'resources/bin/orca-ide';
+const icon = Buffer.from('89504e470d0a1a0a', 'hex');
+const sha256 = bytes => 'sha256:' + createHash('sha256').update(bytes).digest('hex');
+
+function type2Image(contents) {
+  const header = Buffer.alloc(64);
+  Buffer.from('7f454c4602010100414902', 'hex').copy(header);
+  header.writeBigUInt64LE(64n, 40);
+  return Buffer.concat([header, Buffer.from(contents)]);
+}
+
+async function fixture(t, sourceDigest = digest, payload = 'abc', { repo = githubUrl } = {}) {
   const root = await mkdtemp(path.join(tmpdir(), 'dotcode-appimage-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const directory = path.join(root, 'data space%');
@@ -41,14 +54,14 @@ async function fixture(t, sourceDigest = digest, payload = 'abc') {
       return { stdout: '' };
     },
     fetchRemote: async (url, options) => {
-      if ([`${githubUrl}/releases/download/${release.tag}/${release.assetName}`, otherDownload, cdn].includes(url)) {
+      if ([`${repo}/releases/download/${release.tag}/${release.assetName}`, otherDownload, cdn].includes(url)) {
         downloads.push(url);
         assert.equal(options.headers?.authorization, undefined);
         return url === cdn ? new Response(payload) : Response.redirect(cdn);
       }
       const { origin, pathname } = new URL(url);
       assert.equal(origin, 'https://api.github.com');
-      if (releaseOnly) assert.equal(pathname, '/repos/example/viewer/releases/latest');
+      if (releaseOnly) assert.equal(pathname, `/repos${new URL(repo).pathname}/releases/latest`);
       if (pathname.includes('/commits/')) return Response.json({ sha: 'a'.repeat(40) });
       if (pathname.includes('/git/trees/')) return Response.json({ tree: [] });
       if (pathname.includes('/releases/')) return Response.json({ tag_name: release.tag, assets: [
@@ -112,10 +125,16 @@ test('AppImage repair adds the bundled icon without redownloading and keeps the 
   const legacy = await readFile(launcher, 'utf8');
   assert.doesNotMatch(legacy, /^Icon=/m);
 
-  const tool = path.join(home, 'unsquashfs');
+  const toolPackage = path.join(options.nixRoots[0], 'squashfs');
+  const tool = path.join(toolPackage, 'bin/unsquashfs');
+  await mkdir(path.dirname(tool), { recursive: true });
   await writeFile(tool, '', { mode: 0o755 });
   const icon = Buffer.from('89504e470d0a1a0a', 'hex');
-  const repaired = createInstaller({ ...options, searchPath: home, run: async (file, args) => {
+  const repaired = createInstaller({ ...options, run: async (file, args) => {
+    if (file === 'nix') {
+      assert.match(args.join(' '), /#squashfsTools\b/);
+      return { stdout: `${toolPackage}\n` };
+    }
     assert.equal(file, tool);
     assert.deepEqual(args, ['-processors', '1', '-offset', '64', '-cat', path.join(receipt.storePath, 'app.AppImage'), '.DirIcon']);
     return { stdout: icon };
@@ -129,6 +148,132 @@ test('AppImage repair adds the bundled icon without redownloading and keeps the 
   await apply('uninstall');
   await assert.rejects(stat(iconPath), { code: 'ENOENT' });
   assert.deepEqual(downloads, [downloadUrl, cdn]);
+});
+
+async function orcaFixture(t, payload, { localBinOnPath = true } = {}) {
+  const base = await fixture(t, sha256(payload), payload, { repo: orcaUrl });
+  const { options, home } = base;
+  const localBin = path.join(home, '.local/bin');
+  const bin = localBinOnPath ? localBin : path.join(home, '.dotcode/bin');
+  const toolPackage = path.join(options.nixRoots[0], 'squashfs');
+  const tool = path.join(toolPackage, 'bin/unsquashfs');
+  await mkdir(path.dirname(tool), { recursive: true });
+  await writeFile(tool, '', { mode: 0o755 });
+  const runtime = path.join(options.nixRoots[0], 'appimage-run/bin/appimage-run');
+  // Model appimage-run's debug entry: prepare APPDIR, run the selected program without CLI args.
+  await writeFile(runtime, `#!/bin/sh
+set -eu
+if [ -z "\${APPIMAGE_DEBUG_EXEC:-}" ]; then exit 1; fi
+export APPDIR="$HOME/fake-appdir"
+mkdir -p "$APPDIR/resources/bin"
+printf '#!/bin/sh\\nprintf "%%s\\\\n" "$@"\\n' > "$APPDIR/${member}"
+chmod +x "$APPDIR/${member}"
+exec "$APPIMAGE_DEBUG_EXEC"
+`);
+  const runNix = options.run;
+  options.run = async (file, args) => {
+    if (file === 'nix' && args[1]?.endsWith('#squashfsTools')) return { stdout: `${toolPackage}\n` };
+    if (file === tool) {
+      if (args.at(-1) === '.DirIcon') return { stdout: icon };
+      assert.equal(args.at(-1), member);
+      const contents = (await readFile(args.at(-2))).toString('utf8', 64);
+      return { stdout: contents.startsWith('cli:') ? `-rwxr-xr-x 0/0 4571 2026-12-16 05:15 squashfs-root/${member}\n` : '' };
+    }
+    return runNix(file, args);
+  };
+  options.searchPath = localBinOnPath ? localBin : '';
+  return { ...base, bin, installer: createInstaller(options) };
+}
+
+test('an AppImage companion command works on PATH and follows repair, update, rollback and uninstall', async t => {
+  const payload = type2Image('cli:first');
+  const { installer, options, publish, downloads, bin, home } = await orcaFixture(t, payload);
+  const { candidates: [{ recipe }] } = await installer.detect({ githubUrl: orcaUrl });
+  await installer.execute((await installer.plan({ action: 'install', githubUrl: orcaUrl, recipe })).id);
+  const current = async () => (await createInstaller(options).snapshot()).receipts[0];
+  const first = await current();
+  const command = path.join(bin, 'orca-ide');
+  const firstTarget = await readlink(command);
+  assert.equal(first.activations.companion.path, command);
+  assert.equal(first.activations.companion.enabled, true);
+  const runCli = (...args) => execFileSync('orca-ide', args, {
+    encoding: 'utf8', env: { ...process.env, HOME: home, PATH: `${bin}:${process.env.PATH}` },
+  });
+  assert.equal(runCli('--version', 'a space', "a'b", '$literal', ''), "--version\na space\na'b\n$literal\n\n");
+  await rm(path.join(home, 'fake-appdir'), { recursive: true });
+  assert.equal(runCli('--version'), '--version\n');
+  const apply = async action => installer.execute((await installer.plan({ action, componentId: first.id })).id);
+  await rm(command);
+  await apply('repair');
+  assert.equal(await readlink(command), firstTarget);
+  assert.equal(downloads.length, 2);
+
+  const next = type2Image('cli:second');
+  publish('v2.0.0', sha256(next), next);
+  await apply('update');
+  assert.notEqual(await readlink(command), firstTarget);
+  assert.equal((await current()).version, 'v2.0.0');
+  await apply('rollback');
+  assert.equal(await readlink(command), firstTarget);
+  assert.equal(runCli('--version'), '--version\n');
+  assert.equal(downloads.length, 4);
+  await apply('uninstall');
+  await assert.rejects(readlink(command), { code: 'ENOENT' });
+  assert.deepEqual((await installer.snapshot()).receipts, []);
+});
+
+test('repair adds a newly supported companion to an existing Receipt without replacing a user command', async t => {
+  const payload = type2Image('cli:legacy');
+  const { installer, options, downloads, bin } = await orcaFixture(t, payload, { localBinOnPath: false });
+  const upgradedRun = options.run;
+  const legacy = createInstaller({ ...options, run: async (file, args) => args[1]?.endsWith('#squashfsTools') ? {} : upgradedRun(file, args) });
+  const { candidates: [{ recipe }] } = await legacy.detect({ githubUrl: orcaUrl });
+  await legacy.execute((await legacy.plan({ action: 'install', githubUrl: orcaUrl, recipe })).id);
+  const [first] = (await installer.snapshot()).receipts;
+  assert.deepEqual(Object.keys(first.activations), ['launcher']);
+  const launcher = await readFile(first.activations.launcher.path, 'utf8');
+  const command = path.join(bin, 'orca-ide');
+  await mkdir(bin, { recursive: true });
+  await writeFile(command, 'user file');
+  const repair = () => installer.plan({ action: 'repair', componentId: first.id }).then(plan => installer.execute(plan.id));
+  await assert.rejects(repair(), { code: 'CONFLICT' });
+  assert.equal(await readFile(command, 'utf8'), 'user file');
+  assert.equal(await readFile(first.activations.launcher.path, 'utf8'), launcher);
+  await rm(command);
+  await repair();
+  const [repaired] = (await installer.snapshot()).receipts;
+  assert.deepEqual(repaired.activations.companion, { path: command, enabled: true });
+  assert.equal(repaired.needsPath, true);
+  assert.match(await readFile(first.activations.launcher.path, 'utf8'), /^Icon=/m);
+  assert.equal(downloads.length, 2);
+  const toggle = async action => installer.execute((await installer.plan({ action, componentId: first.id, agent: 'companion' })).id);
+  await toggle('disable');
+  await assert.rejects(readlink(command), { code: 'ENOENT' });
+  assert.equal((await installer.snapshot()).receipts[0].activations.launcher.enabled, true);
+  await toggle('enable');
+  assert.equal((await installer.snapshot()).receipts[0].activations.companion.enabled, true);
+});
+
+test('an AppImage release that drops a companion CLI removes its command until rollback', async t => {
+  const payload = type2Image('cli:first');
+  const { installer, publish, bin } = await orcaFixture(t, payload);
+  const { candidates: [{ recipe }] } = await installer.detect({ githubUrl: orcaUrl });
+  await installer.execute((await installer.plan({ action: 'install', githubUrl: orcaUrl, recipe })).id);
+  const [first] = (await installer.snapshot()).receipts;
+  const command = path.join(bin, 'orca-ide');
+  const target = await readlink(command);
+  const apply = async action => installer.execute((await installer.plan({ action, componentId: first.id })).id);
+  const next = type2Image('no cli');
+  publish('v2.0.0', sha256(next), next);
+  await apply('update');
+  const [updated] = (await installer.snapshot()).receipts;
+  assert.equal(updated.activations.companion, undefined);
+  assert.equal(updated.activations.launcher.enabled, true);
+  await assert.rejects(readlink(command), { code: 'ENOENT' });
+  await apply('rollback');
+  assert.equal(await readlink(command), target);
+  await apply('uninstall');
+  await assert.rejects(readlink(command), { code: 'ENOENT' });
 });
 
 test('AppImage updates verify before switching, retain one rollback, and carry its Pin', async t => {

@@ -45,6 +45,12 @@ test('AppImage Receipts show an unverified badge and a menu launcher switch', ()
   assert.match(pinned, /disabled=""[^>]*aria-label="Check for updates for viewer"/);
   assert.match(pinned, /aria-label="Roll back viewer to v1\.0\.0"/);
   assert.match(pinned, /aria-label="Unpin viewer"/);
+  assert.match(pinned, /aria-label="Repair integration for viewer"/);
+  const [withCli] = mergeInstallerReceipts([original], [{ ...saved, needsPath: true,
+    activations: { ...saved.activations, companion: { path: '/home/.dotcode/bin/viewer-cli', enabled: true } } }]);
+  const integrated = renderToStaticMarkup(<InstallerControls item={withCli} onChanged={async () => {}} />);
+  assert.match(integrated, /role="switch" aria-label="Enable viewer-cli on PATH" aria-checked="true"/);
+  assert.match(integrated, /Add \/home\/\.dotcode\/bin to PATH to run viewer-cli\./);
 });
 
 test('an MCP Receipt shows the chosen agent switch and no PATH controls', () => {

@@ -1,6 +1,7 @@
 import { appImageRecipe, createGithub, detectorSource, githubKey, referenceBadge, releaseAssetUrl, releaseCommand } from './github.mjs';
 import { assetDigest, miseEnv, miseRecipe, nixpkgs, validBinary } from './mise.mjs';
 import { elfInterpreter, linuxInterpreter, variantLabel } from './release.mjs';
+import { appImageCompanion, appImageOffset, companionScripts, hasExecutableMember, shellQuote } from './appimage.mjs';
 import { createAgentMcp } from './agent-mcp.mjs';
 import { createCodexPlugin } from './codex-plugin.mjs';
 import { maxSubagentBytes, subagentExtensions, subagentFormat, subagentName, subagentRecipe } from './subagent.mjs';
@@ -38,6 +39,8 @@ const recipeIdentity = recipe => {
 };
 const isSubagentRecipe = recipe => recipe?.backend === 'files' && recipe.kind === 'subagent';
 const versionRecord = ({ previous, pinnedVersion, retired, ...receipt }) => receipt;
+const activationKeys = (receipt, kind) => receipt.kind === 'desktop-app' && receipt.activations?.companion
+  ? [...kind.activationKeys, 'companion'] : kind.activationKeys;
 
 function source(value) {
   if (!value || typeof value.githubUrl !== 'string' || !/^https:\/\/github\.com\/[\w-]+\/[\w.-]+\/?$/.test(value.githubUrl)) throw new InstallerError('INVALID_INPUT', 'Use a GitHub repository URL.');
@@ -111,7 +114,8 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
           !kind.validReceipt(old, value, new Set()) || !isDeepStrictEqual(recipeIdentity(old.recipe), recipeIdentity(receipt.recipe)) ||
           old.previous !== undefined || old.retired !== undefined || old.pinnedVersion !== undefined ||
           (receipt.kind === 'plugin' ? old.activations.plugin.enabled || pluginPaths.has(old.activations.plugin.path)
-            : kind.activationKeys.some(key => old.activations?.[key]?.path !== receipt.activations[key].path))) return false;
+            : kind.activationKeys.some(key => old.activations?.[key]?.path !== receipt.activations[key].path)) ||
+          (old.activations.companion && receipt.activations.companion && old.activations.companion.path !== receipt.activations.companion.path)) return false;
       versions.add(old.version);
       if (receipt.kind === 'plugin') pluginPaths.add(old.activations.plugin.path);
     }
@@ -165,11 +169,11 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
   async function activations(receipt, kind, installingReceipts) {
     if (kind.inspectActivation) return kind.inspectActivation(receipt, installingReceipts);
     const result = {};
-    for (const agent of kind.activationKeys) {
+    for (const agent of activationKeys(receipt, kind)) {
       const target = receipt.activations[agent].path;
       await checkParents(target);
       const info = await optionalStat(target);
-      if (installingReceipts?.some(item => kinds.get(item.kind).activationKeys.some(key => item.activations[key].path === target))) conflict(target);
+      if (installingReceipts?.some(item => activationKeys(item, kinds.get(item.kind)).some(key => item.activations[key].path === target))) conflict(target);
       if (info && installingReceipts) {
         const label = fromNix(await resolved(target)) ? 'Nix-managed' : 'Unmanaged';
         throw new InstallerError('CONFLICT', `${label} ${receipt.kind} ${receipt.name} at ${target} blocks this install. Resolve the conflict yourself first; DotCode will not change it.`);
@@ -196,8 +200,8 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
         const current = await activations(receipt, kind);
         const publicActivations = receipt.kind === 'plugin'
           ? { plugin: { ...receipt.activations.plugin, enabled: current.plugin.enabled } } : current;
-        return { ...receipt, ...kind.snapshotFields?.(receipt), activations: publicActivations, status: kind.activationKeys.some(agent => current[agent].enabled) ? 'enabled' : 'disabled' };
-      } catch (error) { return { ...receipt, activations: Object.fromEntries(kind.activationKeys.map(agent => [agent, { ...receipt.activations[agent], enabled: false }])), status: 'conflict', error: error.message }; }
+        return { ...receipt, ...kind.snapshotFields?.(receipt), activations: publicActivations, status: activationKeys(receipt, kind).some(agent => current[agent].enabled) ? 'enabled' : 'disabled' };
+      } catch (error) { return { ...receipt, activations: Object.fromEntries(activationKeys(receipt, kind).map(agent => [agent, { ...receipt.activations[agent], enabled: false }])), status: 'conflict', error: error.message }; }
     })) };
   }
 
@@ -206,7 +210,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     if (!path.isAbsolute(target) || githubKey(item.githubUrl) !== githubKey(receipt.recipe.source.githubUrl)) return false;
     const store = target === receipt.storePath;
     const kind = kinds.get(receipt.kind);
-    if (!store && !kind.activationKeys.some(key => receipt.activations[key].path === target)) return false;
+    if (!store && !activationKeys(receipt, kind).some(key => receipt.activations[key].path === target)) return false;
     try {
       await checkParents(target);
       const info = await optionalStat(target);
@@ -290,7 +294,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     };
     for (const receipt of receipts) {
       const kind = kinds.get(receipt.kind);
-      for (const agent of kind.activationKeys) {
+      for (const agent of activationKeys(receipt, kind)) {
         const target = receipt.activations[agent].path;
         try {
           const info = await optionalStat(target);
@@ -499,7 +503,8 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
       ...(receipt.recipe.variant && { variant: { name: receipt.recipe.variant, asset: receipt.recipe.source.asset } }),
       description: installing && receipt.sideBySide ? `${describeInstall(receipt)} Use the separate launcher at ${receipt.activations.cli.path}. The existing CLI, PATH order and running services stay unchanged.`
         : receipt.kind === 'service' ? describeService(action, receipt, autostart, updated)
-        : action === 'repair' ? `Rebuild the menu launcher for ${receipt.name} ${receipt.version} at ${receipt.activations.launcher.path}. Reuse the installed AppImage without downloading it.`
+        : action === 'repair' ? `Rebuild the menu launcher for ${receipt.name} ${receipt.version} at ${receipt.activations.launcher.path}.${describeAppImageCommand(receipt)} Reuse the installed AppImage without downloading it.`
+        : candidate?.kind === 'desktop-app' && plannedCompanionPath(receipt) ? `${action} ${receipt.name}.${describeAppImageCommand(receipt)}`
           : installing && (receipt.recipe.variant || origin === 'mcp' || ['desktop-app', 'mcp', 'subagent', 'plugin'].includes(receipt.kind)) ? describeInstall(receipt) : `${action} ${receipt.name}` }));
     return recordPlan(origin, { action,
       ...(components.length === 1 ? components[0] : { components, description: components.map(component => component.description).join(' ') }),
@@ -559,7 +564,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     const { githubUrl, subpath, type, attribute, package: packageName, asset, digest } = receipt.recipe.source;
     const variant = receipt.recipe.variant ? `${variantLabel(receipt.recipe.variant)}: ${asset}` : asset;
     if (receipt.kind === 'desktop-app') {
-      return `Install AppImage ${receipt.name} ${receipt.version} (${variant}) from ${githubUrl} and add a menu launcher.${digest ? '' : ' No source digest; the download will be unverified.'}`;
+      return `Install AppImage ${receipt.name} ${receipt.version} (${variant}) from ${githubUrl} and add a menu launcher.${describeAppImageCommand(receipt)}${digest ? '' : ' No source digest; the download will be unverified.'}`;
     }
     if (receipt.kind === 'plugin') {
       return `Install plugin ${receipt.name} from ${githubUrl} (${subpath || 'repository root'}, ${receipt.version}) for ${pluginAgentLabel(receipt.agent)} at user scope via ${receipt.activations.plugin.marketplace}. Bundled components stay together.`;
@@ -584,7 +589,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
   async function checkInstall(receipt, kind, receipts) {
     if (!receipt.sideBySide) await checkUnmanagedInstall(receipt.recipe.source, receipt.kind, receipts, receipt.id);
     const current = await activations(receipt, kind, receipts);
-    if (receipt.kind === 'cli' && !receipt.sideBySide) await checkCliShadow(receipt, receipts);
+    if (receipt.kind === 'cli' && !receipt.sideBySide) await checkCliShadow(receipt.activations.cli.path, receipts);
     await checkStore(receipt, kind, true);
     return current;
   }
@@ -604,10 +609,10 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     await kind.removeStore(target, receipt);
   }
 
-  async function createActivation(receipt, kind, target, current) {
+  async function createActivation(receipt, kind, target, current, key) {
     await checkParents(target);
     await mkdir(path.dirname(target), { recursive: true });
-    await kind.createActivation(receipt, target, current);
+    await kind.createActivation(receipt, target, current, key);
   }
 
   async function deleteActivation(receipt, kind, target, current) {
@@ -702,7 +707,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
       if (retained) await verifyVersion(candidate, kind);
       else await activations(candidate, kind, []);
     } else if (!retained) {
-      candidate.activations = receipt.activations;
+      candidate.activations = receipt.kind === 'desktop-app' ? { launcher: receipt.activations.launcher } : receipt.activations;
       if (receipt.sideBySide) candidate.sideBySide = true;
     }
     await checkStore(candidate, kind, !retained);
@@ -783,9 +788,9 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     }
   }
 
-  async function replaceActivation(from, to, kind, target) {
+  async function replaceActivation(from, to, kind, target, key) {
     const temporary = `${target}.dotcode-${randomUUID()}`;
-    await createActivation(to, kind, temporary);
+    await createActivation(to, kind, temporary, undefined, key);
     try {
       const info = await optionalStat(target);
       if (!info || !await kind.ownsActivation(from, target, info)) conflict(target);
@@ -805,24 +810,42 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     if (removedFiles && !isDeepStrictEqual(await removedSkillFiles(receipt, await skillFiles(candidate.storePath)), removedFiles)) {
       throw new InstallerError('FILES_CHANGED', 'The list of files to remove changed. Review a new Plan before continuing.');
     }
-    const switched = [];
+    const nextActivations = { ...current };
+    const undo = [];
     try {
-      for (const { path: target, enabled } of Object.values(current)) if (enabled) {
-        await replaceActivation(receipt, candidate, kind, target);
-        switched.push(target);
+      if (receipt.kind === 'desktop-app') {
+        await prepareAppImageIntegration(candidate);
+        const command = await appImageCommand(candidate, receipt);
+        if (!command) delete nextActivations.companion;
+        else if (!current.companion) {
+          await checkAppImageCommand(command.path, saved.receipts);
+          await createActivation(candidate, kind, command.path, undefined, 'companion');
+          undo.push(() => removeAppImageCommand(candidate, command.path));
+          nextActivations.companion = { ...command, enabled: true };
+        }
+        candidate.activations = nextActivations;
+      }
+      for (const [key, { path: target, enabled }] of Object.entries(current)) if (enabled) {
+        if (!(key in nextActivations)) {
+          await removeAppImageCommand(receipt, target);
+          undo.push(() => createActivation(receipt, kind, target, undefined, key));
+        } else {
+          await replaceActivation(receipt, candidate, kind, target, key);
+          undo.push(() => replaceActivation(candidate, receipt, kind, target, key));
+        }
       }
       await save(saved.receipts.map(item => {
-        if (item.id === receipt.id) return { ...candidate, activations: current };
+        if (item.id === receipt.id) return { ...candidate, activations: nextActivations };
         if (item.kind === 'service' && item.recipe.cliId === receipt.id) {
           return serviceReceipt(candidate, item.recipe, item.installedAt);
         }
         return item;
       }));
     } catch (error) {
-      for (const target of switched.reverse()) {
-        try { await replaceActivation(candidate, receipt, kind, target); }
+      for (const restore of undo.reverse()) {
+        try { await restore(); }
         catch (recovery) {
-          throw new InstallerError('RECOVERY_FAILED', `Could not restore Activation at ${target}: ${recovery.message}. Both Store versions were kept.`);
+          throw new InstallerError('RECOVERY_FAILED', `Could not restore Activations: ${recovery.message}. Both Store versions were kept.`);
         }
       }
       throw error;
@@ -973,7 +996,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
           await rename(version.storePath, target);
           quarantined.push({ version, target });
         }
-        for (const agent of kind.activationKeys) if (!kind.uninstallActivation && current[agent].enabled) {
+        for (const agent of activationKeys(receipt, kind)) if (!kind.uninstallActivation && current[agent].enabled) {
           await deleteActivation(receipt, kind, current[agent].path);
           removed.push(current[agent].path);
         }
@@ -990,13 +1013,14 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
       for (const { version, target } of quarantined) await removeStore(version, kind, target);
       return;
     }
+    if (action === 'repair') return repairAppImage(receipt, current, { receipts, raw });
     const target = current[activationKey].path;
-    if (action === 'repair' && current[activationKey].enabled) {
-      await replaceActivation(receipt, receipt, kind, target);
-      return;
-    }
-    const enabled = action === 'enable' || action === 'repair';
+    const enabled = action === 'enable';
     if (enabled === current[activationKey].enabled) return;
+    if (receipt.kind === 'desktop-app' && enabled) {
+      if (activationKey === 'companion') await checkAppImageCommand(target, receipts.filter(item => item.id !== receipt.id));
+      else await prepareAppImageIntegration(receipt);
+    }
     if (enabled) await createActivation(receipt, kind, target, current);
     else await deleteActivation(receipt, kind, target, current);
     try {
@@ -1018,8 +1042,16 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
         await kind.installStore(receipt);
         const created = [];
         installed.push({ receipt, kind, created });
+        if (receipt.kind === 'desktop-app') {
+          await prepareAppImageIntegration(receipt);
+          const command = await appImageCommand(receipt);
+          if (command) {
+            await checkAppImageCommand(command.path, [...saved.receipts, ...entries.filter(item => item.receipt !== receipt).map(item => item.receipt)]);
+            receipt.activations.companion = command;
+          }
+        }
         await activations(receipt, kind, saved.receipts);
-        for (const agent of kind.activationKeys) {
+        for (const agent of activationKeys(receipt, kind)) {
           const target = receipt.activations[agent].path;
           await (kind.installActivation ? kind.installActivation(receipt, current) : createActivation(receipt, kind, target));
           created.push(target);
@@ -1289,19 +1321,20 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
   const cliId = value => componentId(value, `cli\n${value.type}\n${value.attribute}`);
   const cliStorePath = (id, version, outputName) => storeVersionPath('store/nix', id, version, outputName);
   const onPath = target => pathDirectories.includes(target);
-  async function checkCliShadow(receipt, receipts) {
-    const wrapperDir = path.dirname(receipt.activations.cli.path);
+  async function checkCliShadow(command, receipts) {
+    const name = path.basename(command);
+    const wrapperDir = path.dirname(command);
     const wrapperRealDir = await resolved(wrapperDir);
     if (!onPath(wrapperDir) && !wrapperRealDir) return;
     const earlier = [];
     for (const bin of pathDirectories) {
       if (bin === wrapperDir || wrapperRealDir && await resolved(bin) === wrapperRealDir) {
         for (const dir of earlier) {
-          const target = path.join(dir, receipt.name);
+          const target = path.join(dir, name);
           if (!isExecutable(await stat(target).catch(() => null))) continue;
-          const managed = fromNix(await resolved(target)) || receipts.some(item => item.kind === 'cli' && item.activations.cli.path === target);
+          const managed = fromNix(await resolved(target)) || receipts.some(item => [item.activations.cli?.path, item.activations.companion?.path].includes(target));
           const label = managed ? 'CLI' : 'Unmanaged CLI';
-          throw new InstallerError('CONFLICT', `${label} ${receipt.name} at ${target} is earlier on PATH and blocks this install. Move ${wrapperDir} ahead on PATH or resolve the conflict yourself; DotCode will not change it.`);
+          throw new InstallerError('CONFLICT', `${label} ${name} at ${target} is earlier on PATH and blocks this Activation. Move ${wrapperDir} ahead on PATH or resolve the conflict yourself; DotCode will not change it.`);
         }
         return;
       }
@@ -1310,7 +1343,6 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
   }
   const cliDirectory = () => path.join(home, onPath(path.join(home, '.local/bin')) ? '.local/bin' : '.dotcode/bin');
   const sideBySidePath = receipt => path.join(directory, 'bin', receipt.id, receipt.name);
-  const shellQuote = value => "'" + value.replaceAll("'", "'\\''") + "'";
   const requirementsDir = receipt => path.join(receipt.storePath, 'requirements');
   const binaryPath = receipt => path.join(receipt.storePath, 'bin', receipt.name);
   const nixAlien = 'github:thiagokokada/nix-alien/a9d3619774b7508f5d52baa09a4449a61b72c8bc#nix-alien';
@@ -1718,7 +1750,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
   const runtimePath = receipt => path.join(appImageRequirement(receipt), 'bin/appimage-run');
   async function removeAppImageStore(target) {
     const requirements = path.join(target, 'requirements');
-    for (const file of [path.join(requirements, 'appimage-run'), path.join(target, 'app.AppImage'), path.join(target, 'icon.png'), path.join(target, '.dotcode')]) {
+    for (const file of [path.join(requirements, 'appimage-run'), ...['app.AppImage', 'icon.png', 'companion-cli', 'companion-entry', '.dotcode'].map(name => path.join(target, name))]) {
       await checkParents(file);
       await unlink(file).catch(error => { if (error.code !== 'ENOENT') throw error; });
     }
@@ -1730,26 +1762,114 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
   const appImageIcon = receipt => path.join(receipt.storePath, 'icon.png');
   const launcher = (receipt, icon = false) => `[Desktop Entry]\nType=Application\nName=${receipt.name}\nExec=${desktopArg(runtimePath(receipt))} ${desktopArg(imagePath(receipt))}\n${icon ? `Icon=${appImageIcon(receipt).replaceAll('\\', '\\\\')}\n` : ''}X-DotCode-Component=${receipt.id}\n`;
 
-  async function prepareAppImageIcon(receipt) {
-    const icon = appImageIcon(receipt);
-    if (await optionalStat(icon)) return;
-    // ponytail: extract only the standard PNG .DirIcon from ELF64 Type 2 AppImages.
-    const tool = await executable('unsquashfs');
-    if (!tool) return;
-    const file = await open(imagePath(receipt), constants.O_RDONLY | constants.O_NOFOLLOW);
-    const header = Buffer.alloc(64);
-    let offset;
-    try {
-      if ((await file.read(header, 0, header.length, 0)).bytesRead !== header.length ||
-          header.readUInt32BE(0) !== 0x7f454c46 || header[4] !== 2 || header[5] !== 1 ||
-          !header.subarray(8, 11).equals(Buffer.from('414902', 'hex'))) return;
-      offset = Number(header.readBigUInt64LE(40)) + header.readUInt16LE(58) * header.readUInt16LE(60);
-      if (!Number.isSafeInteger(offset) || offset < header.length || offset >= (await file.stat()).size) return;
-    } finally { await file.close(); }
-    const { stdout } = await run(tool, ['-processors', '1', '-offset', String(offset), '-cat', imagePath(receipt), '.DirIcon'], {
-      encoding: 'buffer', timeout: 5000, maxBuffer: 2 * 1024 * 1024,
+  async function appImageReader(receipt) {
+    const image = imagePath(receipt);
+    const offset = await appImageOffset(image);
+    if (offset === undefined) return;
+    // Use the same pinned nixpkgs as appimage-run. No profile or host PATH change.
+    const { stdout: output } = await run('nix', ['build', `${nixpkgs}#squashfsTools`, '--no-link', '--print-out-paths'], {
+      timeout: 120_000, maxBuffer: 1024 * 1024,
     }).catch(() => ({}));
-    if (stdout?.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'))) await writeFile(icon, stdout, { flag: 'wx', mode: 0o644 });
+    if (!output) return;
+    const tool = path.join(output.trim(), 'bin/unsquashfs');
+    if (!fromNix(await resolved(tool)) || !isExecutable(await stat(tool).catch(() => null))) return;
+    return async (member, list = false) => {
+      const selection = list ? ['-lln', '-no-wild', '-max-depth', String(member.split('/').length)] : ['-cat'];
+      const { stdout } = await run(tool, ['-processors', '1', '-offset', String(offset), ...selection, image, member], {
+        encoding: list ? 'utf8' : 'buffer', env: { ...env, LC_ALL: 'C', TZ: 'UTC' }, timeout: 5000, maxBuffer: 2 * 1024 * 1024,
+      }).catch(() => ({}));
+      return stdout;
+    };
+  }
+
+  const companionSpec = receipt => appImageCompanion(receipt.recipe.source.githubUrl);
+  const companionWrapper = (receipt, target = receipt.storePath) => path.join(target, 'companion-cli');
+  const companionEntry = (receipt, target = receipt.storePath) => path.join(target, 'companion-entry');
+  const scripts = receipt => companionScripts(companionSpec(receipt), imagePath(receipt), runtimePath(receipt), companionEntry(receipt));
+
+  // A legacy Receipt or a version without this entry point still works as a desktop app.
+  async function prepareAppImageIntegration(receipt) {
+    const icon = appImageIcon(receipt);
+    const wantsIcon = !await optionalStat(icon);
+    const spec = companionSpec(receipt);
+    const wantsCommand = spec && !await optionalStat(companionWrapper(receipt));
+    if (!wantsIcon && !wantsCommand) return;
+    const read = await appImageReader(receipt);
+    if (!read) return;
+    if (wantsIcon) {
+      const bytes = await read('.DirIcon');
+      if (Buffer.isBuffer(bytes) && bytes.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'))) {
+        await writeFile(icon, bytes, { flag: 'wx', mode: 0o644 });
+      }
+    }
+    if (wantsCommand && hasExecutableMember(await read(spec.member, true) ?? '', spec.member)) {
+      const { wrapper, entry } = scripts(receipt);
+      const entryPath = companionEntry(receipt);
+      await writeFile(entryPath, entry, { flag: 'wx', mode: 0o700 });
+      try { await writeFile(companionWrapper(receipt), wrapper, { flag: 'wx', mode: 0o700 }); }
+      catch (error) { await unlink(entryPath); throw error; }
+    }
+  }
+
+  function plannedCompanionPath(receipt) {
+    const spec = companionSpec(receipt);
+    if (!spec) return;
+    return [receipt, receipt.previous, ...(receipt.retired ?? [])].find(version => version?.activations.companion)?.activations.companion.path
+      ?? path.join(cliDirectory(), spec.name);
+  }
+
+  function describeAppImageCommand(receipt) {
+    const target = plannedCompanionPath(receipt);
+    return target ? ` Integrate the bundled ${path.basename(target)} at ${target} if present.` : '';
+  }
+
+  async function appImageCommand(receipt, current = receipt) {
+    if (companionSpec(receipt) && isExecutable(await optionalStat(companionWrapper(receipt)))) {
+      return { path: plannedCompanionPath(current) };
+    }
+  }
+
+  async function checkAppImageCommand(target, receipts) {
+    await checkParents(target);
+    if (await optionalStat(target) || receipts.some(item => activationKeys(item, kinds.get(item.kind)).some(key => item.activations[key].path === target))) conflict(target);
+    await checkCliShadow(target, receipts);
+  }
+
+  async function removeAppImageCommand(receipt, target) {
+    await checkParents(target);
+    const info = await optionalStat(target);
+    if (!info || !await appImage.ownsActivation(receipt, target, info)) conflict(target);
+    await unlink(target);
+  }
+
+  async function repairAppImage(receipt, current, saved) {
+    await appImage.verifyStore(receipt);
+    await prepareAppImageIntegration(receipt);
+    const command = await appImageCommand(receipt);
+    if (command && !current.companion?.enabled) await checkAppImageCommand(command.path, saved.receipts.filter(item => item.id !== receipt.id));
+    const target = current.launcher.path;
+    const repaired = { ...receipt, activations: { launcher: { ...current.launcher, enabled: true }, ...(command && { companion: { ...command, enabled: true } }) } };
+    const previousEntry = current.launcher.enabled ? await readFile(target, 'utf8') : undefined;
+    let createdCommand = false, wroteLauncher = false;
+    try {
+      if (command && !current.companion?.enabled) {
+        await createActivation(repaired, appImage, command.path);
+        createdCommand = true;
+      }
+      if (current.launcher.enabled) await replaceActivation(receipt, repaired, appImage, target);
+      else await createActivation(repaired, appImage, target);
+      wroteLauncher = true;
+      await save(saved.receipts.map(item => item.id === receipt.id ? repaired : item));
+    } catch (error) {
+      if (createdCommand) await removeAppImageCommand(repaired, command.path);
+      if (wroteLauncher) {
+        const info = await optionalStat(target);
+        if (!info || !await appImage.ownsActivation(repaired, target, info)) conflict(target);
+        if (previousEntry === undefined) await unlink(target);
+        else await writeFile(target, previousEntry);
+      }
+      throw error;
+    }
   }
 
   async function downloadAppImage(recipe, target) {
@@ -1802,10 +1922,13 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
 
   const appImage = {
     activationKeys: ['launcher'],
-    activationKey: () => 'launcher',
+    activationKey: (key, receipt) => key === undefined || key === 'launcher' ? 'launcher' : key === 'companion' && receipt.activations.companion ? key : undefined,
     validReceipt(receipt, value, ids) {
       const { id, name, recipe, version, digest, unverified } = receipt;
       const normalized = appImageRecipe(value, version, recipe.source.asset, recipe.source.size, recipe.source.digest, recipe.variant);
+      const spec = companionSpec(receipt);
+      const command = receipt.activations?.companion;
+      if (command !== undefined && (!spec || ![path.join(home, '.local/bin', spec.name), path.join(home, '.dotcode/bin', spec.name)].includes(command?.path))) return false;
       return normalized && isDeepStrictEqual(recipe, normalized) && assetDigest(digest)
         && unverified === !recipe.source.digest && (unverified || digest === recipe.source.digest)
         && id === appImageId(value) && !ids.has(id) && validName(name) && name === value.githubUrl.split('/').at(-1)
@@ -1867,21 +1990,33 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
       const requirements = path.join(target, 'requirements');
       const link = path.join(requirements, 'appimage-run');
       const icon = await optionalStat(path.join(target, 'icon.png'));
-      return (!icon || icon.isFile()) && (await readdir(target)).length === (icon ? 4 : 3)
+      const wrapperPath = companionWrapper(receipt, target);
+      const entryPath = companionEntry(receipt, target);
+      const wrapper = await optionalStat(wrapperPath);
+      const entry = await optionalStat(entryPath);
+      if (wrapper || entry) {
+        if (!companionSpec(receipt) || !isExecutable(wrapper) || !isExecutable(entry)) return false;
+        const expected = scripts(receipt);
+        if (await readFile(wrapperPath, 'utf8') !== expected.wrapper || await readFile(entryPath, 'utf8') !== expected.entry) return false;
+      }
+      return (!receipt.activations.companion || wrapper) && (!icon || icon.isFile()) &&
+        (await readdir(target)).length === 3 + Number(Boolean(icon)) + (wrapper ? 2 : 0)
         && (await optionalStat(path.join(target, 'app.AppImage')))?.isFile()
         && (await optionalStat(requirements))?.isDirectory() && (await readdir(requirements)).length === 1
         && (await optionalStat(link))?.isSymbolicLink() && fromNix(await resolved(link));
     },
     removeStore: removeAppImageStore,
-    async createActivation(receipt, target) {
-      await prepareAppImageIcon(receipt);
+    async createActivation(receipt, target, _current, key) {
+      if (key === 'companion' || target === receipt.activations.companion?.path) return symlink(companionWrapper(receipt), target);
       await writeFile(target, launcher(receipt, (await optionalStat(appImageIcon(receipt)))?.isFile()), { flag: 'wx', mode: 0o644 });
     },
     async ownsActivation(receipt, target, info) {
+      if (target === receipt.activations.companion?.path) return info.isSymbolicLink() && await readlink(target) === companionWrapper(receipt);
       if (!info.isFile()) return false;
       const entry = await readFile(target, 'utf8');
       return entry === launcher(receipt) || entry === launcher(receipt, true);
     },
+    snapshotFields: receipt => receipt.activations.companion && { needsPath: !onPath(path.dirname(receipt.activations.companion.path)) },
   };
 
   const mcpId = (recipe, agent) => componentId(recipe.source, `mcp\n${agent}\n${recipe.source.type}\n${recipe.source.package}\n${recipe.binary}`);
