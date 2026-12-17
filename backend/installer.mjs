@@ -1,7 +1,7 @@
 import { appImageRecipe, createGithub, detectorSource, githubKey, referenceBadge, releaseAssetUrl, releaseCommand } from './github.mjs';
 import { assetDigest, miseEnv, miseRecipe, nixpkgs, validBinary } from './mise.mjs';
 import { elfInterpreter, linuxInterpreter, variantLabel } from './release.mjs';
-import { appImageCompanion, appImageOffset, companionScripts, hasExecutableMember, shellQuote } from './appimage.mjs';
+import { appImageCompanion, appImageOffset, companionScripts, hasExecutableMember, isPng, readAppImageIcon, shellQuote } from './appimage.mjs';
 import { createAgentMcp } from './agent-mcp.mjs';
 import { createCodexPlugin } from './codex-plugin.mjs';
 import { maxSubagentBytes, subagentExtensions, subagentFormat, subagentName, subagentRecipe } from './subagent.mjs';
@@ -200,6 +200,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
         const current = await activations(receipt, kind);
         const publicActivations = receipt.kind === 'plugin'
           ? { plugin: { ...receipt.activations.plugin, enabled: current.plugin.enabled } } : current;
+        if (receipt.kind === 'desktop-app' && current.companion?.enabled && !await appImageCommand(receipt)) current.companion.enabled = false;
         return { ...receipt, ...kind.snapshotFields?.(receipt), activations: publicActivations, status: activationKeys(receipt, kind).some(agent => current[agent].enabled) ? 'enabled' : 'disabled' };
       } catch (error) { return { ...receipt, activations: Object.fromEntries(activationKeys(receipt, kind).map(agent => [agent, { ...receipt.activations[agent], enabled: false }])), status: 'conflict', error: error.message }; }
     })) };
@@ -939,7 +940,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
   }
 
   async function versionInUse(receipt, removing = {}) {
-    const roots = [receipt.storePath, receipt.outputPath].filter(Boolean);
+    const roots = [receipt.storePath, receipt.outputPath, receipt.kind === 'desktop-app' && appImageIntegration(receipt)].filter(Boolean);
     const matches = target => roots.some(root => contains(root, target.replace(/ \(deleted\)$/, '')));
     const ignored = new Set(Object.values(removing).filter(activation => activation.enabled).map(activation => activation.path));
     // ponytail: find references in the supported Activation directories, not arbitrary paths in home.
@@ -991,6 +992,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
           await checkParents(version.storePath);
           if (version !== receipt && !await optionalStat(version.storePath)) continue;
           await checkStore(version, kind);
+          if (version.kind === 'desktop-app') await appImageIntegrationFiles(version);
           if (supportsVersions(receipt) && await versionInUse(version, current)) throw new InstallerError('CONFLICT', 'A Store version is still in use.');
           const target = `${version.storePath}.remove-${randomUUID()}`;
           await rename(version.storePath, target);
@@ -1018,8 +1020,10 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     const enabled = action === 'enable';
     if (enabled === current[activationKey].enabled) return;
     if (receipt.kind === 'desktop-app' && enabled) {
-      if (activationKey === 'companion') await checkAppImageCommand(target, receipts.filter(item => item.id !== receipt.id));
-      else await prepareAppImageIntegration(receipt);
+      if (activationKey === 'companion') {
+        await checkAppImageCommand(target, receipts.filter(item => item.id !== receipt.id));
+        if (!await appImageCommand(receipt)) fail('INVALID_SOURCE', 'Use Repair to restore the companion CLI files first.');
+      } else await prepareAppImageIntegration(receipt);
     }
     if (enabled) await createActivation(receipt, kind, target, current);
     else await deleteActivation(receipt, kind, target, current);
@@ -1750,7 +1754,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
   const runtimePath = receipt => path.join(appImageRequirement(receipt), 'bin/appimage-run');
   async function removeAppImageStore(target) {
     const requirements = path.join(target, 'requirements');
-    for (const file of [path.join(requirements, 'appimage-run'), ...['app.AppImage', 'icon.png', 'companion-cli', 'companion-entry', '.dotcode'].map(name => path.join(target, name))]) {
+    for (const file of [path.join(requirements, 'appimage-run'), ...['app.AppImage', 'icon.png', '.dotcode'].map(name => path.join(target, name))]) {
       await checkParents(file);
       await unlink(file).catch(error => { if (error.code !== 'ENOENT') throw error; });
     }
@@ -1759,8 +1763,11 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
   }
   // Desktop Entry escaping applies to the whole Exec value, before Exec argument parsing.
   const desktopArg = value => '"' + value.replace(/[\\`"$]/g, '\\$&').replaceAll('\\', '\\\\').replaceAll('%', '%%') + '"';
-  const appImageIcon = receipt => path.join(receipt.storePath, 'icon.png');
-  const launcher = (receipt, icon = false) => `[Desktop Entry]\nType=Application\nName=${receipt.name}\nExec=${desktopArg(runtimePath(receipt))} ${desktopArg(imagePath(receipt))}\n${icon ? `Icon=${appImageIcon(receipt).replaceAll('\\', '\\\\')}\n` : ''}X-DotCode-Component=${receipt.id}\n`;
+  const appImageIntegration = receipt => path.join(directory, 'activations/appimages', receipt.id, path.basename(receipt.storePath));
+  const legacyAppImageIcon = receipt => path.join(receipt.storePath, 'icon.png');
+  const managedIconName = /^icon-([a-f0-9]{64})\.png$/;
+  const iconHash = bytes => createHash('sha256').update(bytes).digest('hex');
+  const launcher = (receipt, icon) => `[Desktop Entry]\nType=Application\nName=${receipt.name}\nExec=${desktopArg(runtimePath(receipt))} ${desktopArg(imagePath(receipt))}\n${icon ? `Icon=${icon.replaceAll('\\', '\\\\')}\n` : ''}X-DotCode-Component=${receipt.id}\n`;
 
   async function appImageReader(receipt) {
     const image = imagePath(receipt);
@@ -1773,41 +1780,76 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     if (!output) return;
     const tool = path.join(output.trim(), 'bin/unsquashfs');
     if (!fromNix(await resolved(tool)) || !isExecutable(await stat(tool).catch(() => null))) return;
-    return async (member, list = false) => {
-      const selection = list ? ['-lln', '-no-wild', '-max-depth', String(member.split('/').length)] : ['-cat'];
+    const query = async (member, selection, encoding) => {
       const { stdout } = await run(tool, ['-processors', '1', '-offset', String(offset), ...selection, image, member], {
-        encoding: list ? 'utf8' : 'buffer', env: { ...env, LC_ALL: 'C', TZ: 'UTC' }, timeout: 5000, maxBuffer: 2 * 1024 * 1024,
+        encoding, env: { ...env, LC_ALL: 'C', TZ: 'UTC' }, timeout: 5000, maxBuffer: 2 * 1024 * 1024,
       }).catch(() => ({}));
       return stdout;
+    };
+    return {
+      read: member => query(member, ['-cat'], 'buffer'),
+      list: (pattern, depth) => query(pattern, ['-l', '-max-depth', String(depth)], 'utf8'),
+      executable: async member => hasExecutableMember(await query(member, ['-lln', '-no-wild', '-max-depth', String(member.split('/').length)], 'utf8') ?? '', member),
     };
   }
 
   const companionSpec = receipt => appImageCompanion(receipt.recipe.source.githubUrl);
-  const companionWrapper = (receipt, target = receipt.storePath) => path.join(target, 'companion-cli');
-  const companionEntry = (receipt, target = receipt.storePath) => path.join(target, 'companion-entry');
+  const companionWrapper = receipt => path.join(appImageIntegration(receipt), 'companion-cli');
+  const companionEntry = receipt => path.join(appImageIntegration(receipt), 'companion-entry');
   const scripts = receipt => companionScripts(companionSpec(receipt), imagePath(receipt), runtimePath(receipt), companionEntry(receipt));
 
-  // A legacy Receipt or a version without this entry point still works as a desktop app.
-  async function prepareAppImageIntegration(receipt) {
-    const icon = appImageIcon(receipt);
-    const wantsIcon = !await optionalStat(icon);
+  // Integration files are reproducible from the pinned image, not part of the Store.
+  async function appImageIntegrationFiles(receipt) {
+    const folder = appImageIntegration(receipt);
+    await checkParents(path.join(folder, '_'));
     const spec = companionSpec(receipt);
-    const wantsCommand = spec && !await optionalStat(companionWrapper(receipt));
-    if (!wantsIcon && !wantsCommand) return;
-    const read = await appImageReader(receipt);
-    if (!read) return;
-    if (wantsIcon) {
-      const bytes = await read('.DirIcon');
-      if (Buffer.isBuffer(bytes) && bytes.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'))) {
-        await writeFile(icon, bytes, { flag: 'wx', mode: 0o644 });
-      }
+    const expected = spec && scripts(receipt);
+    const files = expected ? [
+      { key: 'wrapper', target: companionWrapper(receipt), content: expected.wrapper },
+      { key: 'entry', target: companionEntry(receipt), content: expected.entry },
+    ] : [];
+    for (const name of await readdir(folder).catch(error => { if (error.code === 'ENOENT') return []; throw error; })) {
+      const target = path.join(folder, name);
+      const digest = managedIconName.exec(name)?.[1];
+      if (digest) files.push({ key: 'icon', target, digest });
+      else if (!files.some(file => file.target === target)) conflict(target);
     }
-    if (wantsCommand && hasExecutableMember(await read(spec.member, true) ?? '', spec.member)) {
-      const { wrapper, entry } = scripts(receipt);
-      const entryPath = companionEntry(receipt);
-      await writeFile(entryPath, entry, { flag: 'wx', mode: 0o700 });
-      try { await writeFile(companionWrapper(receipt), wrapper, { flag: 'wx', mode: 0o700 }); }
-      catch (error) { await unlink(entryPath); throw error; }
+    for (const file of files) {
+      const info = await optionalStat(file.target);
+      if (!info) continue;
+      if (file.key === 'icon') {
+        if (!info.isFile() || info.size > 2 * 1024 * 1024) conflict(file.target);
+        const bytes = await readFile(file.target);
+        if (!isPng(bytes) || iconHash(bytes) !== file.digest) conflict(file.target);
+      } else if (!isExecutable(info) || info.size !== Buffer.byteLength(file.content) || await readFile(file.target, 'utf8') !== file.content) conflict(file.target);
+      file.present = true;
+    }
+    return files;
+  }
+
+  async function removeAppImageIntegration(receipt) {
+    const files = await appImageIntegrationFiles(receipt);
+    for (const file of files) if (file.present) await unlink(file.target);
+    await rmdir(appImageIntegration(receipt)).catch(error => { if (error.code !== 'ENOENT') throw error; });
+  }
+
+  async function prepareAppImageIntegration(receipt) {
+    const files = await appImageIntegrationFiles(receipt);
+    const icon = files.find(file => file.key === 'icon');
+    const missingScripts = files.filter(file => file.key !== 'icon' && !file.present);
+    const needIcon = !icon?.present && !(await optionalStat(legacyAppImageIcon(receipt)))?.isFile();
+    if (!needIcon && !missingScripts.length) return;
+    const archive = await appImageReader(receipt);
+    const bytes = archive && needIcon && await readAppImageIcon(archive, receipt.name);
+    const spec = companionSpec(receipt);
+    const addScripts = archive && missingScripts.length && await archive.executable(spec.member);
+    if (!bytes && !addScripts) return;
+    const folder = appImageIntegration(receipt);
+    await checkParents(path.join(folder, '_'));
+    await mkdir(folder, { recursive: true, mode: 0o700 });
+    if (bytes) await writeFile(path.join(folder, `icon-${iconHash(bytes)}.png`), bytes, { flag: 'wx', mode: 0o644 });
+    if (addScripts) for (const file of missingScripts) {
+      await writeFile(file.target, file.content, { flag: 'wx', mode: 0o700 });
     }
   }
 
@@ -1824,9 +1866,9 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
   }
 
   async function appImageCommand(receipt, current = receipt) {
-    if (companionSpec(receipt) && isExecutable(await optionalStat(companionWrapper(receipt)))) {
-      return { path: plannedCompanionPath(current) };
-    }
+    if (!companionSpec(receipt)) return;
+    const scripts = (await appImageIntegrationFiles(receipt)).filter(file => file.key !== 'icon');
+    if (scripts.every(file => file.present)) return { path: plannedCompanionPath(current) };
   }
 
   async function checkAppImageCommand(target, receipts) {
@@ -1846,6 +1888,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     await appImage.verifyStore(receipt);
     await prepareAppImageIntegration(receipt);
     const command = await appImageCommand(receipt);
+    if (receipt.activations.companion && !command) fail('INVALID_SOURCE', 'Could not restore the bundled companion CLI. Check that the pinned extractor is available and retry Repair.');
     if (command && !current.companion?.enabled) await checkAppImageCommand(command.path, saved.receipts.filter(item => item.id !== receipt.id));
     const target = current.launcher.path;
     const repaired = { ...receipt, activations: { launcher: { ...current.launcher, enabled: true }, ...(command && { companion: { ...command, enabled: true } }) } };
@@ -1990,31 +2033,28 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
       const requirements = path.join(target, 'requirements');
       const link = path.join(requirements, 'appimage-run');
       const icon = await optionalStat(path.join(target, 'icon.png'));
-      const wrapperPath = companionWrapper(receipt, target);
-      const entryPath = companionEntry(receipt, target);
-      const wrapper = await optionalStat(wrapperPath);
-      const entry = await optionalStat(entryPath);
-      if (wrapper || entry) {
-        if (!companionSpec(receipt) || !isExecutable(wrapper) || !isExecutable(entry)) return false;
-        const expected = scripts(receipt);
-        if (await readFile(wrapperPath, 'utf8') !== expected.wrapper || await readFile(entryPath, 'utf8') !== expected.entry) return false;
-      }
-      return (!receipt.activations.companion || wrapper) && (!icon || icon.isFile()) &&
-        (await readdir(target)).length === 3 + Number(Boolean(icon)) + (wrapper ? 2 : 0)
+      return (!icon || icon.isFile()) && (await readdir(target)).length === (icon ? 4 : 3)
         && (await optionalStat(path.join(target, 'app.AppImage')))?.isFile()
         && (await optionalStat(requirements))?.isDirectory() && (await readdir(requirements)).length === 1
         && (await optionalStat(link))?.isSymbolicLink() && fromNix(await resolved(link));
     },
-    removeStore: removeAppImageStore,
+    async removeStore(target, receipt) {
+      await removeAppImageIntegration(receipt);
+      await removeAppImageStore(target);
+    },
     async createActivation(receipt, target, _current, key) {
       if (key === 'companion' || target === receipt.activations.companion?.path) return symlink(companionWrapper(receipt), target);
-      await writeFile(target, launcher(receipt, (await optionalStat(appImageIcon(receipt)))?.isFile()), { flag: 'wx', mode: 0o644 });
+      const icon = (await appImageIntegrationFiles(receipt)).find(file => file.key === 'icon');
+      const iconPath = icon?.present ? icon.target : (await optionalStat(legacyAppImageIcon(receipt)))?.isFile() ? legacyAppImageIcon(receipt) : undefined;
+      await writeFile(target, launcher(receipt, iconPath), { flag: 'wx', mode: 0o644 });
     },
     async ownsActivation(receipt, target, info) {
       if (target === receipt.activations.companion?.path) return info.isSymbolicLink() && await readlink(target) === companionWrapper(receipt);
       if (!info.isFile()) return false;
       const entry = await readFile(target, 'utf8');
-      return entry === launcher(receipt) || entry === launcher(receipt, true);
+      if ([undefined, legacyAppImageIcon(receipt)].some(icon => entry === launcher(receipt, icon))) return true;
+      const name = /^Icon=.*\/(icon-[a-f0-9]{64}\.png)$/m.exec(entry)?.[1];
+      return Boolean(name && entry === launcher(receipt, path.join(appImageIntegration(receipt), name)));
     },
     snapshotFields: receipt => receipt.activations.companion && { needsPath: !onPath(path.dirname(receipt.activations.companion.path)) },
   };

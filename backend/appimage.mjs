@@ -25,6 +25,40 @@ export async function appImageOffset(image) {
   } finally { await file.close(); }
 }
 
+const pngSignature = Buffer.from('89504e470d0a1a0a', 'hex');
+export const isPng = bytes => Buffer.isBuffer(bytes) && bytes.subarray(0, 8).equals(pngSignature);
+const listedMembers = listing => (listing ?? '').split('\n').filter(line => line.startsWith('squashfs-root/')).map(line => line.slice('squashfs-root/'.length));
+
+export async function readAppImageIcon({ read, list }, name) {
+  const dirIcon = await read('.DirIcon');
+  if (isPng(dirIcon)) return dirIcon;
+  const entries = listedMembers(await list('*.desktop', 1)).filter(member => /^[\w.-]+\.desktop$/.test(member));
+  const desktop = entries.find(member => member === `${name}.desktop`) ?? (entries.length === 1 ? entries[0] : undefined);
+  if (!desktop) return;
+  const desktopEntry = (await read(desktop))?.toString('utf8').split(/^\[/m).find(group => /^Desktop Entry\]\r?\n/.test(group));
+  const iconValue = /^Icon=([^\r\n]+)\r?$/m.exec(desktopEntry ?? '')?.[1]?.trim();
+  if (!iconValue) return;
+  const relative = iconValue.replace(/^\//, '');
+  if (relative.includes('/') && /^(?:[\w.-]+\/)*[\w.-]+\.png$/.test(relative) &&
+      relative.split('/').every(part => part !== '.' && part !== '..')) {
+    const bytes = await read(relative);
+    if (isPng(bytes)) return bytes;
+  }
+  const icon = /^[\w.-]+$/.test(iconValue) && iconValue.replace(/\.png$/, '');
+  if (!icon || icon === '.' || icon === '..') return;
+  const rootIcon = await read(`${icon}.png`);
+  if (isPng(rootIcon)) return rootIcon;
+  const themed = listedMembers(await list(`usr/share/icons/hicolor/*/apps/${icon}.png`, 7))
+    .flatMap(member => {
+      const size = /^usr\/share\/icons\/hicolor\/([1-9]\d{0,3})x\1\/apps\/([\w.-]+)\.png$/.exec(member);
+      return size?.[2] === icon ? [{ member, size: Number(size[1]) }] : [];
+    }).sort((a, b) => b.size - a.size);
+  for (const { member } of themed.slice(0, 12)) {
+    const bytes = await read(member);
+    if (isPng(bytes)) return bytes;
+  }
+}
+
 export function hasExecutableMember(listing, member) {
   return listing.split('\n').some(line => {
     const match = /^-[r-][w-][xs]\S{6}\s+\d+\/\d+\s+\d+\s+\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}\s+squashfs-root\/(\S+)$/.exec(line);

@@ -141,13 +141,52 @@ test('AppImage repair adds the bundled icon without redownloading and keeps the 
   } });
   const apply = async action => repaired.execute((await repaired.plan({ action, componentId: receipt.id })).id);
   await apply('repair');
-  const iconPath = path.join(receipt.storePath, 'icon.png');
+  const repairedEntry = await readFile(launcher, 'utf8');
+  const iconPath = /^Icon=(.+)$/m.exec(repairedEntry)?.[1];
+  assert.ok(iconPath);
+  assert.ok(!iconPath.startsWith(`${receipt.storePath}/`), 'Repair must not modify the installed Store version');
   assert.deepEqual(await readFile(iconPath), icon);
-  assert.equal(await readFile(launcher, 'utf8'), legacy.replace('X-DotCode-Component=', `Icon=${iconPath}\nX-DotCode-Component=`));
+  assert.equal(repairedEntry, legacy.replace('X-DotCode-Component=', `Icon=${iconPath}\nX-DotCode-Component=`));
   assert.equal((await repaired.snapshot()).receipts[0].status, 'enabled');
+  await rm(iconPath);
+  await apply('repair');
+  assert.deepEqual(await readFile(iconPath), icon);
+  await writeFile(iconPath, Buffer.concat([icon, Buffer.from('user replacement')]));
+  await assert.rejects(apply('uninstall'), { code: 'CONFLICT' });
+  assert.match((await readFile(iconPath)).toString('utf8'), /user replacement/);
+  assert.ok((await stat(launcher)).isFile());
+  await writeFile(iconPath, icon);
   await apply('uninstall');
   await assert.rejects(stat(iconPath), { code: 'ENOENT' });
   assert.deepEqual(downloads, [downloadUrl, cdn]);
+});
+
+test('a non-Orca AppImage can use the PNG named by its bundled desktop entry', async t => {
+  const image = type2Image('fixture');
+  const { options } = await fixture(t, sha256(image), image);
+  const toolPackage = path.join(options.nixRoots[0], 'squashfs');
+  const tool = path.join(toolPackage, 'bin/unsquashfs');
+  await mkdir(path.dirname(tool), { recursive: true });
+  await writeFile(tool, '', { mode: 0o755 });
+  const runNix = options.run;
+  const installer = createInstaller({ ...options, run: async (file, args) => {
+    if (file === 'nix' && args[1]?.endsWith('#squashfsTools')) return { stdout: `${toolPackage}\n` };
+    if (file !== tool) return runNix(file, args);
+    const member = args.at(-1);
+    if (member === '*.desktop') return { stdout: 'squashfs-root\nsquashfs-root/viewer.desktop\n' };
+    if (member === 'viewer.desktop') return { stdout: Buffer.from('[Desktop Entry]\nType=Application\nIcon=viewer-symbol\n') };
+    if (member === 'usr/share/icons/hicolor/*/apps/viewer-symbol.png') return { stdout: 'squashfs-root/usr/share/icons/hicolor/256x256/apps/viewer-symbol.png\n' };
+    if (member === 'usr/share/icons/hicolor/256x256/apps/viewer-symbol.png') return { stdout: icon };
+    throw new Error(`No AppImage file ${member}`);
+  } });
+  const { candidates: [{ recipe }] } = await installer.detect({ githubUrl });
+  await installer.execute((await installer.plan({ action: 'install', githubUrl, recipe })).id);
+  const [receipt] = (await installer.snapshot()).receipts;
+  assert.deepEqual(Object.keys(receipt.activations), ['launcher']);
+  const launcher = await readFile(receipt.activations.launcher.path, 'utf8');
+  const iconPath = /^Icon=(.+)$/m.exec(launcher)?.[1];
+  assert.ok(iconPath);
+  assert.deepEqual(await readFile(iconPath), icon);
 });
 
 async function orcaFixture(t, payload, { localBinOnPath = true } = {}) {
@@ -203,9 +242,10 @@ test('an AppImage companion command works on PATH and follows repair, update, ro
   await rm(path.join(home, 'fake-appdir'), { recursive: true });
   assert.equal(runCli('--version'), '--version\n');
   const apply = async action => installer.execute((await installer.plan({ action, componentId: first.id })).id);
-  await rm(command);
+  await rm(firstTarget); // The PATH link is still present but its generated wrapper is missing.
   await apply('repair');
   assert.equal(await readlink(command), firstTarget);
+  assert.equal(runCli('--version'), '--version\n');
   assert.equal(downloads.length, 2);
 
   const next = type2Image('cli:second');

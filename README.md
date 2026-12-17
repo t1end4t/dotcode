@@ -323,11 +323,14 @@ DotCode records the download's SHA-256 in the Receipt and labels it **Unverified
 This badge describes digest verification, not whether the app is safe to run.
 
 DotCode obtains a pinned `unsquashfs` from Nix to read the PNG `.DirIcon` from
-supported Type 2 AppImages. Apps without a supported icon still get a launcher.
-For an AppImage with a supported companion CLI (currently `orca-ide` from Orca),
-DotCode links a Store wrapper in `~/.local/bin` if it is on the backend's PATH,
+supported Type 2 AppImages. If that is unavailable, DotCode looks for a bundled
+PNG named in the AppImage's desktop entry. Apps without a supported icon still
+get a launcher. For a supported companion CLI (currently `orca-ide` from Orca),
+DotCode links a managed wrapper in `~/.local/bin` if it is on the backend's PATH,
 or in `~/.dotcode/bin` with PATH guidance. The wrapper runs the bundled command
-through `appimage-run`, and does not depend on an existing extraction cache.
+through `appimage-run`, without depending on an existing extraction cache.
+DotCode keeps these generated files apart from the installed AppImage in the
+Store, so they can be repaired without modifying the installed version.
 
 Use **Repair** on an existing AppImage Card, or ask the Assistant for a Repair
 Plan, to restore the launcher, icon, and supported companion CLI without
