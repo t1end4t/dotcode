@@ -221,7 +221,8 @@ for (const type of ['npm', 'github']) test(`mise ${type} updates from its own so
   await apply('update');
   const second = await current();
   assert.equal(second.version, tag(2));
-  if (type === 'github') assert.match(second.recipe.source.asset, /^hi_2\.0\.0_linux_/);
+  if (type === 'github') assert.deepEqual(second.recipe, { ...first.recipe, version: 'v2.0.0',
+    source: { ...first.recipe.source, asset: first.recipe.source.asset.replace('1.2.3', '2.0.0') } });
   release(tag(3));
   await apply('update');
   assert.equal((await current()).previous.version, tag(2));

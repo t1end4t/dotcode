@@ -1,4 +1,4 @@
-import { appImageRecipe, createGithub, detectorSource, githubKey, referenceBadge, releaseAssetUrl, releaseCommand } from './github.mjs';
+import { appImageRecipe, createGithub, detectorSource, githubKey, referenceBadge, releaseAssetUrl, releaseCommand, releaseRecipe } from './github.mjs';
 import { assetDigest, miseEnv, miseRecipe, nixpkgs, validBinary } from './mise.mjs';
 import { elfInterpreter, linuxInterpreter, variantLabel } from './release.mjs';
 import { appImageCompanion, appImageOffset, companionScripts, hasExecutableMember, isPng, readAppImageIcon, shellQuote } from './appimage.mjs';
@@ -815,8 +815,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     const undo = [];
     try {
       if (receipt.kind === 'desktop-app') {
-        await prepareAppImageIntegration(candidate);
-        const command = await appImageCommand(candidate, receipt);
+        const command = await prepareAppImageCompanion(candidate, receipt);
         if (!command) delete nextActivations.companion;
         else if (!current.companion) {
           await checkAppImageCommand(command.path, saved.receipts);
@@ -1047,8 +1046,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
         const created = [];
         installed.push({ receipt, kind, created });
         if (receipt.kind === 'desktop-app') {
-          await prepareAppImageIntegration(receipt);
-          const command = await appImageCommand(receipt);
+          const command = await prepareAppImageCompanion(receipt);
           if (command) {
             await checkAppImageCommand(command.path, [...saved.receipts, ...entries.filter(item => item.receipt !== receipt).map(item => item.receipt)]);
             receipt.activations.companion = command;
@@ -1560,9 +1558,9 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
         const { release, compatible, machine } = await github.latestRelease(value.githubUrl, signal);
         if (!release || release.tag_name === receipt.version) return receipt;
         const command = installed.source.asset ? releaseCommand(installed.source.asset, receipt.version, packageName) : name;
-        const { asset, variant } = matchingReleaseAsset(compatible, installed, entry => !entry.appImage &&
+        const selected = matchingReleaseAsset(compatible, installed, entry => !entry.appImage &&
           releaseCommand(entry.asset.name, release.tag_name, packageName) === command);
-        const recipe = miseRecipe(value, type, packageName, release.tag_name, name, { asset: asset.name, variant, digest: asset.digest ?? undefined });
+        const recipe = releaseRecipe(value, release.tag_name, selected, { repo: packageName, binary: name });
         if (!recipe) throw new InstallerError('INVALID_SOURCE', 'The latest release has invalid CLI asset metadata.');
         return mise.versionReceipt(receipt.id, recipe, release.prerelease, machine);
       }
@@ -1884,10 +1882,14 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     await unlink(target);
   }
 
+  async function prepareAppImageCompanion(receipt, current = receipt) {
+    await prepareAppImageIntegration(receipt);
+    return appImageCommand(receipt, current);
+  }
+
   async function repairAppImage(receipt, current, saved) {
     await appImage.verifyStore(receipt);
-    await prepareAppImageIntegration(receipt);
-    const command = await appImageCommand(receipt);
+    const command = await prepareAppImageCompanion(receipt);
     if (receipt.activations.companion && !command) fail('INVALID_SOURCE', 'Could not restore the bundled companion CLI. Check that the pinned extractor is available and retry Repair.');
     if (command && !current.companion?.enabled) await checkAppImageCommand(command.path, saved.receipts.filter(item => item.id !== receipt.id));
     const target = current.launcher.path;
@@ -1988,8 +1990,8 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
       const value = source(receipt.recipe.source);
       const { release, compatible } = await github.latestRelease(value.githubUrl, signal);
       if (!release || release.tag_name === receipt.version) return receipt;
-      const { asset, variant } = matchingReleaseAsset(compatible, receipt.recipe, entry => entry.appImage);
-      const recipe = appImageRecipe(value, release.tag_name, asset.name, asset.size, asset.digest ?? undefined, variant);
+      const selected = matchingReleaseAsset(compatible, receipt.recipe, entry => entry.appImage);
+      const recipe = releaseRecipe(value, release.tag_name, selected);
       if (!recipe) throw new InstallerError('INVALID_SOURCE', 'The latest release has invalid AppImage metadata.');
       return appImage.versionReceipt(receipt.id, recipe);
     },

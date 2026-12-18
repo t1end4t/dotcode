@@ -25,6 +25,12 @@ export function appImageRecipe(source, version, asset, size, digest, variant) {
     ...(variant !== undefined && { variant }) };
 }
 
+export function releaseRecipe(source, version, { asset, variant, appImage }, cli) {
+  const digest = asset.digest ?? undefined;
+  return appImage ? appImageRecipe(source, version, asset.name, asset.size, digest, variant)
+    : miseRecipe(source, 'github', cli.repo, version, cli.binary, { asset: asset.name, variant, digest });
+}
+
 export const releaseAssetUrl = ({ source, version }) => `${source.githubUrl}/releases/download/${encodeURIComponent(version)}/${encodeURIComponent(source.asset)}`;
 
 const releaseAssets = release => !release?.draft && Array.isArray(release?.assets) ? release.assets.filter(asset =>
@@ -379,10 +385,10 @@ export function createGithub({ fetchRemote = globalThis.fetch, now = Date.now, g
     }
     // mise's Go backend compiles source. Use the GitHub backend for prebuilt release assets instead.
     const releaseCandidates = new Map();
-    for (const { asset, variant, confidence, appImage } of compatible) {
+    for (const candidate of compatible) {
+      const { asset, confidence, appImage } = candidate;
       const binary = releaseNames.size === 1 ? releaseBinary : releaseCommand(asset.name, release.tag_name, repo);
-      const recipe = appImage ? appImageRecipe(source, release.tag_name, asset.name, asset.size, asset.digest ?? undefined, variant)
-        : miseRecipe(source, 'github', repo, release.tag_name, binary, { asset: asset.name, variant, digest: asset.digest ?? undefined });
+      const recipe = releaseRecipe(source, release.tag_name, candidate, { repo, binary });
       if (!recipe) {
         excludedAssets.push({ asset: asset.name, reason: 'Missing or unsupported release metadata.' });
         continue;

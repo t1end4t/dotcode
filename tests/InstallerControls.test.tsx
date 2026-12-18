@@ -249,6 +249,12 @@ test('explicit installer actions execute only the returned plan ID and surface t
     ['/api/installer/plan', { action: 'disable', componentId: 'review', agent: 'codex' }],
     ['/api/installer/execute', { planId: 'server-plan' }],
   ]);
+  const uninstall = { id: 'remove-service', action: 'uninstall', dataPaths: ['/fixture/service.env'] };
+  globalThis.fetch = async url => {
+    assert.equal(url, '/api/installer/plan', 'Uninstall must not execute before review of optional data removal.');
+    return Response.json(uninstall);
+  };
+  assert.deepEqual((await executeInstallerAction({ action: 'uninstall', componentId: 'service' })).approval, uninstall);
   globalThis.fetch = async () => new Response(JSON.stringify({ code: 'CONFLICT', error: 'Foreign directory.' }), { status: 409 });
   await assert.rejects(executeInstallerAction({ action: 'uninstall', componentId: 'review' }), { code: 'CONFLICT', message: 'Foreign directory.' });
 });
