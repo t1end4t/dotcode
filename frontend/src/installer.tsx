@@ -112,6 +112,19 @@ async function postInstaller(route: string, value: Record<string, unknown>) {
   return data;
 }
 
+function useInstallerRequest(fallbackError = 'Installer request failed.') {
+  const [working, setWorking] = useState(false);
+  const [error, setError] = useState('');
+  const run = async (operation: () => Promise<void>) => {
+    setWorking(true);
+    setError('');
+    try { await operation(); }
+    catch (failure) { setError(failure instanceof Error ? failure.message : fallbackError); }
+    finally { setWorking(false); }
+  };
+  return { working, error, setError, run };
+}
+
 export async function executeInstallerAction(body: Record<string, unknown>): Promise<InstallerResult> {
   const plan = await postInstaller('plan', body);
   if (body.action === 'attach-model' || body.action === 'delete-model') return { approval: { ...plan, action: body.action, modelPath: body.modelPath, componentId: body.componentId } };
@@ -182,22 +195,19 @@ export function Services({ receipts, loaded, onChanged, onAttach }: { receipts: 
   const clis = receipts.filter(receipt => receipt.kind === 'cli');
   const available = clis.filter(cli => cli.status === 'enabled' && !services.some(service => service.recipe.cliId === cli.id));
   const dialog = useRef<HTMLDialogElement>(null);
-  const [working, setWorking] = useState(false);
-  const [error, setError] = useState('');
-  const create = async (event: React.FormEvent<HTMLFormElement>) => {
+  const { working, error, setError, run } = useInstallerRequest('Could not create service.');
+  const create = (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (working) return;
     const fields = new FormData(event.currentTarget);
     const args = String(fields.get('args')).split(/\r?\n/).filter(Boolean);
     const port = String(fields.get('port'));
     const secretKeys = String(fields.get('secretKeys')).split(/\s+/).filter(Boolean);
-    setWorking(true); setError('');
-    try {
+    return run(async () => {
       await executeInstallerAction({ action: 'create-service', componentId: fields.get('cli'), args, secretKeys, ...(port && { port: Number(port) }) });
       dialog.current?.close();
       await onChanged();
-    } catch (failure) { setError(failure instanceof Error ? failure.message : 'Could not create service.'); }
-    finally { setWorking(false); }
+    });
   };
   return <>
     <div className="library-heading"><div><h1>Services</h1><p>{loaded ? `${services.filter(receipt => serviceRunning(receipt.service.state)).length} running · ${services.length} configured` : 'Manage services created from installed CLIs.'}</p></div><button className="button primary" disabled={!loaded || working} onClick={() => { setError(''); dialog.current?.querySelector('form')?.reset(); dialog.current?.showModal(); }}><Plus size={16} />Create service</button></div>
@@ -217,8 +227,7 @@ export function Services({ receipts, loaded, onChanged, onAttach }: { receipts: 
 }
 
 function ServiceControls({ receipt, cli, onChanged, onAttach }: { receipt: ServiceReceipt; cli?: CliReceipt; onChanged: () => Promise<void>; onAttach: Attach }) {
-  const [working, setWorking] = useState(false);
-  const [actionError, setActionError] = useState('');
+  const { working, error: actionError, run } = useInstallerRequest('Service action failed.');
   const [notice, setNotice] = useState('');
   const [approval, setApproval] = useState<UninstallPlan>();
   const locked = working || Boolean(approval);
@@ -230,16 +239,13 @@ function ServiceControls({ receipt, cli, onChanged, onAttach }: { receipt: Servi
   const failed = info.state === 'failed';
   const blocked = locked || Boolean(info.error);
   const attachment: WorkspaceAttachment = { kind: 'service', id: receipt.id, label: receipt.name };
-  const apply = async (operation: () => Promise<InstallerResult>) => {
-    setWorking(true); setActionError(''); setNotice(''); setApproval(undefined);
-    try {
-      const result = await operation();
-      if (result.approval && 'dataPaths' in result.approval) setApproval(result.approval);
-      else await onChanged();
-      setNotice(result.warnings?.join(' ') ?? '');
-    } catch (error) { setActionError(error instanceof Error ? error.message : 'Service action failed.'); }
-    finally { setWorking(false); }
-  };
+  const apply = (operation: () => Promise<InstallerResult>) => run(async () => {
+    setNotice(''); setApproval(undefined);
+    const result = await operation();
+    if (result.approval && 'dataPaths' in result.approval) setApproval(result.approval);
+    else await onChanged();
+    setNotice(result.warnings?.join(' ') ?? '');
+  });
   const change = (action: string, fields = {}) => void apply(() => executeInstallerAction({ action, componentId: receipt.id, ...fields }));
   const planRemoval = () => void apply(async () => {
     const plan = await postInstaller('plan', { action: 'uninstall', componentId: receipt.id });
@@ -317,8 +323,7 @@ export function ModelList({ models, services, locked, onAction, onAttach, onTry 
 
 export function Models({ receipts, onChanged, onAttach }: { receipts: Receipt[]; onChanged: () => Promise<void>; onAttach: Attach }) {
   const [models, setModels] = useState<Model[]>();
-  const [error, setError] = useState('');
-  const [working, setWorking] = useState(false);
+  const { working, error, setError, run } = useInstallerRequest();
   const [approval, setApproval] = useState<ModelPlan>();
   const [refresh, setRefresh] = useState(0);
   useEffect(() => {
@@ -333,21 +338,16 @@ export function Models({ receipts, onChanged, onAttach }: { receipts: Receipt[];
   const { services, error: serviceError } = useServiceStates(receipts);
   const active = services.filter(service => service.recipe.modelPath && serviceRunning(service.service.state));
   const diskBytes = models?.reduce((sum, model) => sum + model.size, 0);
-  const action = async (body: Record<string, unknown>) => {
-    setWorking(true); setError('');
-    try {
-      const result = await executeInstallerAction(body);
-      if (result.approval && (result.approval.action === 'attach-model' || result.approval.action === 'delete-model')) setApproval(result.approval);
-    } catch (failure) { setError(failure instanceof Error ? failure.message : 'Installer request failed.'); }
-    finally { setWorking(false); }
-  };
-  const approve = async () => {
-    if (!approval) return;
-    setWorking(true); setError('');
-    try { await postInstaller('execute', { planId: approval.id }); setApproval(undefined); setRefresh(value => value + 1); await onChanged(); }
-    catch (failure) { setError(failure instanceof Error ? failure.message : 'Installer request failed.'); }
-    finally { setWorking(false); }
-  };
+  const action = (body: Record<string, unknown>) => run(async () => {
+    const result = await executeInstallerAction(body);
+    if (result.approval && (result.approval.action === 'attach-model' || result.approval.action === 'delete-model')) setApproval(result.approval);
+  });
+  const approve = () => approval && run(async () => {
+    await postInstaller('execute', { planId: approval.id });
+    setApproval(undefined);
+    setRefresh(value => value + 1);
+    await onChanged();
+  });
   return <ModelWorkspace onAttach={onAttach} local={{
     runningCount: active.length,
     fileCount: models?.length,
@@ -393,8 +393,7 @@ export function Models({ receipts, onChanged, onAttach }: { receipts: Receipt[];
 }
 
 export function InstallerControls({ item, onChanged, onInstall, installDisabled }: { item: ManageableItem; onChanged: () => Promise<void>; onInstall?: (kind?: InstallKind) => void; installDisabled?: boolean }) {
-  const [working, setWorking] = useState(false);
-  const [error, setError] = useState('');
+  const { working, error, run } = useInstallerRequest();
   const [notice, setNotice] = useState('');
   const [approval, setApproval] = useState<UpdatePlan | UninstallPlan>();
   const receipts = item.installedComponents ?? [];
@@ -418,20 +417,16 @@ export function InstallerControls({ item, onChanged, onInstall, installDisabled 
     return <button key={kind} type="button" disabled={working || Boolean(approval) || installDisabled} className={`rt-button${kind ? ' component-install' : ' rt-primary'}`}
       aria-label={kind ? `Install ${label}` : undefined} onClick={() => onInstall?.(kind)}>{Icon && <Icon size={15} aria-hidden="true" />}{label}</button>;
   };
-  const apply = async (operation: () => Promise<InstallerResult>) => {
+  const apply = (operation: () => Promise<InstallerResult>) => {
     if (working) return;
-    setWorking(true);
-    setError('');
-    setNotice('');
-    setApproval(undefined);
-    try {
+    return run(async () => {
+      setNotice('');
+      setApproval(undefined);
       const result = await operation();
       if (result.approval && ('componentName' in result.approval || 'dataPaths' in result.approval)) setApproval(result.approval);
       else if (!result.message) await onChanged();
       setNotice([result.message, ...result.warnings ?? []].filter(Boolean).join(' '));
-    } catch (failure) {
-      setError(failure instanceof Error ? failure.message : 'Installer request failed.');
-    } finally { setWorking(false); }
+    });
   };
   const act = (body: Record<string, unknown>) => apply(() => executeInstallerAction(body));
   const locked = working || Boolean(approval);

@@ -294,6 +294,28 @@ test('repair adds a newly supported companion to an existing Receipt without rep
   assert.equal((await installer.snapshot()).receipts[0].activations.companion.enabled, true);
 });
 
+test('repair refuses to drop a recorded companion when it cannot restore its files', async t => {
+  const { installer, options, downloads, bin } = await orcaFixture(t, type2Image('cli:first'));
+  const { candidates: [{ recipe }] } = await installer.detect({ githubUrl: orcaUrl });
+  await installer.execute((await installer.plan({ action: 'install', githubUrl: orcaUrl, recipe })).id);
+  const [receipt] = (await installer.snapshot()).receipts;
+  const command = path.join(bin, 'orca-ide');
+  const wrapper = await readlink(command);
+  const launcher = receipt.activations.launcher.path;
+  const originalEntry = await readFile(launcher, 'utf8');
+  const receiptPath = path.join(options.directory, 'receipts.json');
+  const originalReceipt = await readFile(receiptPath, 'utf8');
+  await rm(wrapper);
+  const unavailableExtractor = createInstaller({ ...options, run: (file, args, config) =>
+    file === 'nix' && args[1]?.endsWith('#squashfsTools') ? Promise.resolve({}) : options.run(file, args, config) });
+  const plan = await unavailableExtractor.plan({ action: 'repair', componentId: receipt.id });
+  await assert.rejects(unavailableExtractor.execute(plan.id), { code: 'INVALID_SOURCE', message: /Could not restore the bundled companion CLI/ });
+  assert.equal(await readlink(command), wrapper);
+  assert.equal(await readFile(launcher, 'utf8'), originalEntry);
+  assert.equal(await readFile(receiptPath, 'utf8'), originalReceipt);
+  assert.equal(downloads.length, 2);
+});
+
 test('an AppImage release that drops a companion CLI removes its command until rollback', async t => {
   const payload = type2Image('cli:first');
   const { installer, publish, bin } = await orcaFixture(t, payload);
@@ -335,9 +357,11 @@ test('AppImage updates verify before switching, retain one rollback, and carry i
   assert.deepEqual(await current(), first);
   assert.equal(await readFile(launcher, 'utf8'), original);
 
-  publish('v2.0.0', digest);
+  publish('v2.0.0', `sha256:${digest.slice(7).toUpperCase()}`);
   await apply('update');
   const second = await current();
+  assert.deepEqual(second.recipe, { ...first.recipe, version: 'v2.0.0',
+    source: { ...first.recipe.source, asset: asset.replace('Viewer-', 'Viewer-v2.0.0-'), digest } });
   assert.equal(second.version, 'v2.0.0');
   assert.equal(second.unverified, false);
   assert.equal(second.previous.unverified, true);
