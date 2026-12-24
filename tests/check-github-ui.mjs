@@ -682,12 +682,20 @@ try {
   command('wait', '--text', 'Installations were not changed.');
   assert.equal(evaluate(`return !!document.querySelector(${JSON.stringify(legacyCard)});`), false);
   assert.equal(evaluate('return window.__savedCards.length;'), savedBefore - 1);
+  navigate('services', 'Services');
+  command('wait', '--selector', service);
   evaluate(`
     if (document.querySelector('#assistant').hidden) document.querySelector('.assistant-toggle').click();
     return true;
   `);
+  click('[aria-label="Remove review.service (Service) from chat"]');
   sendChat('Stop this example.');
   command('wait', '--text', 'Read installed Components…');
+  if (evaluate('return matchMedia("(max-width: 800px)").matches;')) click('[aria-label="Close assistant"]');
+  click('[aria-label="Attach review.service to chat"]');
+  assert.match(evaluate('return document.querySelector(".workspace-attachments").textContent;'), /Service.*review\.service/);
+  assert.equal(lastRequest().message, 'Stop this example.');
+  assert.equal(lastRequest().workspace, undefined, 'Attaching during a response does not change the submitted request');
   click('[aria-label="Stop response"]');
   command('wait', '--text', 'Response stopped.');
   assert.equal(evaluate(`return window.__chatAborted && document.querySelector('#chat-input').value === 'Stop this example.';`), true);

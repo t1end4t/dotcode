@@ -411,12 +411,12 @@ function Prototype({ catalog }: { catalog?: ReturnType<typeof useCatalog> }) {
     else if (chatOpen) focusComposer();
   };
   const attachWorkspace = (item: WorkspaceAttachment) => {
-    if (chatPending || catalog && !['service', 'model', 'unmanaged'].includes(item.kind)) return;
-    setHistoryOpen(false);
-    if (workspaceAttachments.some(entry => attachmentKey(entry) === attachmentKey(item))) { setChatOpen(true); if (chatOpen) focusComposer(); return; }
-    if (workspaceAttachments.length >= workspaceAttachmentLimit) { setAnnouncement(`Attach up to ${workspaceAttachmentLimit} workspace items at a time.`); return; }
-    setScope(previous => updateChatScope(previous, { workspace: [...(previous.workspace ?? []), item], installCardId: null }));
+    if (catalog && !['service', 'model', 'unmanaged'].includes(item.kind)) return;
+    const attached = workspaceAttachments.some(entry => attachmentKey(entry) === attachmentKey(item));
+    if (!attached && workspaceAttachments.length >= workspaceAttachmentLimit) { setAnnouncement(`Attach up to ${workspaceAttachmentLimit} workspace items at a time.`); return; }
+    setScope(previous => updateChatScope(previous, { workspace: attached ? previous.workspace : [...(previous.workspace ?? []), item], installCardId: null }));
     setContextRepo(null);
+    setHistoryOpen(false);
     setChatOpen(true);
     if (chatOpen) focusComposer();
   };
