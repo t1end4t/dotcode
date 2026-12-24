@@ -236,11 +236,12 @@ function Prototype({ catalog }: { catalog?: ReturnType<typeof useCatalog> }) {
   const linkedPlanId = /^#plan-([\w-]+)$/.exec(hash)?.[1];
   const latestReply = messages.filter(message => message.role === "assistant").at(-1);
   const chatPlanIds = new Set(messages.flatMap(message => message.planIds ?? []));
+  const savedPlanIds = new Set(chatHistory.chats.flatMap(entry => entry.messages.flatMap(message => message.planIds ?? [])));
   const otherPlanIds = [...new Set([
-    ...(plans ?? []).map(plan => plan.id), ...Object.keys(planFeedback), ...(linkedPlanId ? [linkedPlanId] : []),
-  ].filter(id => !chatPlanIds.has(id)))];
-  const pendingPlans = (plans ?? []).filter(plan => plan.expiresAt > Date.now() && !planFeedback[plan.id]?.notice);
-  const awaitingReview = pendingPlans.filter(plan => plan.id !== decidingPlan?.id);
+    ...(plans ?? []).map(plan => plan.id), ...Object.keys(planFeedback),
+  ].filter(id => !savedPlanIds.has(id)).concat(linkedPlanId && !chatPlanIds.has(linkedPlanId) ? [linkedPlanId] : []))];
+  const visiblePlan = (id: string) => chatPlanIds.has(id) || otherPlanIds.includes(id);
+  const awaitingReview = (plans ?? []).filter(plan => visiblePlan(plan.id) && plan.id !== decidingPlan?.id && plan.expiresAt > Date.now() && !planFeedback[plan.id]?.notice);
   const jumpToChat = (id: string) => {
     const target = document.getElementById(id);
     target?.focus({ preventScroll: true });
@@ -592,7 +593,7 @@ function Prototype({ catalog }: { catalog?: ReturnType<typeof useCatalog> }) {
     const plan = pending ?? feedback?.plan;
     const busy = decidingPlan?.id === id;
     const progress = decidingPlan?.decision === 'reject' ? 'Rejecting Plan…' : plan?.action === 'install' ? 'Installing…' : 'Applying Plan…';
-    const reviewable = pendingPlans.some(plan => plan.id === id) && pending;
+    const reviewable = pending && pending.expiresAt > Date.now() && !feedback?.notice;
     return <section key={id} id={`plan-${id}`} className="chat-plan" tabIndex={-1} aria-label="Plan review">
       <strong>{plan?.action === 'terminal' ? 'Run terminal command' : plan?.action === 'adopt-service' ? 'Adopt existing service' : plan?.action === 'add-to-library' ? 'Add to Library' : plan && 'components' in plan ? `Install ${plan.components.length} Components` : "Plan review"}</strong>
       {plan && ('components' in plan
@@ -694,8 +695,8 @@ function Prototype({ catalog }: { catalog?: ReturnType<typeof useCatalog> }) {
         {!historyOpen && <div className="chat-turn-bar" role="group" aria-label="Conversation shortcuts">
           <span>{catalog ? 'Codex · Request-based' : 'Sample workspace'}</span>
           {awaitingReview.length > 0 && <button type="button" className="button chat-review-link" onClick={() => jumpToChat(`plan-${awaitingReview[0].id}`)}>Review Plan{awaitingReview.length > 1 && ` (${awaitingReview.length})`}</button>}
-          {decidingPlan && <button type="button" className="button" onClick={() => jumpToChat(`plan-${decidingPlan.id}`)}>Plan in progress</button>}
-          {!decidingPlan && latestPlanResult && <button type="button" className="button" onClick={() => jumpToChat(`plan-${latestPlanResult}`)}>Latest Plan result</button>}
+          {decidingPlan && visiblePlan(decidingPlan.id) && <button type="button" className="button" onClick={() => jumpToChat(`plan-${decidingPlan.id}`)}>Plan in progress</button>}
+          {!decidingPlan && latestPlanResult && visiblePlan(latestPlanResult) && <button type="button" className="button" onClick={() => jumpToChat(`plan-${latestPlanResult}`)}>Latest Plan result</button>}
           {(chatPending || latestReply) && <button type="button" className="button" onClick={() => jumpToChat(chatPending ? 'chat-current-turn' : 'chat-latest-reply')}>{chatPending ? 'Current activity' : 'Latest reply'}</button>}
         </div>}
         {historyIssue && <p className="chat-history-warning" role="status">{historyIssue}</p>}

@@ -703,9 +703,12 @@ try {
       && reply.querySelector('ol li').textContent === 'Open a terminal.' && reply.querySelector('table td').textContent === 'ripgrep'
       && block.querySelector('code').textContent.trim() === 'rg --files';
   `), true);
-  const activity = '.chat-message.assistant:last-child .chat-activity';
+  const activity = '.chat-message.assistant:last-child .chat-activity details';
   click(`${activity} summary`);
   assert.match(evaluate(`return document.querySelector('${activity}[open]').textContent;`), /Read installed ComponentsDone/);
+  click('.chat-turn-bar button:last-child');
+  assert.equal(evaluate('return document.activeElement.id;'), 'chat-latest-reply');
+  assert.match(evaluate('return document.querySelector(".chat-messages").textContent;'), /Response stopped\./, 'A later reply does not erase an interrupted turn');
   evaluate(`
     const log = document.querySelector('.chat-messages');
     log.querySelector('.chat-message.assistant:last-child').scrollIntoView({ block: 'start' });
