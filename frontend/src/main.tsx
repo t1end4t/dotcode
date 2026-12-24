@@ -1,8 +1,8 @@
 // The app uses the Library UI with persisted Cards; standalone prototype mode keeps its fixtures.
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { createRoot } from "react-dom/client";
-import { ArrowRight, ArrowUp, ArrowUpRight, BookOpen, Check, ChevronDown, Download, Github, HardDrive, History, Library, Server, Cpu, MessageSquare, Monitor, PanelRightClose, PanelRightOpen, Plus, Search, Settings, Square, SquarePen, Star, Terminal, Trash2, Upload, X, Zap } from "lucide-react";
+import { ArrowRight, ArrowUp, ArrowUpRight, BookOpen, Check, ChevronDown, CircleAlert, CircleCheck, Download, FileText, Github, HardDrive, History, Library, Server, Cpu, MessageSquare, Monitor, PanelRightClose, PanelRightOpen, Plus, Search, Settings, Square, SquarePen, Star, Terminal, Trash2, Upload, X, Zap } from "lucide-react";
 import "./index.css";
 import { readApiJson, useCatalog } from "./useCatalog";
 import { InstallerControls, Models, Services, displayVersion, installationState, primaryReceipt, type InstallKind } from "./installer";
@@ -118,7 +118,9 @@ function ConnectedLibrary() {
   return <Prototype catalog={catalog} />;
 }
 
-function Prototype({ catalog }: { catalog?: ReturnType<typeof useCatalog> }) {
+const DockedConversation = lazy(() => import('./components/AssistantPrototype').then(module => ({ default: module.AssistantPrototype })));
+
+function Prototype({ catalog, dockedPreview = false }: { catalog?: ReturnType<typeof useCatalog>; dockedPreview?: boolean }) {
   const [hash, setHash] = useState(() => window.location.hash);
   const [view, viewLabel] = workspaceViews.find(([id]) => hash === `#${id}`) ?? workspaceViews[0];
   const main = useRef<HTMLElement>(null);
@@ -594,15 +596,19 @@ function Prototype({ catalog }: { catalog?: ReturnType<typeof useCatalog> }) {
     const busy = decidingPlan?.id === id;
     const progress = decidingPlan?.decision === 'reject' ? 'Rejecting Plan…' : plan?.action === 'install' ? 'Installing…' : 'Applying Plan…';
     const reviewable = pending && pending.expiresAt > Date.now() && !feedback?.notice;
-    return <section key={id} id={`plan-${id}`} className="chat-plan" tabIndex={-1} aria-label="Plan review">
-      <strong>{plan?.action === 'terminal' ? 'Run terminal command' : plan?.action === 'adopt-service' ? 'Adopt existing service' : plan?.action === 'add-to-library' ? 'Add to Library' : plan && 'components' in plan ? `Install ${plan.components.length} Components` : "Plan review"}</strong>
+    const resultTone = feedback?.error ? 'failed' : feedback?.notice ? feedback.notice === 'Plan rejected.' ? 'neutral' : 'done' : undefined;
+    return <section key={id} id={`plan-${id}`} className="chat-plan" data-pending={Boolean(reviewable && !busy)} tabIndex={-1} aria-label="Plan review">
+      <header className="chat-plan-header">
+        <span><FileText size={14} aria-hidden="true" />{reviewable && !busy ? 'Proposed change' : 'Plan review'}</span>
+        {plan && <h3>{plan.action === 'terminal' ? 'Run terminal command' : plan.action === 'adopt-service' ? 'Adopt existing service' : plan.action === 'add-to-library' ? 'Add to Library' : 'components' in plan ? `Install ${plan.components.length} Components` : 'Review the requested change'}</h3>}
+      </header>
       {plan && ('components' in plan
         ? <ul>{plan.components.map(component => <li key={component.componentId}>{component.description} Version <code>{displayVersion(component.version)}</code></li>)}</ul>
         : <p>{plan.description}{plan.action === "install" && plan.version && <> Version <code>{displayVersion(plan.version)}</code>.</>}</p>)}
       {plan && 'command' in plan && <><p>Working directory: <code>{plan.cwd}</code></p><pre className="terminal-output" tabIndex={0}><code>{plan.command}</code></pre></>}
-      {busy ? <p role="status">{progress}</p> : feedback?.notice ? <p role="status">{feedback.notice}</p>
+      {busy ? <p role="status">{progress}</p> : feedback?.notice ? <p role="status" className="chat-plan-result" data-tone={resultTone}>{resultTone === 'done' && <CircleCheck size={15} aria-hidden="true" />}{feedback.notice}</p>
         : !reviewable && !feedback?.error ? <p role="status">{plans === null ? "Checking Plan status…" : "This Plan is no longer pending."}</p> : null}
-      {feedback?.error && <p role="alert" className="chat-error">{feedback.error}</p>}
+      {feedback?.error && <p role="alert" className="chat-plan-result" data-tone={resultTone}><CircleAlert size={15} aria-hidden="true" />{feedback.error}</p>}
       {feedback?.output && <details className="chat-evidence"><summary>Command output (local)</summary><pre className="terminal-output" tabIndex={0}>{feedback.output}</pre></details>}
       {reviewable && <>
         <small>Expires at <time dateTime={new Date(pending.expiresAt).toISOString()}>{new Date(pending.expiresAt).toLocaleTimeString()}</time></small>
@@ -683,8 +689,9 @@ function Prototype({ catalog }: { catalog?: ReturnType<typeof useCatalog> }) {
         if (historyOpen) { event.preventDefault(); setHistoryOpen(false); historyButton.current?.focus(); }
         else if (!discoveryOpen) closeChat();
       }}>
+        {dockedPreview ? <Suspense fallback={<p role="status">Loading preview…</p>}><DockedConversation docked onClose={closeChat} /></Suspense> : <>
         <header className="assistant-header">
-          <div><MessageSquare size={16} aria-hidden="true" /><h2>Assistant</h2></div>
+          <div className="chat-heading"><h2>Assistant</h2><p>{catalog ? 'Codex · Request-based' : 'Sample workspace'}</p></div>
           <div className="chat-header-actions">
             <button type="button" className="icon-button" title="New chat" aria-label="New chat" disabled={chatPending} onClick={startNewChat}><SquarePen size={17} /></button>
             <button ref={historyButton} type="button" className="icon-button" title="Chat history" aria-label="Chat history" aria-expanded={historyOpen} aria-controls="chat-history" disabled={chatPending} onClick={() => setHistoryOpen(open => !open)}><History size={17} /></button>
@@ -692,8 +699,7 @@ function Prototype({ catalog }: { catalog?: ReturnType<typeof useCatalog> }) {
             <button type="button" className="icon-button" title="Close assistant" onClick={closeChat} aria-label="Close assistant"><PanelRightClose size={17} /></button>
           </div>
         </header>
-        {!historyOpen && <div className="chat-turn-bar" role="group" aria-label="Conversation shortcuts">
-          <span>{catalog ? 'Codex · Request-based' : 'Sample workspace'}</span>
+        {!historyOpen && (awaitingReview.length > 0 || decidingPlan && visiblePlan(decidingPlan.id) || latestPlanResult && visiblePlan(latestPlanResult) || chatPending || latestReply) && <div className="chat-turn-bar" role="group" aria-label="Conversation shortcuts">
           {awaitingReview.length > 0 && <button type="button" className="button chat-review-link" onClick={() => jumpToChat(`plan-${awaitingReview[0].id}`)}>Review Plan{awaitingReview.length > 1 && ` (${awaitingReview.length})`}</button>}
           {decidingPlan && visiblePlan(decidingPlan.id) && <button type="button" className="button" onClick={() => jumpToChat(`plan-${decidingPlan.id}`)}>Plan in progress</button>}
           {!decidingPlan && latestPlanResult && visiblePlan(latestPlanResult) && <button type="button" className="button" onClick={() => jumpToChat(`plan-${latestPlanResult}`)}>Latest Plan result</button>}
@@ -734,8 +740,9 @@ function Prototype({ catalog }: { catalog?: ReturnType<typeof useCatalog> }) {
               })}</ul>}
               <p>{message.text}</p>
             </> : <>
-              <ChatActivity steps={message.steps ?? []} />
+              <div className="chat-message-meta" aria-hidden="true"><MessageSquare size={14} />Assistant</div>
               {message.interrupted ? <p className="chat-error" role="status">{message.text}</p> : <ChatReply text={message.text} />}
+              <ChatActivity steps={message.steps ?? []} />
               {message.planIds?.map(reviewPlan)}
               {!!message.choices?.length && message.choiceGeneration === scope.choiceGeneration && !pendingPrompt && index === messages.length - 1 && <div className="chat-choices" role="group" aria-label="Suggested answers">
                 {message.choices.map(choice => <button key={choice.label} className="chat-choice" disabled={chatPending} onClick={() => answerChoice(choice)}><strong>{choice.label}</strong>{choice.description && <span>{choice.description}</span>}</button>)}
@@ -746,12 +753,14 @@ function Prototype({ catalog }: { catalog?: ReturnType<typeof useCatalog> }) {
           </article>)}
           {otherPlanIds.length > 0 && <div className="chat-message assistant" aria-label="Other Plans">{otherPlanIds.map(reviewPlan)}</div>}
           {chatPending && <div id="chat-current-turn" className="chat-message assistant" tabIndex={-1}>
+            <div className="chat-message-meta" aria-hidden="true"><MessageSquare size={14} />Assistant</div>
             <ChatActivity steps={steps} status={chatStatus} />
           </div>}
         </div>
         {!historyOpen && <>
         {installCardId && !context && catalog?.catalogLoaded && <div className="chat-context"><div><span>Install Card is no longer in the Library.</span><button type="button" className="icon-button" aria-label="Remove repository context" disabled={chatPending} onClick={() => { setContextRepo(null); setInstallCardId(null); focusComposer(); }}><X size={13} /></button></div></div>}
         {context && <div className="chat-context"><div><Github size={14} /><strong>{context.name}</strong><button className="icon-button" aria-label="Remove repository context" disabled={chatPending} onClick={() => { setContextRepo(null); setInstallCardId(null); focusComposer(); }}><X size={13} /></button></div><span>{context.repo}</span><div className="context-actions">{!catalog && !context.referenceBadge && context.state !== "unmanaged" && (context.state === "available" ? ["install"] as const : [context.state === "enabled" ? "disable" : "enable"] as const).map(action => <button key={action} className="button" disabled={context.backend === "—"} onClick={() => { const result = act(context, action); setMessages(previous => [...previous, { role: "assistant", text: `${result} Simulated action; your machine is unchanged.` }]); }}>{actionLabels[action]} {context.name}</button>)}<span className={`status ${context.state}`}><span className="status-dot" />{context.referenceBadge ? "Not installable" : stateLabels[context.state]}</span></div></div>}
+        <form className="chat-composer" onSubmit={submitChat}>
         {attachments.length > 0 && context && catalog && <p id="attachment-scope" className="chat-scope-note">Remove Install context to ask about attached repositories.</p>}
         {attachments.length > 0 && <ul className="chat-context chat-attachments" aria-label="Attached repositories" aria-describedby={context && catalog ? "attachment-scope" : undefined}>{attachments.map(url => <li key={url}>
           <Github size={13} aria-hidden="true" /><span>{repoLabel(url)}</span><button type="button" className="icon-button" aria-label={`Remove ${repoLabel(url)} from chat`} onClick={() => {
@@ -762,9 +771,8 @@ function Prototype({ catalog }: { catalog?: ReturnType<typeof useCatalog> }) {
         {!installCardId && workspaceAttachments.length > 0 && <ul className="chat-context chat-attachments workspace-attachments" aria-label="Attached workspace items">{workspaceAttachments.map(item => <li key={attachmentKey(item)} title={item.id}>
           <span><small>{attachmentKinds[item.kind]}</small>{item.label}</span><button type="button" className="icon-button" disabled={chatPending} aria-label={`Remove ${item.label} (${attachmentKinds[item.kind]}) from chat`} onClick={() => { setScope(previous => updateChatScope(previous, { workspace: previous.workspace?.filter(entry => attachmentKey(entry) !== attachmentKey(item)) })); focusComposer(); }}><X size={13} aria-hidden="true" /></button>
         </li>)}</ul>}
-        <form className="chat-composer" onSubmit={submitChat}>
           <label className="sr-only" htmlFor="chat-input">Message assistant</label>
-          <textarea ref={chatInput} id="chat-input" value={draft} onChange={event => setDraft(event.target.value)} placeholder="Ask about your tools…" rows={2} maxLength={4000} readOnly={chatPending} onKeyDown={event => { if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); event.currentTarget.form?.requestSubmit(); } }} />
+          <textarea ref={chatInput} id="chat-input" value={draft} onChange={event => setDraft(event.target.value)} placeholder="Ask a question or add context…" rows={1} maxLength={4000} readOnly={chatPending} onKeyDown={event => { if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); event.currentTarget.form?.requestSubmit(); } }} />
           <div><span>{catalog ? "Attachments are sent with your message" : "Sample workspace · no AI connected"}</span>
             {chatPending ? <button className="send-button" type="button" aria-label="Stop response" onClick={() => { chatRequest.current?.abort(); focusComposer(); }}><Square size={14} fill="currentColor" /></button>
               : <button className="send-button" type="submit" disabled={!draft.trim()} aria-label="Send message"><ArrowUp size={17} /></button>}
@@ -778,6 +786,7 @@ function Prototype({ catalog }: { catalog?: ReturnType<typeof useCatalog> }) {
             <footer><button type="button" className="button" autoFocus onClick={() => clearChatDialog.current?.close()}>Cancel</button><button className="button danger">Clear chat</button></footer>
           </form>
         </WorkspaceDialog>
+        </>}
       </aside>, assistantHost)}
     </div>
     <WorkspaceDialog title="Settings" dialogRef={settingsDialog} onClose={clearSettings}>
@@ -833,5 +842,5 @@ const assistantVariant = new URLSearchParams(window.location.search).get('varian
 if (import.meta.env.DEV && import.meta.env.MODE === 'prototype' && assistantVariant && /^[ABC]$/.test(assistantVariant)) {
   void import('./components/AssistantPrototype').then(({ AssistantPrototype }) => root.render(<AssistantPrototype />));
 } else {
-  root.render(import.meta.env.MODE === 'prototype' ? <Prototype /> : <ConnectedLibrary />);
+  root.render(import.meta.env.MODE === 'prototype' ? <Prototype dockedPreview={assistantVariant === 'dock'} /> : <ConnectedLibrary />);
 }

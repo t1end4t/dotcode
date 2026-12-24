@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { Check, ChevronRight, Circle, CircleX, Copy, LoaderCircle } from "lucide-react";
+import { Check, Circle, CircleX, Copy, LoaderCircle } from "lucide-react";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 
@@ -13,19 +13,14 @@ export type Activity = { id: number; tool: keyof typeof labels; state: "running"
 
 export function ChatActivity({ steps, status }: { steps: Activity[]; status?: string }) {
   if (!steps.length) return status ? <p className="chat-progress" role="status"><LoaderCircle size={14} aria-hidden="true" />{status}</p> : null;
-  const running = steps.filter(step => step.state === "running").at(-1);
-  const failures = steps.filter(step => step.state === "failed");
+  const working = status && !steps.some(step => step.state === "running");
   return <div className="chat-activity">
-    {failures.length > 0 && <p className="chat-error"><CircleX size={14} aria-hidden="true" />{labels[failures.at(-1)!.tool] ?? "Tool action"} · Failed{failures.length > 1 && ` (${failures.length} failed steps)`}</p>}
-    <details>
-      <summary><ChevronRight size={14} aria-hidden="true" /><span role={status ? "status" : undefined}>{status
-        ? running ? `${labels[running.tool] ?? "Tool action"}…` : status
-        : `Activity · ${steps.length} ${steps.length === 1 ? "step" : "steps"}`}</span></summary>
-      <ul>{steps.map(step => <li key={step.id}>
-        {step.state === "running" ? <Circle size={14} aria-hidden="true" /> : step.state === "done" ? <Check size={14} aria-hidden="true" /> : <CircleX size={14} aria-hidden="true" />}
-        <span>{labels[step.tool] ?? "Tool action"}</span><small>{step.state === "running" ? status ? "Running" : "Interrupted" : step.state === "done" ? "Done" : "Failed"}</small>
-      </li>)}</ul>
-    </details>
+    <ul aria-label="Tool activity">{steps.map(step => <li key={step.id} data-state={step.state}>
+      {step.state === "running" ? <Circle size={14} aria-hidden="true" /> : step.state === "done" ? <Check size={14} aria-hidden="true" /> : <CircleX size={14} aria-hidden="true" />}
+      <span role={step.state === "running" && status ? "status" : undefined}>{labels[step.tool] ?? "Tool action"}{step.state === "running" && status ? "…" : ""}</span>
+      <small>{step.state === "running" ? status ? "Running" : "Interrupted" : step.state === "done" ? "Done" : "Failed"}</small>
+    </li>)}</ul>
+    {working && <p className="chat-progress" role="status"><LoaderCircle size={14} aria-hidden="true" />{status}</p>}
   </div>;
 }
 

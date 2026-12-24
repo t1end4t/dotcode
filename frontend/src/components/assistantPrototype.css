@@ -290,3 +290,101 @@
   .ap-a .ap-sessions-head { flex: none; padding-inline: 8px; }
 }
 @media (prefers-reduced-motion: reduce) { .ap-shell * { transition: none !important; } }
+
+/* Conversation A in the existing workspace dock, not the full-screen study. */
+.ap-docked {
+  --ground: #1d1d1d; --rail: #1d1d1d; --raised: #292929; --hover: #333; --selected: #343434;
+  --edge: #3d3d3d; --ink: #eee; --sub: #c1c1c1; --dim: #adadad;
+  flex: 1; height: auto; overflow: hidden; scrollbar-color: #555 transparent;
+}
+.ap-docked .ap-workspace { padding: 0; }
+.ap-dock-header { display: flex; align-items: center; gap: 8px; padding: 8px 12px; border-bottom: 1px solid var(--edge); }
+.ap-dock-header span { margin-inline-start: auto; color: var(--dim); font-size: 11px; }
+.ap-docked .ap-conversation { display: flex; flex-direction: column; }
+.ap-docked .ap-conversation-main { flex: 1; }
+.ap-docked .ap-conversation > .ap-sessions { border: 0; border-bottom: 1px solid var(--edge); }
+.ap-docked .ap-session-list { display: flex; overflow: auto; }
+.ap-docked .ap-session { flex: none; max-width: 75%; }
+.ap-docked .ap-session-header, .ap-docked .ap-context, .ap-docked .ap-thread, .ap-docked .ap-conversation-main > .ap-compose-wrap { padding-inline: 12px; }
+.ap-docked .ap-session-header { gap: 5px; }
+.ap-docked .ap-context { gap: 5px 10px; }
+.ap-docked .ap-thread { padding-block: 14px; gap: 16px; }
+.ap-docked .ap-user { background: #303030; max-width: 92%; }
+.ap-docked .ap-event .ap-output, .ap-docked .ap-review { background: #282828; }
+.ap-docked .ap-review-scope { grid-template-columns: 1fr; }
+.ap-docked .ap-event summary { grid-template-columns: auto minmax(0, 1fr) auto auto; gap: 5px; }
+.ap-docked .ap-event .ap-output { margin-inline: 0; }
+.ap-docked .ap-output pre, .ap-docked .ap-diff pre { max-height: 12rem; }
+.ap-docked .ap-dialog { max-width: calc(100vw - 24px); }
+/* Dock density: one session strip, one settings line, Stop lives with Send. */
+.ap-dock-header { padding: 6px 8px 6px 12px; gap: 4px; }
+.ap-dock-header h2 { font-size: 14px; }
+.ap-dock-header span { margin-inline-end: 4px; }
+.ap-dock-header .ap-icon { width: 30px; height: 30px; border-radius: 7px; }
+.ap-docked .ap-sessions-head { display: none; }
+.ap-docked .ap-session-list { gap: 4px; padding: 6px 8px; scrollbar-width: none; }
+.ap-docked .ap-session { display: flex; align-items: center; gap: 7px; max-width: 70%; padding: 5px 10px; border-radius: 999px; }
+.ap-docked .ap-session-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 550; font-size: 12px; }
+.ap-docked .ap-session .ap-status { order: -1; font-size: 0; gap: 0; }
+.ap-docked .ap-session-id { display: none; }
+.ap-docked .ap-session-header { flex-wrap: nowrap; padding-block: 10px 4px; }
+.ap-docked .ap-session-header .ap-session-controls:empty { display: none; }
+.ap-docked .ap-session-name { min-width: 0; flex-wrap: nowrap; }
+.ap-docked .ap-session-name h1 { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 15px; }
+.ap-docked .ap-session-controls { flex: none; }
+.ap-docked .ap-runtime { min-height: 24px; margin-inline-start: -6px; padding: 0 6px; gap: 5px; border-color: transparent; background: transparent; font-size: 12px; }
+.ap-docked .ap-runtime svg { width: 13px; height: 13px; }
+.ap-docked .ap-context { padding-block: 0 8px; font-size: 12px; }
+.ap-docked .ap-current { flex: 1 1 60%; min-width: 0; align-items: flex-start !important; line-height: 1.45; }
+.ap-docked .ap-current svg { margin-top: 2px; }
+.ap-docked .ap-context .ap-review-jump { flex: none; }
+.ap-docked .ap-context .ap-review-jump { min-height: 26px; padding-inline: 6px; }
+.ap-docked .ap-thread { padding-block: 16px 20px; }
+.ap-docked .ap-conversation-main > .ap-compose-wrap { padding-block: 6px 10px; }
+.ap-docked .ap-button.ap-stop { background: var(--ink); color: var(--ground); }
+.ap-docked .ap-dock-status { flex-wrap: nowrap; gap: 8px; min-height: 36px; padding: 2px 8px 2px 12px; }
+.ap-docked .ap-dock-status .ap-current { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: block; color: var(--dim); }
+.ap-docked .ap-dock-status .ap-notice { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ap-docked .ap-dock-status .ap-review-jump { margin-inline-start: auto; }
+.ap-docked .ap-compose-actions .ap-runtime { margin: 0 auto 0 2px; color: var(--dim); }
+.ap-docked .ap-compose-actions .ap-runtime span { display: none; }
+.ap-steps { margin-block: 10px 14px; }
+.ap-steps > summary { display: flex; align-items: center; gap: 8px; width: fit-content; min-height: 28px; color: var(--sub); font-size: 13px; cursor: pointer; list-style: none; }
+.ap-steps > summary small { color: var(--dim); font-size: inherit; }
+.ap-steps > summary::-webkit-details-marker, .ap-step > summary::-webkit-details-marker { display: none; }
+.ap-step-list { display: grid; gap: 6px; margin: 4px 0 0 6px; padding-left: 12px; border-left: 1px solid var(--edge); }
+.ap-step > summary { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 9px; padding: 5px 4px; border-radius: 6px; color: var(--ink); font-size: 13px; cursor: pointer; list-style: none; }
+.ap-step > summary:hover { background: var(--hover); }
+.ap-step > summary svg { color: var(--dim); }
+.ap-step.failed > summary > svg:first-child { color: var(--red); }
+.ap-step.verified > summary > svg:first-child { color: var(--green); }
+.ap-shell .ap-step[open] > summary .ap-chevron { rotate: 180deg; }
+.ap-step > p { margin: 2px 0 6px 28px; color: var(--sub); font-size: 12px; }
+.ap-step pre { margin: 0 0 6px 28px; padding: 8px 10px; border: 1px solid var(--edge); border-radius: 7px; background: #191919; white-space: pre-wrap; overflow-wrap: anywhere; }
+.ap-step-command { color: var(--sub); }
+.ap-step-output { max-height: 12rem; overflow: auto; }
+/* Session settings: choices you can see, not a form of dropdowns. */
+.ap-settings { width: min(400px, calc(100% - 24px)); border-radius: 14px; box-shadow: 0 16px 40px #0007; }
+.ap-settings header { align-items: flex-start; padding: 14px 14px 12px 16px; }
+.ap-settings header small { display: block; margin-top: 2px; color: var(--dim); }
+.ap-settings .ap-dialog-body { display: grid; gap: 16px; max-height: min(70dvh, 560px); overflow: auto; }
+.ap-choice-group { margin: 0; padding: 0; border: 0; min-width: 0; }
+.ap-choice-group legend { margin-bottom: 7px; padding: 0; color: var(--dim); font-size: 12px; font-weight: 600; }
+.ap-choice-group input { position: absolute; opacity: 0; pointer-events: none; }
+.ap-segment { display: flex; gap: 2px; padding: 3px; border-radius: 9px; background: var(--rail); border: 1px solid var(--edge); }
+.ap-segment label { flex: 1; display: flex; align-items: center; justify-content: center; gap: 6px; min-height: 30px; padding: 0 8px; border-radius: 7px; color: var(--sub); font-weight: 550; cursor: pointer; white-space: nowrap; }
+.ap-segment label:hover { color: var(--ink); }
+.ap-segment label:has(:checked) { background: var(--selected); color: var(--ink); box-shadow: 0 1px 2px #0006; }
+.ap-segment label:has(:disabled), .ap-option:has(input:disabled) { opacity: .45; cursor: not-allowed; }
+.ap-options { display: grid; gap: 4px; }
+.ap-option { position: relative; display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 10px; padding: 8px 10px; border: 1px solid transparent; border-radius: 9px; cursor: pointer; }
+.ap-option > svg:first-of-type { color: var(--dim); }
+.ap-option strong { display: block; font-weight: 550; }
+.ap-option small { display: block; color: var(--dim); }
+.ap-option:hover { background: var(--hover); }
+.ap-option:has(:checked) { border-color: var(--edge); background: var(--raised); }
+.ap-option:has(:checked) > svg:first-of-type { color: var(--blue); }
+.ap-option-check { visibility: hidden; color: var(--blue); }
+.ap-option:has(:checked) .ap-option-check { visibility: visible; }
+.ap-choice-group label:has(:focus-visible) { outline: 2px solid var(--blue); outline-offset: -2px; }
+.ap-settings footer .ap-quiet { padding-inline: 6px; }

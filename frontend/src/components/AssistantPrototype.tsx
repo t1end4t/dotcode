@@ -1,6 +1,6 @@
 // Throwaway #104: three Assistant workspaces on /?variant=A|B|C, Vite prototype mode only.
 import { useEffect, useRef, useState, type Dispatch, type FormEvent, type ReactNode, type SetStateAction } from 'react';
-import { ArrowLeft, ArrowRight, ArrowUp, Check, ChevronRight, CircleAlert, CircleCheck, Clock3, FileText, FlaskConical, Link2, MessageSquare, Paperclip, Plus, Radio, Settings2, Square, Terminal, X } from 'lucide-react';
+import { ArrowLeft, ArrowRight, ArrowUp, Bot, Check, Cpu, Eye, Lock, LockOpen, ShieldCheck, Sparkles, Zap, ChevronDown, ChevronRight, CircleAlert, CircleCheck, Clock3, FileText, FlaskConical, Link2, MessageSquare, Paperclip, Plus, Radio, Settings2, Square, Terminal, Wrench, X } from 'lucide-react';
 import { ChatReply, CopyText } from './ChatReply';
 import { incidents, runtimes, type Agent, type Evidence, type Incident } from './assistantPrototypeFixtures';
 import './assistantPrototype.css';
@@ -40,6 +40,22 @@ function ActivityRow({ item }: { item: Evidence }) {
   return <details className={`ap-event ${item.status.toLowerCase()}`}><summary><Icon size={15} /><span><strong>{item.title}</strong><small>{item.note}</small></span><span className="ap-event-status">{item.status}</span><ChevronRight className="ap-chevron" size={14} /></summary><EvidenceBlock item={item} /></details>;
 }
 
+// Dock: one summary line per group; each step opens to its command and output.
+function StepGroup({ items }: { items: Evidence[] }) {
+  if (!items.length) return null;
+  const failed = items.filter(item => item.status === 'Failed').length;
+  return <details className="ap-steps" open><summary><Wrench size={14} /><span>{items.length} {items.length === 1 ? 'step' : 'steps'}{failed > 0 && <small> · {failed} failed</small>}</span></summary>
+    <div className="ap-step-list">{items.map(item => {
+      const Icon = item.status === 'Failed' ? CircleAlert : item.status === 'Verified' ? CircleCheck : Terminal;
+      return <details key={item.title} className={`ap-step ${item.status.toLowerCase()}`}><summary><Icon size={15} /><span>{item.title}</span><span className="sr-only"> · {item.status}</span><ChevronDown className="ap-chevron" size={15} /></summary>
+        <p>{item.note}</p><pre className="ap-step-command">{item.command}</pre><pre className="ap-step-output" tabIndex={0}>{item.output}</pre></details>;
+    })}</div></details>;
+}
+
+function SettingOption({ name, checked = false, disabled = false, onChange, icon, title, note }: { name: string; checked?: boolean; disabled?: boolean; onChange?: () => void; icon: ReactNode; title: string; note?: string }) {
+  return <label className="ap-option"><input type="radio" name={name} checked={checked} disabled={disabled} onChange={onChange} />{icon}<span><strong>{title}</strong>{note && <small>{note}</small>}</span><Check className="ap-option-check" size={15} /></label>;
+}
+
 function Review({ s, update }: { s: Session; update: (p: Partial<Session>) => void }) {
   const d = incidents[s.incident];
   const scope = s.scope ?? 'Exact action';
@@ -65,7 +81,7 @@ function ConversationNotes({ s }: { s: Session }) {
   return s.notes.map((note, index) => <div key={index} className="ap-exchange"><div className="ap-message ap-user"><div className="ap-message-meta">You</div>{note.attached && <small className="ap-attachment"><Paperclip size={12} />{incidents[s.incident].target}</small>}<p>{note.text}</p></div><div className="ap-message"><div className="ap-message-meta">Assistant · fixture</div><p>{note.reply}</p></div></div>);
 }
 
-function Composer({ s, update }: { s: Session; update: (p: Partial<Session>) => void }) {
+function Composer({ s, update, onStop, runtime }: { s: Session; update: (p: Partial<Session>) => void; onStop?: () => void; runtime?: ReactNode }) {
   const submit = (e?: FormEvent) => {
     e?.preventDefault();
     const text = s.draft.trim();
@@ -76,7 +92,7 @@ function Composer({ s, update }: { s: Session; update: (p: Partial<Session>) => 
   return <form className="ap-composer" onSubmit={submit}>
     {s.attached && <span className="ap-attachment"><Paperclip size={13} />{incidents[s.incident].target}<button type="button" title="Remove attachment" aria-label="Remove attachment" onClick={() => update({attached: false})}><X size={13} /></button></span>}
     <textarea aria-label="Message" placeholder={s.disconnectedAt !== undefined ? 'Reconnect to send a message…' : 'Add context or ask a follow-up…'} value={s.draft} onChange={e => update({draft: e.target.value})} onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); submit(); } }} />
-    <div className="ap-compose-actions"><button type="button" className="ap-button ap-quiet" onClick={() => update({attached: !s.attached})} aria-pressed={s.attached}><Paperclip size={15} />Attach to chat</button><button className="ap-button ap-send" type="submit" aria-label="Send message" disabled={!s.draft.trim() || s.disconnectedAt !== undefined}><ArrowUp size={17} /></button></div>
+    <div className="ap-compose-actions"><button type="button" className="ap-button ap-quiet" onClick={() => update({attached: !s.attached})} aria-pressed={s.attached}><Paperclip size={15} />Attach to chat</button>{runtime}{onStop && !s.draft.trim() ? <button className="ap-button ap-send ap-stop" type="button" aria-label="Stop" title="Stop this goal" onClick={onStop}><Square size={12} fill="currentColor" /></button> : <button className="ap-button ap-send" type="submit" aria-label="Send message" disabled={!s.draft.trim() || s.disconnectedAt !== undefined}><ArrowUp size={17} /></button>}</div>
   </form>;
 }
 
@@ -84,9 +100,9 @@ function SessionList({ list, selected, select, newSession, className = '' }: { l
   return <section className={`ap-sessions ${className}`} aria-label="Sessions"><div className="ap-sessions-head"><h2>Sessions</h2><button className="ap-button ap-quiet" onClick={newSession}><Plus size={15} /><span>New session</span></button></div><div className="ap-session-list">{list.map(s => <button key={s.id} className="ap-session" aria-current={s.id === selected ? 'true' : undefined} onClick={() => select(s.id)}><span className="ap-session-title">{incidents[s.incident].title}</span><Status s={s} /><span className="ap-session-id">#{String(s.id).padStart(2, '0')}</span></button>)}</div></section>;
 }
 
-type View = { s: Session; step: number; items: Evidence[]; review: ReactNode; outcome: ReactNode; composer: ReactNode; sessionList: ReactNode; start: ReactNode; picked?: typeof sections[number]; setPicked: Dispatch<SetStateAction<typeof sections[number] | undefined>> };
+type View = { docked?: boolean; s: Session; step: number; items: Evidence[]; review: ReactNode; outcome: ReactNode; composer: ReactNode; sessionList: ReactNode; start: ReactNode; picked?: typeof sections[number]; setPicked: Dispatch<SetStateAction<typeof sections[number] | undefined>> };
 
-function ConversationVariant({ s, step, items, review, outcome, composer, sessionList, start, controls }: View & { controls: ReactNode }) {
+function ConversationVariant({ docked, s, step, items, review, outcome, composer, sessionList, start, controls }: View & { controls: ReactNode }) {
   const d = incidents[s.incident];
   return <div className="ap-conversation">
     {sessionList}
@@ -94,9 +110,9 @@ function ConversationVariant({ s, step, items, review, outcome, composer, sessio
       <div className="ap-message ap-user"><div className="ap-message-meta">You</div><ChatReply text={d.prompt} /></div>
       {start}
       {step >= 0 && <div className="ap-message"><div className="ap-message-meta"><MessageSquare size={14} /> Assistant</div><p>{step < 3 ? 'I’ll check the target and confirm what is actually failing before making any changes.' : d.diagnosis}</p>
-      <div className="ap-event-list">{items.slice(0, 3).map(item => <ActivityRow key={item.title} item={item} />)}</div>
+      {docked ? <StepGroup items={items.slice(0, 3)} /> : <div className="ap-event-list">{items.slice(0, 3).map(item => <ActivityRow key={item.title} item={item} />)}</div>}
       {step >= 3 && <p>{d.recovery}</p>}{review}
-      {items.length > 3 && <div className="ap-event-list">{items.slice(3).map(item => <ActivityRow key={item.title} item={item} />)}</div>}</div>}
+      {items.length > 3 && (docked ? <StepGroup items={items.slice(3)} /> : <div className="ap-event-list">{items.slice(3).map(item => <ActivityRow key={item.title} item={item} />)}</div>)}</div>}
       {outcome}<ConversationNotes s={s} />
     </div></div><div className="ap-compose-wrap">{composer}</div></div>
   </div>;
@@ -151,8 +167,8 @@ function PrototypeSwitcher({ variant, change }: { variant: Variant; change: (var
   return <nav className="ap-switcher" aria-label="Prototype variants"><button aria-label="Previous variant" onClick={() => cycle(-1)}><ArrowLeft size={16} /></button><span aria-live="polite">{variant} · {variants[variant]}</span><button aria-label="Next variant" onClick={() => cycle(1)}><ArrowRight size={16} /></button></nav>;
 }
 
-export function AssistantPrototype() {
-  const [variant, setVariant] = useState(variantFromUrl);
+export function AssistantPrototype({ docked = false, onClose }: { docked?: boolean; onClose?: () => void } = {}) {
+  const [variant, setVariant] = useState(() => docked ? 'A' : variantFromUrl());
   const [list, setList] = useState(() => [makeSession(1, 'orca', 3), makeSession(2, 'router', 0)]);
   const [selected, setSelected] = useState(1);
   const [picked, setPicked] = useState<typeof sections[number]>();
@@ -182,22 +198,39 @@ export function AssistantPrototype() {
     setPicked(target === 'review' ? 'Decision' : 'Verification');
     setJump({target});
   };
+  const canStop = s.disconnectedAt === undefined && (isRunning(s) || (s.step === 3 && !s.stopped && !s.decision));
+  const stop = () => update({stopped: true, notice: 'Goal cancelled. Unexecuted approval invalidated; completed changes are not undone.'});
   const change = (next: Variant) => { const url = new URL(location.href); url.searchParams.set('variant', next); history.replaceState(null, '', url); setVariant(next); setPicked(undefined); };
   const select = (id: number) => { setSelected(id); setPicked(undefined); };
   const add = (incident: Incident) => { const id = list.length + 1; setList([...list, makeSession(id, incident)]); select(id); create.current?.close(); };
-  const view: View = {s, step, items, picked, setPicked, sessionList: <SessionList list={list} selected={selected} select={select} newSession={() => create.current?.showModal()} />, review: step >= 3 ? <div ref={reviewRegion} tabIndex={-1}><Review s={{...s, step}} update={p => { update(p); if (p.step === 4) setPicked(undefined); }} /></div> : null, outcome: step >= 7 || s.stopped || s.decision === 'rejected' ? <div ref={outcomeRegion} tabIndex={-1}><Outcome s={{...s, step}} /></div> : null, composer: <Composer s={s} update={update} />, start: step < 0 && !s.stopped ? <div className="ap-start"><p>Run a synthetic diagnosis. No commands leave this page.</p><button className="ap-button ap-primary" onClick={() => update({step: 0})}>Start diagnosis <ArrowRight size={15} /></button></div> : null};
-  const controls = <>{/* Same session controls; A anchors them to the chat pane. */}
-    <header className="ap-session-header"><div className="ap-session-name"><h1>{d.title}</h1><Status s={s} /></div><div className="ap-session-controls"><button className="ap-button ap-runtime" onClick={() => settings.current?.showModal()} aria-label="Session settings"><Settings2 size={15} />{s.agent}<span>{s.model} · {s.effort}</span></button>{s.disconnectedAt !== undefined ? <button className="ap-button ap-primary" onClick={() => update({disconnectedAt: undefined, notice: `Reconnected. ${s.step === step ? 'No missed activity.' : `${s.step - step} fixture updates reconciled.`} No commands replayed.`})}><Link2 size={14} />Reconnect</button> : <button className="ap-button" disabled={!isRunning(s) && !(s.step === 3 && !s.stopped && !s.decision)} onClick={() => update({stopped: true, notice: 'Goal cancelled. Unexecuted approval invalidated; completed changes are not undone.'})}><Square size={12} />Stop</button>}</div></header>
+  const runtime = <button type="button" className="ap-button ap-runtime" onClick={() => settings.current?.showModal()} aria-label={`Session settings: ${s.agent}, ${s.model}, ${s.effort}, Protected, ${s.execution}`} title="Session settings"><Settings2 size={15} />{s.agent}<span>{s.model} · {s.effort}</span></button>;
+  const view: View = {docked, s, step, items, picked, setPicked, sessionList: <SessionList list={list} selected={selected} select={select} newSession={() => create.current?.showModal()} />, review: step >= 3 ? <div ref={reviewRegion} tabIndex={-1}><Review s={{...s, step}} update={p => { update(p); if (p.step === 4) setPicked(undefined); }} /></div> : null, outcome: step >= 7 || s.stopped || s.decision === 'rejected' ? <div ref={outcomeRegion} tabIndex={-1}><Outcome s={{...s, step}} /></div> : null, composer: <Composer s={s} update={update} onStop={docked && canStop ? stop : undefined} runtime={docked ? runtime : undefined} />, start: step < 0 && !s.stopped ? <div className="ap-start"><p>Run a synthetic diagnosis. No commands leave this page.</p><button className="ap-button ap-primary" onClick={() => update({step: 0})}>Start diagnosis <ArrowRight size={15} /></button></div> : null};
+  const dockStatus = <div className="ap-context ap-dock-status"><Status s={s} />{step === 3 && !s.decision && !s.stopped && s.disconnectedAt === undefined ? <button className="ap-button ap-quiet ap-review-jump" onClick={() => jumpTo('review')}>Review change <ArrowRight size={14} /></button> : view.outcome ? <button className="ap-button ap-quiet ap-review-jump" onClick={() => jumpTo('outcome')}>View outcome <ArrowRight size={14} /></button> : <span className="ap-current" role="status">{currentAction(s, step)}</span>}{s.disconnectedAt !== undefined && <button className="ap-button ap-primary" onClick={() => update({disconnectedAt: undefined, notice: `Reconnected. ${s.step === step ? 'No missed activity.' : `${s.step - step} fixture updates reconciled.`} No commands replayed.`})}><Link2 size={14} />Reconnect</button>}{s.notice && <span className="ap-notice" role="status">{s.notice}</span>}{s.notice && <button className="ap-icon" aria-label="Dismiss notice" onClick={() => update({notice: undefined})}><X size={15} /></button>}</div>;
+  const controls = docked ? dockStatus : <>{/* Same session controls; A anchors them to the chat pane. */}
+    <header className="ap-session-header"><div className="ap-session-name"><h1>{d.title}</h1><Status s={s} /></div><div className="ap-session-controls">{!docked && runtime}{s.disconnectedAt !== undefined ? <button className="ap-button ap-primary" onClick={() => update({disconnectedAt: undefined, notice: `Reconnected. ${s.step === step ? 'No missed activity.' : `${s.step - step} fixture updates reconciled.`} No commands replayed.`})}><Link2 size={14} />Reconnect</button> : !docked && <button className="ap-button" disabled={!canStop} onClick={stop}><Square size={12} />Stop</button>}</div></header>
     <div className="ap-context"><span><strong>Protected</strong><span className="ap-context-divider" />{s.execution}</span><span className="ap-current" role="status"><Radio size={14} />{currentAction(s, step)}</span>{step === 3 && !s.decision && !s.stopped && s.disconnectedAt === undefined && <button className="ap-button ap-quiet ap-review-jump" onClick={() => jumpTo('review')}>Review change <ArrowRight size={14} /></button>}{view.outcome && <button className="ap-button ap-quiet ap-review-jump" onClick={() => jumpTo('outcome')}>View outcome <ArrowRight size={14} /></button>}{s.notice && <span className="ap-notice" role="status">{s.notice}</span>}{s.notice && <button className="ap-icon" aria-label="Dismiss notice" onClick={() => update({notice: undefined})}><X size={15} /></button>}</div>
   </>;
-  return <div className={`ap-shell ap-${variant.toLowerCase()}`}>
-    <header className="ap-top"><a href="?" className="ap-brand" aria-label="DotCode Library"><span className="brand-mark" aria-hidden="true"><span/><span/><span/><span/></span>DotCode</a><nav aria-label="Workspace"><span aria-current="page">Assistant</span>{['Library', 'Services', 'Models', 'Unmanaged'].map(name => <a href={`?#${name.toLowerCase()}`} key={name}>{name}</a>)}</nav><div className="ap-fixture"><FlaskConical size={14} />Synthetic preview</div></header>
-    <main className="ap-workspace">{variant !== 'A' && controls}
-    {variant === 'A' ? <ConversationVariant key={s.id} {...view} controls={controls} /> : variant === 'B' ? <RunLogVariant key={s.id} {...view} /> : <CaseFileVariant key={s.id} {...view} />}</main>
-    <PrototypeSwitcher variant={variant} change={change} />
-    <dialog className="ap-dialog" ref={settings} aria-labelledby="ap-settings-title"><header><h2 id="ap-settings-title">Session settings</h2><button className="ap-icon" aria-label="Close settings" onClick={() => settings.current?.close()}><X size={18} /></button></header>
-      <div className="ap-dialog-body"><p>Fixture choices apply to this session only. They do not represent verified runtime support.</p><div className="ap-settings-grid"><label>Agent<select value={s.agent} onChange={e => {const agent = e.target.value as Agent; update({agent, model: runtimes[agent][0]});}}>{Object.keys(runtimes).map(agent => <option key={agent}>{agent}</option>)}</select></label><label>Model<select value={s.model} onChange={e => update({model: e.target.value})}>{runtimes[s.agent].map(model => <option key={model}>{model}</option>)}<option disabled>Local model · no connection</option></select></label><label>Effort<select value={s.effort} onChange={e => update({effort: e.target.value})}><option>Low</option><option>Medium</option><option>High</option><option disabled>Maximum · unsupported</option></select></label><label>Execution<select value={s.execution} disabled={s.decision === 'approved' && s.step < 7 && !s.stopped} onChange={e => update({execution: e.target.value})}><option>Ask before changes</option><option>Read only</option><option disabled>Auto · not verified</option><option disabled>Full access · not verified</option></select></label><label>Data access<select defaultValue="Protected"><option>Protected</option><option disabled>Native · no verified disclosure controls</option></select></label></div><p className="ap-settings-boundary">Protected shows filtered evidence only. Disclosure, retention and permission to change are separate. Nothing is sent or retained in this preview.</p></div>
-      <footer><button className="ap-button" disabled={s.disconnectedAt !== undefined} onClick={() => {update({disconnectedAt: s.step, notice: undefined}); settings.current?.close();}}><Clock3 size={15} />Simulate disconnect</button><button className="ap-button ap-primary" onClick={() => settings.current?.close()}><Check size={15} />Done</button></footer>
+  return <div className={`ap-shell ap-${variant.toLowerCase()}${docked ? ' ap-docked' : ''}`}>
+    {docked ? <header className="ap-dock-header"><h2>Assistant</h2><span>Preview</span><button type="button" className="ap-icon" aria-label="New session" title="New session" onClick={() => create.current?.showModal()}><Plus size={17} /></button><button type="button" className="ap-icon" aria-label="Close assistant" title="Close assistant" onClick={onClose}><X size={17} /></button></header> : <header className="ap-top"><a href="?" className="ap-brand" aria-label="DotCode Library"><span className="brand-mark" aria-hidden="true"><span/><span/><span/><span/></span>DotCode</a><nav aria-label="Workspace"><span aria-current="page">Assistant</span>{['Library', 'Services', 'Models', 'Unmanaged'].map(name => <a href={`?#${name.toLowerCase()}`} key={name}>{name}</a>)}</nav><div className="ap-fixture"><FlaskConical size={14} />Synthetic preview</div></header>}
+    <div className="ap-workspace">{variant !== 'A' && controls}
+    {variant === 'A' ? <ConversationVariant key={s.id} {...view} controls={controls} /> : variant === 'B' ? <RunLogVariant key={s.id} {...view} /> : <CaseFileVariant key={s.id} {...view} />}</div>
+    {!docked && <PrototypeSwitcher variant={variant} change={change} />}
+    <dialog className="ap-dialog ap-settings" ref={settings} aria-labelledby="ap-settings-title"><header><div><h2 id="ap-settings-title">Session settings</h2><small>Applies to this session only · fixture choices</small></div><button className="ap-icon" aria-label="Close settings" onClick={() => settings.current?.close()}><X size={18} /></button></header>
+      <div className="ap-dialog-body">
+        <fieldset className="ap-choice-group"><legend>Agent</legend><div className="ap-segment">{(Object.keys(runtimes) as Agent[]).map(agent => <label key={agent}><input type="radio" name="ap-agent" checked={s.agent === agent} onChange={() => update({agent, model: runtimes[agent][0]})} /><Bot size={15} />{agent}</label>)}</div></fieldset>
+        <fieldset className="ap-choice-group"><legend>Model</legend><div className="ap-options">{runtimes[s.agent].map(model => <SettingOption key={model} name="ap-model" checked={s.model === model} onChange={() => update({model})} icon={<Sparkles size={15} />} title={model} />)}<SettingOption name="ap-model" disabled icon={<Cpu size={15} />} title="Local model" note="No connection" /></div></fieldset>
+        <fieldset className="ap-choice-group"><legend>Effort</legend><div className="ap-segment">{['Low', 'Medium', 'High'].map(effort => <label key={effort}><input type="radio" name="ap-effort" checked={s.effort === effort} onChange={() => update({effort})} />{effort}</label>)}<label title="Unsupported by this runtime"><input type="radio" name="ap-effort" disabled />Max</label></div></fieldset>
+        <fieldset className="ap-choice-group" disabled={s.decision === 'approved' && s.step < 7 && !s.stopped}><legend>Changes</legend><div className="ap-options">
+          <SettingOption name="ap-exec" checked={s.execution === 'Ask before changes'} onChange={() => update({execution: 'Ask before changes'})} icon={<ShieldCheck size={15} />} title="Ask before changes" note="You approve each change" />
+          <SettingOption name="ap-exec" checked={s.execution === 'Read only'} onChange={() => update({execution: 'Read only'})} icon={<Eye size={15} />} title="Read only" note="Diagnose without changing the machine" />
+          <SettingOption name="ap-exec" disabled icon={<Zap size={15} />} title="Auto" note="Not verified" />
+        </div></fieldset>
+        <fieldset className="ap-choice-group"><legend>Data access</legend><div className="ap-options">
+          <SettingOption name="ap-data" checked onChange={() => {}} icon={<Lock size={15} />} title="Protected" note="Only filtered evidence is shown or shared" />
+          <SettingOption name="ap-data" disabled icon={<LockOpen size={15} />} title="Native" note="No verified disclosure controls" />
+        </div></fieldset>
+      </div>
+      <footer><button className="ap-button ap-quiet" disabled={s.disconnectedAt !== undefined} onClick={() => {update({disconnectedAt: s.step, notice: undefined}); settings.current?.close();}}><Clock3 size={15} />Simulate disconnect</button><button className="ap-button ap-primary" onClick={() => settings.current?.close()}>Done</button></footer>
     </dialog>
     <dialog className="ap-dialog" ref={create} aria-labelledby="ap-new-title"><header><h2 id="ap-new-title">New fixture session</h2><button className="ap-icon" aria-label="Close new session" onClick={() => create.current?.close()}><X size={18} /></button></header><div className="ap-dialog-body"><p>Choose an incident. Other sessions keep their progress.</p>{(Object.keys(incidents) as Incident[]).map(incident => <button key={incident} className="ap-fixture-option" onClick={() => add(incident)}><span><strong>{incidents[incident].title}</strong><small>{incidents[incident].kind}</small></span><ChevronRight size={17} /></button>)}</div></dialog>
   </div>;

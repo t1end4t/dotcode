@@ -39,8 +39,7 @@ const upload = asyncText => evaluate(`const data = new DataTransfer(); data.item
 
 assert.match(evaluate('return location.origin;'), /^http:\/\/127\.0\.0\.1:\d+$/);
 command('goto', '--url', evaluate('return location.origin;'));
-const scale = evaluate('return devicePixelRatio;');
-command('exec', '--command', `set viewport ${Math.round(Number(width) * scale)} ${Math.round(Number(height) * scale)}`);
+command('viewport', '--width', width, '--height', height);
 command('wait', '--selector', '.preview-workspace .tool-card');
 assert.equal(exists('.pending-plans, .chat-drop, .prototype-label, .library-footer'), false);
 assert.equal(evaluate('const link = document.querySelector(".header-location"); return [getComputedStyle(link).textDecorationLine, getComputedStyle(link, "::after").content];').join('/'), 'none/none');

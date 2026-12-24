@@ -25,9 +25,9 @@ test('Assistant activity names the failed attempt and the next action before ope
     { id: 1, tool: 'service_status', state: 'failed' },
     { id: 2, tool: 'existing_service_status', state: 'running' },
   ]} />);
-  assert.match(html, /<summary>[\s\S]*?Check existing user service…[\s\S]*?<\/summary>/);
-  assert.match(html.replace(/<details[\s\S]*?<\/details>/g, ''), /Check service status.*Failed/);
-  assert.doesNotMatch(html, /<details[^>]*\bopen\b/);
+  assert.match(html, /Check service status.*Failed.*Check existing user service….*Running/);
+  assert.equal(html.match(/Check service status/g)?.length, 1);
+  assert.doesNotMatch(html, /<details/);
 });
 
 test('Assistant folds diff evidence without hiding the reply', () => {
