@@ -115,7 +115,8 @@ type InstalledComponent = { name: string; version: string; cli?: { backend: stri
 
 function ConnectedLibrary() {
   const catalog = useCatalog();
-  return <Prototype catalog={catalog} />;
+  // ponytail: Assistant is the #112 dock prototype with fixture data until Session backends land (#114/#115).
+  return <Prototype catalog={catalog} dockedPreview />;
 }
 
 const DockedConversation = lazy(() => import('./components/AssistantPrototype').then(module => ({ default: module.AssistantPrototype })));
