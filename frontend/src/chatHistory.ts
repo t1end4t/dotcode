@@ -5,7 +5,7 @@ import { attachmentKinds, type WorkspaceAttachment } from './workspaceAttachment
 export type Choice = { label: string; description: string };
 export type ChatReference = { kind: 'repository' | 'install' | WorkspaceAttachment['kind']; label: string };
 export type Message = { role: 'user' | 'assistant'; text: string; references?: ChatReference[]; scope?: string;
-  steps?: Activity[]; planIds?: string[]; choices?: Choice[]; choiceGeneration?: number; installResult?: { launchers: string[] } };
+  steps?: Activity[]; planIds?: string[]; choices?: Choice[]; choiceGeneration?: number; installResult?: { launchers: string[] }; interrupted?: boolean };
 type Chat = { id: string; messages: Message[]; scope: Parameters<typeof updateChatScope>[0]; contextRepo: string | null; draft: string };
 export type ChatHistory = { activeId: string; chats: Chat[] };
 export const chatHistoryKey = 'dotcode_chat_history_v1';
@@ -28,6 +28,7 @@ const kind = (value: unknown) => typeof value === 'string' && Object.hasOwn(atta
 const generation = (value: unknown) => Number.isSafeInteger(value);
 const validMessage = (item: any) => item && ['user', 'assistant'].includes(item.role) && string(item.text)
   && optional(item.scope, string) && optional(item.choiceGeneration, generation)
+  && optional(item.interrupted, value => typeof value === 'boolean')
   && optional(item.installResult, result => result && list(result.launchers, string))
   && optional(item.references, entries => list(entries, ref => ref && (ref.kind === 'install' || ref.kind === 'repository' || kind(ref.kind)) && string(ref.label)))
   && optional(item.steps, entries => list(entries, step => step && generation(step.id) && string(step.tool) && ['running', 'done', 'failed'].includes(step.state)))

@@ -18,11 +18,11 @@ function evaluate(source) {
 }
 const url = new URL(evaluate('return location.href;'));
 assert.ok(['127.0.0.1', 'localhost'].includes(url.hostname), 'Run browser checks against a local DotCode instance.');
-const viewport = process.argv[3] && `set viewport ${Number(process.argv[3])} ${Number(process.argv[4] || 844)}`;
+const viewport = process.argv[3] && ['viewport', '--width', process.argv[3], '--height', process.argv[4] || '844'];
 const historyKey = 'dotcode_chat_history_v1';
 assert.equal(evaluate(`return (JSON.parse(localStorage.getItem('${historyKey}'))?.chats ?? []).length;`), 0,
   'Use an isolated DotCode address with no existing conversations for this fixture.');
-if (viewport) command('exec', '--command', viewport);
+if (viewport) command(...viewport);
 command('goto', '--url', url.origin);
 command('wait', '--selector', '.library-heading .button');
 assert.equal(evaluate(`
@@ -34,7 +34,7 @@ assert.equal(evaluate(`
   title.remove();
   return size;
 `), '20px', 'Repository names anchor the Library Cards');
-if (viewport) command('exec', '--command', viewport);
+if (viewport) command(...viewport);
 else assert.equal(evaluate(`return document.querySelector('.assistant-toggle').getAttribute('aria-expanded') === 'true'`),
   evaluate(`return matchMedia('(min-width: 801px)').matches`), 'The Assistant opens by default on desktop only');
 evaluate(`
@@ -682,12 +682,20 @@ try {
   command('wait', '--text', 'Installations were not changed.');
   assert.equal(evaluate(`return !!document.querySelector(${JSON.stringify(legacyCard)});`), false);
   assert.equal(evaluate('return window.__savedCards.length;'), savedBefore - 1);
+  navigate('services', 'Services');
+  command('wait', '--selector', service);
   evaluate(`
     if (document.querySelector('#assistant').hidden) document.querySelector('.assistant-toggle').click();
     return true;
   `);
+  click('[aria-label="Remove review.service (Service) from chat"]');
   sendChat('Stop this example.');
   command('wait', '--text', 'Read installed Components…');
+  if (evaluate('return matchMedia("(max-width: 800px)").matches;')) click('[aria-label="Close assistant"]');
+  click('[aria-label="Attach review.service to chat"]');
+  assert.match(evaluate('return document.querySelector(".workspace-attachments").textContent;'), /Service.*review\.service/);
+  assert.equal(lastRequest().message, 'Stop this example.');
+  assert.equal(lastRequest().workspace, undefined, 'Attaching during a response does not change the submitted request');
   click('[aria-label="Stop response"]');
   command('wait', '--text', 'Response stopped.');
   assert.equal(evaluate(`return window.__chatAborted && document.querySelector('#chat-input').value === 'Stop this example.';`), true);
@@ -704,8 +712,10 @@ try {
       && block.querySelector('code').textContent.trim() === 'rg --files';
   `), true);
   const activity = '.chat-message.assistant:last-child .chat-activity';
-  click(`${activity} summary`);
-  assert.match(evaluate(`return document.querySelector('${activity}[open]').textContent;`), /Read installed ComponentsDone/);
+  assert.match(evaluate(`return document.querySelector('${activity}').textContent;`), /Read installed ComponentsDone/);
+  click('.chat-turn-bar button:last-child');
+  assert.equal(evaluate('return document.activeElement.id;'), 'chat-latest-reply');
+  assert.match(evaluate('return document.querySelector(".chat-messages").textContent;'), /Response stopped\./, 'A later reply does not erase an interrupted turn');
   evaluate(`
     const log = document.querySelector('.chat-messages');
     log.querySelector('.chat-message.assistant:last-child').scrollIntoView({ block: 'start' });

@@ -7,7 +7,11 @@ Ghi lại hướng thiết kế đã chốt. `direnv exec . npm run dev` chạy 
 Người dùng chủ yếu nhờ Assistant thao tác. GUI ưu tiên xem trạng thái, duyệt thay đổi và thỉnh thoảng thao tác trực tiếp. Mỗi trang chỉ hiện thông tin cần để quyết định; form và chi tiết mở khi được yêu cầu. Giữ Assistant dễ tiếp cận.
 
 - **Điều hướng:** dùng nền nhẹ để phân biệt hover và tab đang chọn, không dùng gạch dưới.
-- **Assistant:** mở là chat, không cần pairing trên máy cá nhân. Câu hỏi nằm bên phải; câu trả lời hiển thị Markdown và khối code có nút sao chép. Hoạt động công cụ cập nhật trực tiếp, thu gọn khi xong. Có nút dừng; Plan vẫn cần duyệt riêng. Không cần khung kéo-thả cố định.
+- **Assistant:** panel dock bên phải, đã chốt theo bản mẫu `?variant=dock` (#112). Từ trên xuống: tiêu đề + New session + đóng; hàng tab Sessions (chấm trạng thái + tên); một dòng trạng thái (trạng thái bên trái, Review change / View outcome hoặc việc đang làm bên phải); hội thoại; ô nhập. Dùng tông xám chung của app, không theme riêng.
+- **Hội thoại:** câu hỏi nằm bên phải; câu trả lời hiển thị Markdown. Các bước gom thành một dòng tóm tắt (“3 steps · 1 failed”), mỗi bước một dòng biểu tượng + tiêu đề + mũi tên; mở ra thấy ghi chú, lệnh và đầu ra đã lọc trong hai khung riêng. Bước lỗi hiện đỏ ngay, không cần mở. Proposed change là thẻ viền hổ phách ngay dưới câu trả lời.
+- **Ô nhập:** Attach to chat và nút cài đặt agent (Codex/Claude Code) nằm trong ô nhập. Nút tròn là Send khi có chữ, là Stop khi trống và phiên đang chạy.
+- **Session settings:** agent và effort là nút chọn ngang; model, quyền thay đổi và quyền dữ liệu là danh sách có biểu tượng, một dòng giải thích và dấu tích. Lựa chọn chưa hỗ trợ hiện mờ kèm lý do, không ẩn.
+- **Áp dụng dần:** panel thật chỉ hiện phần backend đã chạy được. Sessions, Settings và chi tiết từng bước xuất hiện khi các issue tương ứng xong (#113–#116, #118, #119).
 - **Đính kèm vào Assistant:** kéo từng card hoặc dòng, không kéo cả danh sách. Library đính kèm repo; Services đính kèm đúng service; On disk đính kèm đúng file Model; Discover đính kèm repo từ xa hoặc biến thể đã chọn; Unmanaged đính kèm đúng cài đặt được phát hiện. Thả chỉ thêm ngữ cảnh, không gửi tin, tải file hay chạy lệnh. Có **Attach to chat** tương đương cho bàn phím và mobile.
 - **Duyệt Plan:** chi tiết, Approve/Reject và kết quả nằm ngay dưới câu trả lời đã đề xuất Plan. Plan từ MCP bên ngoài cũng được duyệt trong Assistant; liên kết `/#plan-…` mở đúng Plan. Library không hiển thị khối Pending Plans.
 

@@ -39,8 +39,7 @@ const upload = asyncText => evaluate(`const data = new DataTransfer(); data.item
 
 assert.match(evaluate('return location.origin;'), /^http:\/\/127\.0\.0\.1:\d+$/);
 command('goto', '--url', evaluate('return location.origin;'));
-const scale = evaluate('return devicePixelRatio;');
-command('exec', '--command', `set viewport ${Math.round(Number(width) * scale)} ${Math.round(Number(height) * scale)}`);
+command('viewport', '--width', width, '--height', height);
 command('wait', '--selector', '.preview-workspace .tool-card');
 assert.equal(exists('.pending-plans, .chat-drop, .prototype-label, .library-footer'), false);
 assert.equal(evaluate('const link = document.querySelector(".header-location"); return [getComputedStyle(link).textDecorationLine, getComputedStyle(link, "::after").content];').join('/'), 'none/none');
@@ -54,9 +53,18 @@ click('.send-button');
 assert.match(text('#assistant .chat-message .chat-plan'), /Review migration for 9router/);
 assert.equal(exists('main .pending-plans'), false);
 capture('plan');
+for (let i = 0; i < 4; i++) {
+  field('#chat-input', `Follow-up ${i}: ${'More context. '.repeat(60)}`);
+  click('.send-button');
+}
+assert.ok(evaluate('return document.querySelector(".chat-plan").getBoundingClientRect().bottom < document.querySelector(".chat-messages").getBoundingClientRect().top;'), 'Long conversation buries the Plan');
+click('#assistant button', 'Review Plan');
+assert.equal(evaluate('return document.activeElement.getAttribute("aria-label");'), 'Plan review');
 click('#assistant .plan-actions button', 'Reject');
 assert.equal(text('#assistant .chat-plan [role=status]'), 'Plan rejected.');
 assert.equal(exists('#assistant .plan-actions button'), false);
+click('#assistant button', 'Latest Plan result');
+assert.match(evaluate('return document.activeElement.textContent;'), /Plan rejected/);
 if (Number(width) <= 800) click('[aria-label="Close assistant"]');
 if (Number(width) > 800) click('[aria-label="Close assistant"]');
 
@@ -91,10 +99,12 @@ assert.match(text(`${modal} .service-log`), /Starting caddy.*address already in 
 capture('service-logs');
 click(`${modal} header button`);
 const sent = userTurns();
-drag('.service-preview-card[aria-label="llama-server.service"]', dropTarget());
+command('focus', '--selector', '[aria-label="Attach llama-server.service to chat"]');
+command('keypress', '--key', 'Enter');
 assert.match(text('.workspace-attachments'), /Service.*llama-server.service/);
+assert.equal(evaluate('return document.activeElement.id;'), 'chat-input');
 closeNarrowAssistant();
-click('[aria-label="Attach llama-server.service to chat"]');
+drag('.service-preview-card[aria-label="llama-server.service"]', dropTarget());
 assert.equal(evaluate('return document.querySelectorAll(".workspace-attachments li").length;'), 1);
 assert.equal(userTurns(), sent);
 closeNarrowAssistant();
