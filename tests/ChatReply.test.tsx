@@ -2,7 +2,7 @@ import React from 'react';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { ChatReply } from '../frontend/src/components/ChatReply';
+import { ChatActivity, ChatReply } from '../frontend/src/components/ChatReply';
 
 test('assistant replies render Markdown and code without executing HTML or loading remote images', () => {
   const text = [
@@ -18,4 +18,19 @@ test('assistant replies render Markdown and code without executing HTML or loadi
   assert.match(html, /<table>/);
   assert.match(html, /href="https:\/\/example\.test\/docs" target="_blank" rel="noreferrer"/);
   assert.doesNotMatch(html, /<img|onerror|javascript:|example\.test\/pixel/);
+});
+
+test('Assistant activity names the failed attempt and the next action before opening details', () => {
+  const html = renderToStaticMarkup(<ChatActivity status="Working on your request…" steps={[
+    { id: 1, tool: 'service_status', state: 'failed' },
+    { id: 2, tool: 'existing_service_status', state: 'running' },
+  ]} />);
+  assert.match(html, /<summary>[\s\S]*?Check existing user service…[\s\S]*?<\/summary>/);
+  assert.match(html.replace(/<details[\s\S]*?<\/details>/g, ''), /Check service status.*Failed/);
+  assert.doesNotMatch(html, /<details[^>]*\bopen\b/);
+});
+
+test('Assistant folds diff evidence without hiding the reply', () => {
+  const html = renderToStaticMarkup(<ChatReply text={'Proposed change\n\n```diff\n-old\n+new\n```'} />);
+  assert.match(html, /<p>Proposed change<\/p>.*<details[^>]*><summary>View diff<\/summary>.*\+new/s);
 });

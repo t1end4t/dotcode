@@ -128,6 +128,10 @@ aside.assistant { position: sticky; top: 12px; display: flex; flex-direction: co
 .assistant-header h2 { font-size: 14px; font-weight: 600; }
 .assistant-header .chat-header-actions { gap: 2px; }
 .chat-header-actions .icon-button[aria-expanded=true] { background: #383838; color: #eee; }
+.chat-turn-bar { display: flex; flex: none; align-items: center; flex-wrap: wrap; gap: 4px 8px; padding: 6px 16px; border-bottom: 1px solid var(--line); font-size: 12px; color: #bdbdbd; }
+.chat-turn-bar > span { margin-inline-end: auto; }
+.chat-turn-bar .button { min-height: 28px; padding-inline: 8px; font-size: inherit; }
+.chat-turn-bar .chat-review-link { color: #f3d08d; border-color: #f3d08d66; }
 .chat-history { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 18px; }
 .chat-history header { padding: 0 8px 12px; }
 .chat-history h3 { font-size: 17px; font-weight: 600; }
@@ -159,12 +163,15 @@ aside.assistant { position: sticky; top: 12px; display: flex; flex-direction: co
 .chat-message-references small, .chat-message-references strong { display: block; line-height: 1.4; }
 .chat-message-references small { color: #b4b4b4; font-size: 11px; }
 .chat-message-references strong { font-size: 13px; font-weight: 600; }
-.chat-progress, .chat-activity summary, .chat-activity li, .chat-copy { display: flex; align-items: center; gap: 7px; }
+.chat-progress, .chat-activity p, .chat-activity summary, .chat-activity li, .chat-copy { display: flex; align-items: center; gap: 7px; }
+.chat-activity svg { flex: none; }
 .chat-progress, .chat-activity { color: #adadad; font-size: 13px; }
 .chat-activity { margin-bottom: 9px; }
 .chat-activity summary { width: fit-content; min-height: 28px; cursor: pointer; list-style: none; }
 .chat-activity summary::-webkit-details-marker { display: none; }
-.chat-activity[open] summary svg { rotate: 90deg; }
+.chat-activity details[open] summary svg { rotate: 90deg; }
+.chat-evidence summary { width: fit-content; min-height: 28px; cursor: pointer; color: #c9c9c9; font-size: 13px; }
+.chat-evidence .chat-code pre { max-height: 14rem; }
 .chat-activity ul { margin: 4px 0 12px 6px; padding: 0 0 0 10px; border-left: 1px solid #ffffff24; list-style: none; }
 .chat-activity li { padding-block: 3px; }
 .chat-activity li small { margin-left: auto; }
