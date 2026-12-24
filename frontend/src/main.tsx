@@ -810,4 +810,10 @@ function Prototype({ catalog }: { catalog?: ReturnType<typeof useCatalog> }) {
   </div>;
 }
 
-createRoot(document.getElementById("root")!).render(import.meta.env.MODE === "prototype" ? <Prototype /> : <ConnectedLibrary />);
+const root = createRoot(document.getElementById("root")!);
+const assistantVariant = new URLSearchParams(window.location.search).get('variant');
+if (import.meta.env.DEV && import.meta.env.MODE === 'prototype' && assistantVariant && /^[ABC]$/.test(assistantVariant)) {
+  void import('./components/AssistantPrototype').then(({ AssistantPrototype }) => root.render(<AssistantPrototype />));
+} else {
+  root.render(import.meta.env.MODE === 'prototype' ? <Prototype /> : <ConnectedLibrary />);
+}
