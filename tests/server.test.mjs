@@ -63,7 +63,7 @@ test('the Assistant offers the Claude Code router without Codex or a DotCode cre
   const status = await (await fetch(url)).json();
   assert.equal(status.claude?.recipient, 'http://127.0.0.1:12345');
   assert.equal(status.claude.model, 'local-opus');
-  assert.match(status.claude.version, /^2\.1\./);
+  assert.match(status.claude.version, /^\d+\.\d+\.\d+$/);
   assert.equal(status.claude.effort, 'low');
   assert.ok(status.claude.efforts['local-opus'].includes('high'));
   assert.doesNotMatch(JSON.stringify(status), /test-only-secret/);

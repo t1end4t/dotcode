@@ -459,10 +459,10 @@ export function attachApi(app, {
     if (!(await stat(folder)).isDirectory()) throw new Error();
     return folder;
   };
-  // One snapshot for the selected folder. Switching folders can change the native configuration.
+  // ponytail: one-minute cache per folder; folders can carry their own Codex configuration.
   let modelCatalog;
   const codexModels = cwd => {
-    if (modelCatalog?.cwd === cwd) return modelCatalog.list;
+    if (modelCatalog?.cwd === cwd && Date.now() - modelCatalog.at < 60_000) return modelCatalog.list;
     const list = listAppServerModels({ launch: launchAppServer, cwd, signal: AbortSignal.timeout(15000) })
       .then(({ models, model, effort }) => {
         const configured = modelId(model) ? model : null;
@@ -482,7 +482,7 @@ export function attachApi(app, {
         }
         return rows;
       });
-    modelCatalog = { cwd, list };
+    modelCatalog = { cwd, at: Date.now(), list };
     list.catch(() => { if (modelCatalog?.list === list) modelCatalog = undefined; });
     return list;
   };
@@ -516,7 +516,7 @@ export function attachApi(app, {
       return res.status(400).json({ error: 'Invalid Session settings.' });
     }
     if (claude) {
-      if (mode ? (!claude.profile.nativeTools || !cwd) : cwd !== undefined) return res.status(400).json({ error: 'Native Claude tools require a supported CLI and an explicit folder.' });
+      if (mode ? (!claude.profile.nativeTools || !cwd) : cwd !== undefined) return res.status(400).json({ error: 'Native Claude tools require a supported Claude Code CLI and a working folder.' });
       if (req.body.profileId !== claude.profile.id || !await claude.current()) {
         return res.status(409).json({ error: 'Claude Code connection changed. Restart DotCode and review the profile before sending.' });
       }
@@ -597,9 +597,15 @@ export function attachApi(app, {
         const operationsForTurn = operations.filter(op => names.includes(op.name)).map(({ name, description, inputSchema, call }) => ({
           name, description, inputSchema, call: args => call(args, scope, req),
         }));
-        // Each approval request pauses the turn until the UI answers through /approval.
-        const onApproval = request => new Promise(resolve => {
-          if (signal.aborted || run.approval) return resolve('decline');
+        // Each approval request pauses the turn until the UI answers through /approval; parallel requests wait their turn.
+        let approvals = Promise.resolve();
+        const onApproval = request => {
+          const asked = approvals.then(() => ask(request));
+          approvals = asked.catch(() => {});
+          return asked;
+        };
+        const ask = request => new Promise(resolve => {
+          if (signal.aborted) return resolve('decline');
           const approvalId = randomUUID();
           run.approval = { id: approvalId, ...request };
           run.state = 'Approval needed';
@@ -643,7 +649,7 @@ export function attachApi(app, {
   app.post(`${sessionApi}/:id/approval`, localUi, express.json({ limit: '2kb' }), (req, res) => {
     const { approvalId, decision } = req.body ?? {};
     if (!diagnostic?.approval || diagnostic.id !== req.params.id || diagnostic.approval.id !== approvalId) return res.status(404).json({ error: 'This approval is no longer pending.' });
-    if (!['accept', 'acceptForSession', 'decline'].includes(decision) || (diagnostic.approval?.once && decision === 'acceptForSession')) return res.status(400).json({ error: 'Choose accept or decline.' });
+    if (!['accept', 'acceptForSession', 'decline'].includes(decision) || (diagnostic.approval.once && decision === 'acceptForSession')) return res.status(400).json({ error: 'Choose accept or decline.' });
     diagnostic.decide(decision);
     return res.json(publicSession(diagnostic));
   });

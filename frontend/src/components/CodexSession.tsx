@@ -101,13 +101,13 @@ export function useCodexSession(enabled: boolean, pending: PendingTurn | undefin
 
 // Codex's own catalog: provider-defined aliases appear here; anything else can be typed.
 function useModels(enabled: boolean, cwd?: string) {
-  const [catalog, setCatalog] = useState<{ models?: CodexModel[]; error?: string }>();
+  const [catalog, setCatalog] = useState<{ cwd?: string; models?: CodexModel[]; error?: string }>();
   const [revision, setRevision] = useState(0);
   useEffect(() => {
     if (!enabled) return;
     let current = true;
-    fetch(`/api/ai/models${cwd ? `?cwd=${encodeURIComponent(cwd)}` : ''}`).then(readApiJson).then(({ models }) => { if (current) setCatalog({ models }); },
-      cause => { if (current) setCatalog(previous => previous?.models ? previous : { error: cause instanceof Error ? cause.message : 'Models unavailable.' }); });
+    fetch(`/api/ai/models${cwd ? `?cwd=${encodeURIComponent(cwd)}` : ''}`).then(readApiJson).then(({ models }) => { if (current) setCatalog({ cwd, models }); },
+      cause => { if (current) setCatalog(previous => previous?.models && previous.cwd === cwd ? previous : { cwd, error: cause instanceof Error ? cause.message : 'Models unavailable.' }); });
     return () => { current = false; };
   }, [revision, enabled, cwd]);
   return [catalog, () => setRevision(value => value + 1)] as const;
@@ -117,9 +117,9 @@ function AgentMark({ claude }: { claude: boolean }) {
   return <span aria-hidden="true" className={`ap-agent-mark ${claude ? 'claude' : 'codex'}`} />;
 }
 
-export function ModelPicker({ options, change, locked, claude, claudeModel, confirmRoute, status, choose }: {
+export function ModelPicker({ options, change, locked, claude, claudeModel, status, choose }: {
   options: SessionOptions; change: (next: SessionOptions) => void; locked: boolean;
-  claude: boolean; claudeModel?: string; confirmRoute: boolean; status?: Status;
+  claude: boolean; claudeModel?: string; status?: Status;
   choose: (agent: 'Codex' | 'Claude Code', options: SessionOptions, claudeModel?: string) => void;
 }) {
   const [open, setOpen] = useState(false);
@@ -140,10 +140,10 @@ export function ModelPicker({ options, change, locked, claude, claudeModel, conf
   const profile = status?.claude;
   const claudeEfforts = (claudeModel && profile?.efforts[claudeModel]) || [];
   const efforts = claude ? claudeEfforts : selected?.efforts.length ? selected.efforts : [...new Set(models.flatMap(entry => entry.efforts))];
-  const effort = claude ? (options.effort && claudeEfforts.includes(options.effort) ? options.effort : profile?.effort ?? undefined)
+  const effort = claude ? (options.effort && claudeEfforts.includes(options.effort) ? options.effort : profile?.effort && claudeEfforts.includes(profile.effort) ? profile.effort : undefined)
     : options.effort ?? selected?.defaultEffort ?? undefined;
   const claudeName = claudeModel && profile?.models.includes(claudeModel)
-    ? (confirmRoute ? `Confirm ${claudeModel}` : claudeModel) : 'Choose a model';
+    ? claudeModel : 'Choose a model';
   const name = claude ? claudeName : options.model ? selected?.name ?? options.model : fallback?.name ?? 'Codex default';
   const term = query.trim();
   const shown = (browseClaude ? (profile?.models ?? []).map(model => ({ name: model, model })) : models).filter(entry => `${entry.name} ${entry.model}`.toLowerCase().includes(term.toLowerCase()));
@@ -151,9 +151,9 @@ export function ModelPicker({ options, change, locked, claude, claudeModel, conf
     const entry = model ? models.find(item => item.model === model) : fallback;
     if (browseClaude) {
       if (!model || !profile?.models.includes(model)) return;
-      choose('Claude Code', { ...options, effort: options.effort && profile.efforts[model]?.includes(options.effort) ? options.effort : undefined }, model);
+      choose('Claude Code', { ...options, effort: claude && options.effort && profile.efforts[model]?.includes(options.effort) ? options.effort : undefined }, model);
     } else {
-      choose('Codex', { ...options, model, effort: options.effort && entry && !entry.efforts.includes(options.effort) ? undefined : options.effort });
+      choose('Codex', { ...options, model, effort: claude || (options.effort && entry && !entry.efforts.includes(options.effort)) ? undefined : options.effort });
     }
     setOpen(false); setQuery(''); trigger.current?.focus();
   };
@@ -197,7 +197,6 @@ export function ModelPicker({ options, change, locked, claude, claudeModel, conf
           <p>Sends your message, and file or command results you approve. Subscription login is not supported.</p>
         </details>
         <p>{profile.billing}</p>
-        {confirmRoute && <p>Select a model to confirm this route.</p>}
       </div>}
       {browseClaude === claude && efforts.length > 0 && <div className="ap-picker-effort-row">
         <span>{effort ? effortLabel(effort) : 'Default'}</span>

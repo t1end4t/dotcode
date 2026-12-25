@@ -200,12 +200,10 @@ function Prototype({ catalog, dockedPreview = false }: { catalog?: ReturnType<ty
   const profile = codex.status?.claude;
   const claude = chat.agent === 'Claude Code' || !!profile?.demo;
   const claudeModel = chat.claudeModel ?? profile?.model;
-  const [trustedProfile, setTrustedProfile] = useState('');
   const canAttachImages = !!catalog && !claude && !chatPending && !imageUploadPending;
   const unavailable = claude ? !profile || !claudeModel || !profile.models.includes(claudeModel) : !!codex.status?.reason;
   const hasContext = !!(installCardId || attachments.length || workspaceAttachments.length || draftImages.length);
-  const confirmRoute = claude && !!profile && !profile.demo && trustedProfile !== profile.id;
-  const blocked = codex.blocked || unavailable || (claude && hasContext) || confirmRoute;
+  const blocked = codex.blocked || unavailable || (claude && hasContext);
   const unavailableReason = claude ? codex.status?.claudeReason : codex.status?.reason;
   const steps = chatPending ? codex.current?.activity : undefined;
   const approval = chatPending ? codex.current?.approval : undefined;
@@ -889,8 +887,7 @@ function Prototype({ catalog, dockedPreview = false }: { catalog?: ReturnType<ty
               : <span className="ap-drop-hint"><Paperclip size={15} />Drop to attach</span>}
             <span className="ap-compose-spacer" />
             {catalog && <ModelPicker key={chat.id} options={options} change={options => updateChat(() => ({ options }))} locked={!!owner}
-              claude={claude} claudeModel={claudeModel} confirmRoute={confirmRoute} status={codex.status} choose={(agent, options, claudeModel) => {
-                if (agent === 'Claude Code' && profile) setTrustedProfile(profile.id);
+              claude={claude} claudeModel={claudeModel} status={codex.status} choose={(agent, options, claudeModel) => {
                 const selection = { agent, options, claudeModel };
                 if (!messages.length || (agent === 'Claude Code') === claude) updateChat(() => selection);
                 else {
