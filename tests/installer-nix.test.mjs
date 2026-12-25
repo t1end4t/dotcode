@@ -75,8 +75,8 @@ function userManager({ onStart, onStop } = {}) {
   return async (program, args, home) => {
     assert.equal(args[0], '--user');
     if (program === 'journalctl') {
-      assert.ok(args.includes('--lines=50'));
-      return { stdout: 'Server ready\n' };
+      assert.deepEqual(args.slice(0, 4), ['--user', '--user-unit=dotcode-hello.service', '--reverse', '--lines=100']);
+      return { stdout: args.includes('--after-cursor=s=abc') ? 'Earlier entry\n' : 'Server ready\n-- cursor: s=abc\n' };
     }
     const unit = args.at(-1);
     const target = path.join(home, '.config/systemd/user', unit);
@@ -120,7 +120,10 @@ test('a service of a Nix CLI autostarts by default, starts and stops separately,
   }
   await act(installer, { action: 'start', componentId: service.id });
   assert.equal((await status()).state, 'active');
-  assert.match((await status()).logsError, /hidden/);
+  assert.equal((await status()).logs, 'Server ready');
+  assert.equal((await status()).nextCursor, 's=abc');
+  assert.equal((await installer.serviceStatus(service.id, { logs: true, before: 's=abc' })).logs, 'Earlier entry');
+  await assert.rejects(installer.serviceStatus(service.id, { logs: true, before: '--user-unit=*' }), { code: 'INVALID_INPUT' });
   await act(installer, { action: 'autostart', componentId: service.id, autostart: false });
   assert.equal((await status()).autostart, false);
   assert.equal((await status()).state, 'active');
@@ -177,9 +180,7 @@ test('service secrets are private, gate start, and survive reinstall unchanged',
   await act(installer, { action: 'start', componentId: service.id });
   assert.equal((await status()).state, 'active');
   assert.doesNotMatch(await readFile(path.join(directory, 'receipts.json'), 'utf8'), /fixture-(key|token)/);
-  const logs = await installer.serviceStatus(service.id, { logs: true });
-  assert.match(logs.logsError, /hidden/);
-  assert.doesNotMatch(JSON.stringify(logs), /fixture-(key|token)/);
+  assert.doesNotMatch(JSON.stringify(await status()), /fixture-(key|token)/);
   assert.ok(!calls.some(([program]) => program === 'journalctl'));
   await act(installer, { action: 'uninstall', componentId: service.id });
   assert.equal(await readFile(file, 'utf8'), filled);

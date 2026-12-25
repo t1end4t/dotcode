@@ -3,17 +3,24 @@ import { createServer as createHttpServer } from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { attachApi } from "./api.mjs";
+import { findInstalledCodex, nativeCodex } from "./codex-native.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
 const server = createHttpServer(app);
 const port = Number(process.env.PORT ?? 3000);
 const host = process.env.HOST ?? "127.0.0.1";
-if (process.env.DOTCODE_ASSISTANT_LOCAL_ACCESS === '1' && !['127.0.0.1', '::1'].includes(host)) {
-  throw new Error('Assistant local access requires a loopback HOST (127.0.0.1 or ::1).');
+async function discoverSession() {
+  if (!['127.0.0.1', '::1'].includes(host)) return { sessionUnavailable: 'Codex Sessions require a loopback server.' };
+  try {
+    const binary = process.env.DOTCODE_CODEX_BINARY || await findInstalledCodex();
+    if (!binary) return { sessionUnavailable: 'Codex was not found on the server PATH. Install Codex or start DotCode with the PATH that contains it.' };
+    return { launchAppServer: await nativeCodex(binary) };
+  } catch {
+    return { sessionUnavailable: 'The installed Codex executable could not start app-server. Check your Codex installation, then restart DotCode.' };
+  }
 }
-
-const stopAgent = attachApi(app);
+const stopAgent = attachApi(app, await discoverSession());
 app.get("/api/health", (_req, res) => res.json({ ok: true }));
 app.use("/api", (_req, res) => res.status(404).json({ error: "Unknown API endpoint. Restart DotCode if the frontend was updated." }));
 

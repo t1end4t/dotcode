@@ -73,6 +73,27 @@ test('a Pin blocks version checks and updates until the Component is unpinned', 
   assert.equal((await plan('update')).version, original.version);
 });
 
+test('Check updates retries a transient GitHub gateway timeout without a token', async t => {
+  const next = 'b'.repeat(40);
+  let updating = false;
+  let attempts = 0;
+  const { installer, install } = await fixture(t, { fetchRemote: async (url, options) => {
+    assert.equal(options.headers.authorization, undefined);
+    if (url.includes('/commits/')) {
+      if (updating && ++attempts === 1) return new Response(null, { status: 504 });
+      return Response.json({ sha: updating ? next : commit });
+    }
+    return Response.json({ tree: [{ path: 'skills/review/SKILL.md', type: 'blob', mode: '100644' }] });
+  } });
+  await install();
+  const [original] = (await installer.snapshot()).receipts;
+  updating = true;
+  const plan = await installer.plan({ action: 'update', componentId: original.id });
+  assert.equal(attempts, 2);
+  assert.equal(plan.version, next);
+  assert.equal((await installer.snapshot()).receipts[0].version, commit, 'Checking does not install the update');
+});
+
 test('a skill update lists lost files and requires a new approval when the list changes', async t => {
   let revision = commit;
   let checkoutRevision;

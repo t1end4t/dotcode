@@ -15,3 +15,18 @@ test('history restores the selected conversation with its own attachments and ex
   assert.equal(chatTitle(restored.chats[0]), 'What can Orca do?');
   assert.throws(() => readChatHistory('{"chats":[null]}'), /Invalid chat history/);
 });
+
+test('image-only turns persist names without saving image bytes or draft attachments', () => {
+  const chat = newChat();
+  const image = { name: 'screenshot.png', size: 42, url: 'data:image/png;base64,private' };
+  chat.draftImages = [image];
+  const user = { role: 'user' as const, text: '', images: [image] };
+  chat.pending = { id: 'pending', user, scope: '', choiceGeneration: 0 };
+  chat.messages.push(user);
+  const saved = writeChatHistory({ activeId: chat.id, chats: [chat] });
+  assert.doesNotMatch(saved, /private|draftImages/);
+  const [restored] = readChatHistory(saved).chats;
+  assert.equal(chatTitle(restored), image.name);
+  assert.deepEqual(restored.messages[0].images, [{ name: image.name }]);
+  assert.deepEqual(restored.pending?.user.images, [{ name: image.name }]);
+});

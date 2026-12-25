@@ -34,7 +34,7 @@ function startServer(t, directory, env) {
 test('development serves the connected UI and Assistant API on the same loopback origin', { timeout: 15000 }, async t => {
   const directory = await mkdtemp(path.join(tmpdir(), 'dotcode-dev-'));
   const urlPattern = /DotCode: (http:\/\/127\.0\.0\.1:[1-9]\d*)/;
-  const waitFor = startServer(t, directory, { NODE_ENV: 'development', BROWSER: 'none' });
+  const waitFor = startServer(t, directory, { NODE_ENV: 'development', BROWSER: 'none', DOTCODE_CODEX_BINARY: '/nonexistent/dotcode-test-codex' });
   const url = (await waitFor(urlPattern)).match(urlPattern)[1];
   const html = await fetch(url);
   assert.equal(html.status, 200);
@@ -45,8 +45,9 @@ test('development serves the connected UI and Assistant API on the same loopback
   const chat = await fetch(`${url}/api/ai/chat`, {
     method: 'POST', headers: { origin: url, 'content-type': 'application/json' }, body: '{}',
   });
-  assert.equal(chat.status, 400);
-  assert.match((await chat.json()).error, /Enter a message/);
+  assert.equal(chat.status, 404);
+  assert.match((await chat.json()).error, /Unknown API endpoint/);
+  assert.equal((await (await fetch(`${url}/api/ai/session`)).json()).available, false);
   await assert.rejects(fetch(url.replace('127.0.0.1', '127.0.0.2')), error => error.cause?.code === 'ECONNREFUSED');
 });
 

@@ -277,7 +277,7 @@ export function createService({ home, run, optionalStat, checkParents, conflict,
     }
   }
 
-  async function status(receipt, logs) {
+  async function status(receipt, logs, before) {
     const result = { componentId: receipt.id, unit: receipt.name, port: receipt.recipe.port };
     try { Object.assign(result, await inspect(receipt)); }
     catch (error) { return { ...result, state: 'unknown', error: error.message }; }
@@ -287,8 +287,17 @@ export function createService({ home, run, optionalStat, checkParents, conflict,
       try { result.missingKeys = await missingKeys(receipt); }
       catch (error) { result.secretError = error.message; }
     }
-    // Services can print credentials even when no keys are declared. Keep raw journals local.
-    if (logs) result.logsError = 'Journal output is hidden in DotCode. View it locally with journalctl.';
+    // On-demand local UI only. Never include journal output in status polling or MCP.
+    if (logs && validExistingUnit(receipt.name)) {
+      try {
+        const { stdout } = await run('journalctl', ['--user', `--user-unit=${receipt.name}`, '--reverse', '--lines=100',
+          '--show-cursor', '--full', '--no-pager', '--quiet', '--output=short-iso', ...(before ? [`--after-cursor=${before}`] : [])],
+          { timeout: 5000, maxBuffer: 2 * 1024 * 1024 });
+        const cursor = /(?:^|\n)-- cursor: ([a-zA-Z0-9;=]+)\s*$/.exec(stdout);
+        result.logs = (cursor ? stdout.slice(0, cursor.index) : stdout).replace(/\n$/, '');
+        if (cursor && cursor[1] !== before) result.nextCursor = cursor[1];
+      } catch { result.logsError = 'Could not read this service’s journal. Check that the user journal is available and try again.'; }
+    }
     return result;
   }
 

@@ -12,7 +12,6 @@
     "test:watch": "node --import tsx --test --watch tests/*.test.*"
   },
   "dependencies": {
-    "@openai/codex-sdk": "0.172.0",
     "@vitejs/plugin-react": "^4.3.4",
     "express": "^4.21.2",
     "jsonc-parser": "^3.3.1",

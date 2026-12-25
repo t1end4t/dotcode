@@ -23,6 +23,12 @@ test('all HTTP write routes require a local Host, same Origin if present, and JS
   await new Promise(resolve => server.once('listening', resolve));
   const { port } = server.address();
   const base = `http://127.0.0.1:${port}`;
+  for (const headers of [{ authorization: 'Bearer fixture' }, { 'sec-fetch-site': 'same-site' }, { origin: 'http://example.test' }]) {
+    const logs = await fetch(`${base}/api/installer/services/missing?logs=1`, { headers });
+    assert.equal(logs.status, 403);
+    assert.equal(logs.headers.get('cache-control'), headers.origin ? null : 'no-store');
+  }
+
   const write = (method, route, headers = {}, body = '{"items":[]}') => new Promise((resolve, reject) => {
     const req = request(base + route, { method, headers: { 'content-type': 'application/json', ...headers } }, res => {
       res.resume();
