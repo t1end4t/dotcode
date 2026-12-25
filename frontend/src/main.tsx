@@ -159,7 +159,9 @@ function Prototype({ catalog, dockedPreview = false }: { catalog?: ReturnType<ty
   const [historyIssue, setHistoryIssue] = useState(initialHistory.error);
   const savedHistory = useRef(initialHistory.saved);
   const lastSavedHistory = useRef(writeChatHistory(initialHistory.value));
-  const clearChatDialog = useRef<HTMLDialogElement>(null);
+  const deleteSessionDialog = useRef<HTMLDialogElement>(null);
+  const [deleteSessionId, setDeleteSessionId] = useState<string>();
+  const sessionToDelete = chatHistory.chats.find(entry => entry.id === deleteSessionId);
   const historyButton = useRef<HTMLButtonElement>(null);
   const chat = chatHistory.chats.find(entry => entry.id === chatHistory.activeId)!;
   const { contextRepo, scope, draft, messages, draftImages = emptyImages } = chat;
@@ -323,13 +325,25 @@ function Prototype({ catalog, dockedPreview = false }: { catalog?: ReturnType<ty
     const next = { ...newChat(), options: chat.options };
     showChat({ activeId: next.id, chats: [next, ...retained] });
   };
-  const clearChat = () => {
-    if (chatPending) return;
-    const next = newChat();
-    const updated = { activeId: next.id, chats: [next, ...chatHistory.chats.filter(entry => entry.id !== chat.id)] };
+  const deletionBlocked = (entry: typeof chat) => Boolean(entry.pending || (imageUploadPending && imageUpload?.chatId === entry.id));
+  const requestSessionDeletion = (entry: typeof chat) => {
+    if (deletionBlocked(entry)) return;
+    setDeleteSessionId(entry.id);
+    deleteSessionDialog.current?.showModal();
+  };
+  const deleteSession = () => {
+    if (!sessionToDelete || deletionBlocked(sessionToDelete)) return;
+    const chats = chatHistory.chats.filter(entry => entry.id !== sessionToDelete.id);
+    if (!chats.length) chats.push(newChat());
+    const activeId = sessionToDelete.id === chat.id ? chats[0].id : chat.id;
+    const updated = { activeId, chats };
     if (!saveChatHistory(updated)) return;
-    clearChatDialog.current?.close();
-    showChat(updated);
+    deleteSessionDialog.current?.close();
+    if (historyOpen) {
+      setChatHistory(updated);
+      followChat.current = true;
+      historyButton.current?.focus();
+    } else showChat(updated);
   };
   const clearSettings = () => {
     setSettingsOpen(false);
@@ -715,7 +729,7 @@ function Prototype({ catalog, dockedPreview = false }: { catalog?: ReturnType<ty
       </main>
       <div ref={assistantDock} className="assistant-dock" />
       {createPortal(<aside id="assistant" className="assistant" aria-label="Assistant" hidden={!chatOpen} {...assistantDrop} onKeyDown={event => {
-        if (event.key !== "Escape" || clearChatDialog.current?.open) return;
+        if (event.key !== "Escape" || deleteSessionDialog.current?.open) return;
         if (historyOpen) { event.preventDefault(); setHistoryOpen(false); historyButton.current?.focus(); }
         else if (!discoveryOpen) closeChat();
       }}>
@@ -724,7 +738,7 @@ function Prototype({ catalog, dockedPreview = false }: { catalog?: ReturnType<ty
         <header className="ap-dock-header"><h2>Assistant</h2><span>{catalog ? 'Codex' : 'Preview'}</span>
           <button type="button" className="ap-icon" title="New session" aria-label="New session" onClick={startNewChat}><Plus size={17} /></button>
           <button ref={historyButton} type="button" className="ap-icon" title="Chat history" aria-label="Chat history" aria-expanded={historyOpen} aria-controls="chat-history" onClick={() => setHistoryOpen(open => !open)}><History size={17} /></button>
-          <button type="button" className="ap-icon" title="Clear chat" aria-label="Clear chat" disabled={chatPending || imageUploadPending || !(messages.length || draft || references.length || draftImages.length)} onClick={() => clearChatDialog.current?.showModal()}><Trash2 size={16} /></button>
+          <button type="button" className="ap-icon" title="Delete current session" aria-label="Delete current session" disabled={deletionBlocked(chat) || (chatHistory.chats.length === 1 && !retained.includes(chat))} onClick={() => requestSessionDeletion(chat)}><Trash2 size={16} aria-hidden="true" /></button>
           <button type="button" className="ap-icon" title="Close assistant" onClick={closeChat} aria-label="Close assistant"><X size={17} /></button>
         </header>
         <div className="ap-workspace"><div className="ap-conversation">
@@ -754,9 +768,11 @@ function Prototype({ catalog, dockedPreview = false }: { catalog?: ReturnType<ty
         <section id="chat-history" className="chat-history" aria-labelledby="chat-history-title" hidden={!historyOpen}>
           <header><h3 id="chat-history-title">Chat history</h3><p>{catalog ? "Saved in this browser" : "Sample workspace only"}</p></header>
           {retained.length > 0 ? <ul>{retained.map(entry => <li key={entry.id}>
-            <button type="button" aria-current={entry.id === chat.id ? "true" : undefined} onClick={() => {
+            <button type="button" className="chat-history-session" aria-current={entry.id === chat.id ? "true" : undefined} onClick={() => {
               showChat({ ...chatHistory, activeId: entry.id });
             }}><MessageSquare size={15} aria-hidden="true" /><span title={chatTitle(entry)}>{chatTitle(entry)}</span>{entry.id === chat.id && <small>Current</small>}</button>
+            <button type="button" className="icon-button chat-history-delete" title={deletionBlocked(entry) ? 'Wait until the session is idle' : 'Delete session'}
+              aria-label={`Delete session: ${chatTitle(entry)}`} disabled={deletionBlocked(entry)} onClick={() => requestSessionDeletion(entry)}><Trash2 size={15} aria-hidden="true" /></button>
           </li>)}</ul> : <p className="chat-history-empty">No conversations yet. Send a message to start one.</p>}
         </section>
         <div key={chat.id} ref={chatLog} className="chat-messages ap-scroll ap-transcript" role="log" aria-label="Conversation" hidden={historyOpen} onScroll={event => {
@@ -859,11 +875,11 @@ function Prototype({ catalog, dockedPreview = false }: { catalog?: ReturnType<ty
         </form>
         </div>}
         </div></div></div></div>
-        <WorkspaceDialog title="Clear chat?" dialogRef={clearChatDialog}>
-          <form className="workspace-form" onSubmit={event => { event.preventDefault(); clearChat(); }}>
-            <p>This permanently removes this conversation from this browser. Other chats and Plans stay unchanged.</p>
+        <WorkspaceDialog title="Delete session?" dialogRef={deleteSessionDialog} onClose={() => setDeleteSessionId(undefined)}>
+          <form className="workspace-form delete-session-form" onSubmit={event => { event.preventDefault(); deleteSession(); }}>
+            <p>Permanently delete <strong>{sessionToDelete && chatTitle(sessionToDelete)}</strong> from this browser? Other sessions and Plans stay unchanged.</p>
             {historyIssue && <p className="library-error" role="alert">{historyIssue}</p>}
-            <footer><button type="button" className="button" autoFocus onClick={() => clearChatDialog.current?.close()}>Cancel</button><button className="button danger">Clear chat</button></footer>
+            <footer><button type="button" className="button" autoFocus onClick={() => deleteSessionDialog.current?.close()}>Cancel</button><button type="submit" className="button danger" disabled={!sessionToDelete || deletionBlocked(sessionToDelete)}>Delete session</button></footer>
           </form>
         </WorkspaceDialog>
         </>}

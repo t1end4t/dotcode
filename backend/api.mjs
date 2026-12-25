@@ -657,6 +657,14 @@ export function attachApi(app, {
     }
     catch (error) { if (!res.destroyed) installerFailure(res, error); }
   });
+  // Poll while the execute request holds the installer lock. Never expose MCP Plans here.
+  app.get('/api/installer/plans/:id', localUi, (req, res) => {
+    try {
+      const { source, action, status, progress } = installer.planStatus(req.params.id);
+      if (source !== 'ui' || action !== 'update') throw new InstallerError('NOT_FOUND', 'Update Plan not found.');
+      res.json({ status, progress });
+    } catch (error) { installerFailure(res, error); }
+  });
   app.use('/api/installer', (_req, res, next) => {
     if (busy || initializingCatalog) return res.status(409).json({ error: 'Another task is running. Wait for it to finish.', code: 'BUSY' });
     res.setHeader('cache-control', 'no-store');

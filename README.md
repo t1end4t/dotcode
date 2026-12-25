@@ -86,9 +86,10 @@ without resending. The Assistant can only act if your Codex model and provider s
 tool calls; check with `codex exec "run pwd"`.
 
 Conversations are saved in this browser for this DotCode address. **New session**
-keeps the old conversation in the session strip and **Chat history**. **Clear chat**
-deletes only the current conversation, not its Plans. Each request sends recent turns
-from the current conversation and attachment scope to Codex.
+keeps the old conversation in the session strip and **Chat history**. Use the trash
+button next to any idle session in **Chat history** to delete it from this browser
+without deleting its Plans. Each request sends recent turns from the current
+conversation and attachment scope to Codex.
 While the Assistant runs the Detector, Install and other installer actions report
 that another task is running; retry when the answer arrives.
 
