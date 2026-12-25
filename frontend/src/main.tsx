@@ -1,5 +1,5 @@
 // The app uses the Library UI with persisted Cards; standalone prototype mode keeps its fixtures.
-import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { ArrowRight, ArrowUp, ArrowUpRight, BookOpen, Check, ChevronDown, CircleAlert, CircleCheck, Download, FileText, Github, HardDrive, History, Library, Server, Cpu, MessageSquare, Monitor, PanelRightClose, PanelRightOpen, Plus, Search, Settings, Square, SquarePen, Star, Terminal, Trash2, Upload, X, Zap } from "lucide-react";
@@ -10,6 +10,7 @@ import { PreviewServices, ModelWorkspace, Unmanaged, WorkspaceDialog, sampleServ
 import { attachmentKey, attachmentKinds, workspaceAttachmentLimit, workspaceDrop, type WorkspaceAttachment } from "./workspaceAttachment";
 import { readSetup, writeSetup, setupFileLimit, type SetupEntry } from "./setup";
 import { AttachRepoButton, GitHubSearch, repoDrag, repoDrop, repoKey } from "./components/GitHubSearch";
+import { AssistantPrototype, type DockAttachment } from "./components/AssistantPrototype";
 import { ChatActivity, ChatReply, CopyText, type Activity } from "./components/ChatReply";
 import { chatHistoryKey, chatTitle, newChat, readChatHistory, writeChatHistory, type ChatHistory, type ChatReference, type Choice, type Message } from "./chatHistory";
 import { GitHubSettings } from "./components/GitHubSettings";
@@ -119,8 +120,6 @@ function ConnectedLibrary() {
   return <Prototype catalog={catalog} dockedPreview />;
 }
 
-const DockedConversation = lazy(() => import('./components/AssistantPrototype').then(module => ({ default: module.AssistantPrototype })));
-
 function Prototype({ catalog, dockedPreview = false }: { catalog?: ReturnType<typeof useCatalog>; dockedPreview?: boolean }) {
   const [hash, setHash] = useState(() => window.location.hash);
   const [view, viewLabel] = workspaceViews.find(([id]) => hash === `#${id}`) ?? workspaceViews[0];
@@ -212,6 +211,7 @@ function Prototype({ catalog, dockedPreview = false }: { catalog?: ReturnType<ty
     return host;
   });
   const chatInput = useRef<HTMLTextAreaElement>(null);
+  const attachToDock = useRef<(item: DockAttachment) => void>(null);
   const chatToggle = useRef<HTMLButtonElement>(null);
   const chatLog = useRef<HTMLDivElement>(null);
   const followChat = useRef(true);
@@ -406,15 +406,24 @@ function Prototype({ catalog, dockedPreview = false }: { catalog?: ReturnType<ty
     if (!/^https:\/\/github\.com\/[a-z\d-]{1,39}\/[\w.-]{1,100}\/?$/i.test(url)) return;
     const key = repoKey(url);
     if (['', '.', '..'].includes(key.split('/').at(-1) ?? '')) return;
-    setScope(previous => attachToChat(previous, url));
-    setHistoryOpen(false);
-    setContextRepo(null);
+    if (dockedPreview) attachToDock.current?.({ kind: 'repository', id: key, label: repoLabel(url) });
+    else {
+      setScope(previous => attachToChat(previous, url));
+      setHistoryOpen(false);
+      setContextRepo(null);
+    }
     setChatOpen(true);
     if (addDialog.current?.open) didAttachInDiscovery.current = true;
     else if (chatOpen) focusComposer();
   };
   const attachWorkspace = (item: WorkspaceAttachment) => {
     if (catalog && !['service', 'model', 'unmanaged'].includes(item.kind)) return;
+    if (dockedPreview) {
+      attachToDock.current?.(item);
+      setChatOpen(true);
+      if (chatOpen) focusComposer();
+      return;
+    }
     const attached = workspaceAttachments.some(entry => attachmentKey(entry) === attachmentKey(item));
     if (!attached && workspaceAttachments.length >= workspaceAttachmentLimit) { setAnnouncement(`Attach up to ${workspaceAttachmentLimit} workspace items at a time.`); return; }
     setScope(previous => updateChatScope(previous, { workspace: attached ? previous.workspace : [...(previous.workspace ?? []), item], installCardId: null }));
@@ -690,7 +699,7 @@ function Prototype({ catalog, dockedPreview = false }: { catalog?: ReturnType<ty
         if (historyOpen) { event.preventDefault(); setHistoryOpen(false); historyButton.current?.focus(); }
         else if (!discoveryOpen) closeChat();
       }}>
-        {dockedPreview ? <Suspense fallback={<p role="status">Loading preview…</p>}><DockedConversation docked onClose={closeChat} /></Suspense> : <>
+        {dockedPreview ? <AssistantPrototype docked onClose={closeChat} attachmentRef={attachToDock} inputRef={chatInput} /> : <>
         <header className="assistant-header">
           <div className="chat-heading"><h2>Assistant</h2><p>{catalog ? 'Codex · Request-based' : 'Sample workspace'}</p></div>
           <div className="chat-header-actions">
@@ -841,7 +850,7 @@ function Prototype({ catalog, dockedPreview = false }: { catalog?: ReturnType<ty
 const root = createRoot(document.getElementById("root")!);
 const assistantVariant = new URLSearchParams(window.location.search).get('variant');
 if (import.meta.env.DEV && import.meta.env.MODE === 'prototype' && assistantVariant && /^[ABC]$/.test(assistantVariant)) {
-  void import('./components/AssistantPrototype').then(({ AssistantPrototype }) => root.render(<AssistantPrototype />));
+  root.render(<AssistantPrototype />);
 } else {
   root.render(import.meta.env.MODE === 'prototype' ? <Prototype dockedPreview={assistantVariant === 'dock'} /> : <ConnectedLibrary />);
 }
