@@ -1,0 +1,386 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PROTOTYPE · Năng lực Assistant của DotCode</title>
+<style>
+  :root { --accent: #2563eb; --ink: #1f2328; --muted: #656d76; --line: #d8dee4; --soft: #f6f8fa; --ok: #1a7f37; --bad: #cf222e; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 15px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--ink); background: #fff; }
+  main { max-width: 1180px; margin: 0 auto; padding: 32px 24px 64px; }
+  h1 { font-size: 24px; margin: 0 0 6px; }
+  h2 { font-size: 16px; margin: 0 0 12px; }
+  h3 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 18px 0 8px; }
+  p { margin: 0 0 10px; }
+  .tag { display: inline-block; font-size: 12px; font-weight: 600; color: var(--bad); border: 1px solid var(--bad); border-radius: 4px; padding: 0 6px; margin-bottom: 10px; }
+  .intro { color: var(--muted); max-width: 860px; }
+  section { margin-top: 28px; }
+  .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
+  .panel { border: 1px solid var(--line); border-radius: 8px; padding: 16px; background: #fff; }
+  .switch { display: inline-flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+  .switch button { border: 0; border-radius: 0; margin: 0; }
+  .switch button[aria-pressed="true"] { background: var(--accent); color: #fff; }
+  button { font: inherit; padding: 7px 12px; border: 1px solid var(--line); border-radius: 6px; background: var(--soft); color: var(--ink); cursor: pointer; margin: 0 6px 6px 0; }
+  button:hover:not(:disabled) { border-color: var(--accent); }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  ul.facts { list-style: none; padding: 0; margin: 0; }
+  ul.facts li { display: grid; grid-template-columns: 18px 1fr; gap: 6px; padding: 4px 0; border-bottom: 1px dashed var(--line); font-size: 14px; }
+  ul.facts li:last-child { border-bottom: 0; }
+  .yes { color: var(--ok); font-weight: 700; }
+  .no { color: var(--bad); font-weight: 700; }
+  .label { font-weight: 600; }
+  .value { color: var(--muted); word-break: break-word; }
+  code { font: 13px ui-monospace, SFMono-Regular, Menlo, monospace; background: var(--soft); padding: 1px 4px; border-radius: 4px; }
+  table { width: 100%; border-collapse: collapse; font-size: 14px; }
+  td { padding: 4px 6px; border-bottom: 1px dashed var(--line); vertical-align: top; }
+  td:first-child { font-weight: 600; width: 42%; }
+  .changed { background: #fff8c5; border: 1px solid #d4a72c; border-radius: 6px; padding: 8px 12px; margin-top: 16px; }
+  ol.transcript { margin: 0; padding-left: 20px; }
+  ol.transcript li { margin: 6px 0; }
+  .fetch { color: var(--bad); font-weight: 600; }
+  .outcome { margin-top: 12px; padding: 10px 12px; border-radius: 6px; border: 1px solid var(--line); }
+  .outcome.ok { border-color: var(--ok); color: var(--ok); }
+  .outcome.bad { border-color: var(--bad); color: var(--bad); }
+  .tabs { display: flex; flex-wrap: wrap; gap: 0; border-bottom: 1px solid var(--line); }
+  .tabs button { border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: none; margin: 0; }
+  .tabs button[aria-selected="true"] { border-bottom-color: var(--accent); color: var(--accent); font-weight: 600; }
+  .steps button.done { text-decoration: line-through; opacity: .55; }
+  .library { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
+  .card { border: 1px solid var(--line); border-radius: 8px; padding: 12px; }
+  .card h3 { margin: 0 0 2px; font-size: 15px; text-transform: none; letter-spacing: 0; color: var(--ink); }
+  .card .meta { font-size: 13px; color: var(--muted); margin-bottom: 8px; }
+  .badge { display: inline-block; font-size: 12px; border: 1px solid var(--line); border-radius: 999px; padding: 0 8px; margin: 0 4px 4px 0; }
+  .card.attached { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+  @media (max-width: 900px) { .library { grid-template-columns: 1fr; } }
+  @media (max-width: 900px) { .grid { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<main>
+  <span class="tag">PROTOTYPE · bỏ đi sau khi chốt thiết kế</span>
+  <h1>Assistant của DotCode: Codex đầy đủ, hiểu thêm về app</h1>
+  <p class="intro"><strong>Câu hỏi:</strong> Nếu Assistant chạy đúng như Codex bên ngoài (cùng sandbox, mạng, web search, MCP, skills theo cấu hình của bạn) và DotCode chỉ <em>cộng thêm</em> ngữ cảnh và công cụ về app, thì Assistant có tự chẩn đoán và sửa được service hỏng như 9router không, mà vẫn không làm lệch Receipt hay ghi đè cấu hình bị sửa ngầm? So sánh với thiết kế hiện tại. Mọi thứ là giả lập trong bộ nhớ, không chạy Codex hay đụng máy thật.</p>
+
+  <section>
+    <div class="switch" role="group" aria-label="Thiết kế">
+      <button id="design-current" type="button">Thiết kế hiện tại</button>
+      <button id="design-proposed" type="button">Thiết kế đề xuất</button>
+    </div>
+    <div id="changed" class="changed"></div>
+  </section>
+
+  <section class="panel">
+    <h2>Library (giả lập)</h2>
+    <p class="value">Mỗi Card có hai cách đưa vào chat như app hiện nay: kéo Card vào chat, hoặc bấm Install trên Card.</p>
+    <div id="library" class="library"></div>
+  </section>
+
+  <section class="grid">
+    <div class="panel">
+      <h2>Ngữ cảnh Assistant nhận được</h2>
+      <div id="context"></div>
+    </div>
+    <div class="panel">
+      <h2>Quyền và công cụ</h2>
+      <div id="tools"></div>
+    </div>
+    <div class="panel">
+      <h2>Máy (giả lập)</h2>
+      <div id="machine"></div>
+    </div>
+  </section>
+
+  <section class="panel">
+    <h2>Assistant làm gì</h2>
+    <div id="transcript"></div>
+  </section>
+
+  <section class="panel">
+    <h2>Tự bấm</h2>
+    <div id="free"></div>
+  </section>
+
+  <section class="panel">
+    <h2>Kịch bản có hướng dẫn</h2>
+    <div class="tabs" role="tablist" id="tabs"></div>
+    <div id="scenario" style="padding-top:14px"></div>
+  </section>
+</main>
+
+<script>
+// ---- Pure model: no DOM. Liftable into backend/chat.mjs + backend/api.mjs. ----
+const AssistantModel = (() => {
+  const UNIT = 'dotcode-9router.service';
+  const SECRET = 'sk-live-4f9a2c';
+
+  // Library Cards. Functions read live machine state so a Card reflects its related service.
+  const LIBRARY = [
+    { id: '9router', repo: 'decolua/9router', description: 'Router tương thích OpenAI cho nhiều provider và model local.', badges: ['npm CLI'],
+      meta: 'JavaScript · 2,1k sao · release 0.6.5', tags: ['llm', 'router'], notes: 'Router cho các model local, chạy ở cổng 20128.',
+      detector: 'npm CLI · Recipe mise npm:9router@0.6.5', readme: 'Chạy `9router` để mở menu; `--tray` chạy nền không cần terminal.',
+      installed: m => `CLI 9router ${m.version} qua mise, đang bật trên PATH`, related: m => m.tracked ? `${UNIT} · ${m.state} · quyền quản lý ${management(m)}` : 'không có',
+      unmanaged: 'không có',
+      insight: m => !m.tracked ? 'Không còn service nào DotCode theo dõi.' : m.exit ? `${UNIT} đang dừng vì thiếu --tray; đề nghị sửa qua Plan update-service.` : 'Service đang chạy bình thường.' },
+    { id: 'ui-taste', repo: 'example/ui-taste', description: 'Skill review giao diện cho coding agent.', badges: ['Skill'],
+      meta: 'Markdown · 340 sao · chưa có release', tags: ['skill', 'ui'], notes: 'Chỉ dùng cho Codex. Mình đã sửa vài dòng trong bản cũ.',
+      detector: 'Skill ở thư mục gốc', readme: 'Copy thư mục vào ~/.agents/skills.',
+      installed: () => 'chưa cài qua DotCode', related: () => 'không có',
+      unmanaged: 'Bản sao ngoài DotCode ở ~/.agents/skills/ui-taste, có sửa tay',
+      insight: () => 'Đã có bản sao ngoài DotCode có sửa tay. Đề xuất Migration: giữ lại bản sửa trước khi chuyển, chỉ bật cho Codex theo ghi chú.' },
+    { id: 'bat', repo: 'sharkdp/bat', description: 'cat có tô màu cú pháp và tích hợp Git.', badges: ['CLI', 'Nix'],
+      meta: 'Rust · 52k sao · release v0.25.0', tags: ['cli'], notes: 'Giữ alias cat=bat.',
+      detector: 'CLI · Recipe nixpkgs#bat, release x86_64 musl', readme: 'Cài qua trình quản lý gói hoặc tải release.',
+      installed: () => 'chưa cài qua DotCode', related: () => 'không có',
+      unmanaged: '~/.local/bin/bat đã có trên PATH',
+      insight: () => 'bat đã có trên PATH ngoài DotCode; cài thêm sẽ trùng lệnh. Đề xuất cài song song (sideBySide) hoặc Migration; alias cat=bat giữ nguyên.' },
+  ];
+  const card = id => LIBRARY.find(item => item.id === id);
+  const hasService = s => s.attachments.some(a => a.kind === 'service');
+
+  const initialMachine = () => ({
+    tracked: true, unitArgs: [], receiptArgs: [], editedOutside: false, logHasSecret: false,
+    state: 'inactive', exit: 'stdin không phải TTY → menu trả về "exit" → tiến trình thoát', version: '0.6.5', autostart: true,
+  });
+  const initial = (design = 'current') => ({ design, attachments: [], machine: initialMachine(), transcript: [], plans: [], outcome: null, change: 'Trạng thái ban đầu: service 9router do DotCode tạo, thiếu --tray, đang dừng.' });
+
+  const same = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
+  const management = m => !m.tracked ? 'không theo dõi' : m.editedOutside || !same(m.unitArgs, m.receiptArgs) ? 'xung đột' : 'sẵn sàng';
+  const args = list => list.length ? list.join(' ') : '(không có)';
+
+  function journal(m, redact) {
+    const lines = [];
+    if (m.logHasSecret) lines.push(`Using API_KEY=${redact ? '•••• (đã che)' : SECRET}`);
+    lines.push(m.exit ? `9router ${m.version}: ${m.exit}` : `9router ${m.version}: tray mode, server listening on :20128`);
+    return lines.join(' · ');
+  }
+
+  // Each fact: what the Assistant has *before* doing anything, without calling a tool or running a command.
+  function context(s) {
+    const proposed = s.design === 'proposed', m = s.machine, out = [];
+    const fact = (group, label, value, delivered) => out.push({ group, label, value, delivered });
+    if (hasService(s)) {
+      const g = `Service ${UNIT}`;
+      fact(g, 'Trạng thái, cổng, autostart', `${m.state} · TCP 20128 · autostart ${m.autostart ? 'bật' : 'tắt'}`, true);
+      fact(g, 'Quyền quản lý', management(m), proposed);
+      fact(g, 'Tham số trong Receipt', args(m.receiptArgs), proposed);
+      fact(g, 'Nội dung unit trên đĩa', m.editedOutside ? `ExecStart … ${args(m.unitArgs)} + dòng sửa tay (có diff so với Receipt)` : `ExecStart … 9router ${args(m.unitArgs)}`, proposed);
+      fact(g, 'Phiên bản CLI và đường dẫn Store', `9router ${m.version} · ~/.dotcode/store/mise/…/${m.version}`, proposed);
+      fact(g, 'Lần thoát gần nhất (systemd)', m.exit ? 'Result=success, thoát ngay sau khi chạy' : 'đang chạy', proposed);
+      fact(g, '100 dòng log gần nhất', journal(m, true), proposed);
+      fact(g, 'Tiến trình đang giữ cổng', 'node (PID 4182, ngoài systemd)', proposed);
+    }
+    for (const a of s.attachments.filter(a => a.kind === 'card')) {
+      const c = card(a.id), g = `Card ${c.repo} · ${a.via === 'drag' ? 'kéo vào chat' : 'nút Install'}`;
+      fact(g, 'GitHub URL', `https://github.com/${c.repo}`, true);
+      fact(g, 'Mô tả, ngôn ngữ, sao, release, tag', `${c.description} ${c.meta} · ${c.tags.join(', ')}`, proposed);
+      fact(g, 'Ghi chú của bạn', c.notes, proposed);
+      fact(g, 'Kết quả Detector', c.detector, proposed || a.via === 'install');
+      fact(g, 'README (cắt 20 KB)', c.readme, proposed);
+      fact(g, 'Thành phần đã cài (Receipt)', c.installed(m), proposed);
+      fact(g, 'Service và Model liên quan', c.related(m), proposed);
+      fact(g, 'Bản Unmanaged trùng', c.unmanaged, proposed);
+    }
+    return out;
+  }
+
+  const permissions = design => design === 'current' ? [
+    ['Sandbox', 'chỉ đọc (cố định)'], ['Mạng', 'tắt'], ['Web search', 'tắt'], ['Ghi file / lệnh ghi', 'xin duyệt từng lần'],
+    ['Đa tác tử, hooks', 'tắt'], ['Lịch sử', '8 tin gần nhất × 4.000 ký tự'], ['Hướng dẫn', 'không tự sửa file của DotCode'],
+    ['Thay đổi DotCode quản lý', 'Plan'],
+  ] : [
+    ['Sandbox', 'theo cấu hình Codex của bạn'], ['Mạng', 'theo cấu hình Codex của bạn'], ['Web search', 'theo cấu hình Codex của bạn'],
+    ['Ghi file / lệnh ghi', 'theo approval policy của bạn'], ['Đa tác tử, hooks, skills, MCP khác', 'theo cấu hình Codex của bạn'],
+    ['Lịch sử', 'thread Codex đầy đủ, tiếp tục được'], ['Hướng dẫn', 'vai trò + từ vựng DotCode, không cấm công cụ nào'],
+    ['Thay đổi DotCode quản lý', 'Plan, để Receipt luôn khớp với đĩa'],
+  ];
+
+  const tools = design => design === 'current'
+    ? ['search', 'repo_info', 'detect', 'list_components', 'list_models', 'list_unmanaged', 'service_status (không log, không tham số)', 'existing_service_status', 'plan (không có thao tác đổi tham số service)', 'plan_status']
+    : ['…các tool đọc hiện có', 'service_context: gói đầy đủ ở cột bên trái, log đã che secret', 'card_context: Card đầy đủ như cột bên trái', 'plan: update-service (đổi tham số), restore-service-config (ghi lại, có diff), unregister-service', 'plan_status'];
+
+  function askService(s) {
+    const m = s.machine, steps = [], attached = hasService(s);
+    const fetch = text => steps.push({ text, fetch: true });
+    const step = text => steps.push({ text, fetch: false });
+    if (!m.tracked) return { steps: [{ text: 'DotCode không còn theo dõi service này; Assistant chỉ còn công cụ Codex thông thường.', fetch: false }], plans: [], outcome: { ok: false, text: 'Ngoài phạm vi quản lý của DotCode.' } };
+    if (s.design === 'current') {
+      if (!attached) fetch('Gọi list_components để tìm service 9router.');
+      fetch('Gọi service_status → inactive, cổng 20128 đang nghe. Không có log, không có tham số, không có phiên bản.');
+      fetch(`Đề xuất lệnh journalctl --user -u ${UNIT} → chờ bạn duyệt; sandbox có thể chặn. Nếu chạy được, log về nguyên văn${m.logHasSecret ? `, kể cả ${SECRET}` : ''}.`);
+      fetch('Không biết bản 9router đang cài; web search và mạng đều tắt.');
+      step('Không có Plan nào đổi tham số service; hướng dẫn cấm tự sửa file của DotCode.');
+      return { steps, plans: ['direct-edit'], outcome: { ok: false, text: 'Bế tắc: Assistant chỉ đoán được và bảo bạn tự sửa unit, hoặc sửa thẳng file (làm lệch Receipt).' } };
+    }
+    if (attached) step('Đọc gói ngữ cảnh đã đính kèm, không cần gọi gì thêm.');
+    else fetch('Gọi service_context("9router") → nhận cả gói một lần.');
+    step(`Log: "${journal(m, true)}". Receipt: 9router ${m.version}, tham số ${args(m.receiptArgs)}.`);
+    if (!m.exit && management(m) === 'sẵn sàng') return { steps: [...steps, { text: 'Service đang chạy với --tray; không có gì để sửa.', fetch: false }], plans: [], outcome: { ok: true, text: 'Không cần thay đổi.' } };
+    step(`Đọc mã nguồn 9router ${m.version} ngay trong Store (cli.js): không có TTY thì menu thoát; --tray bỏ qua menu.`);
+    if (management(m) === 'xung đột') {
+      step('Unit trên đĩa khác Receipt (diff kèm theo). Không ghi đè ngầm; hỏi bạn chọn hướng.');
+      return { steps, plans: ['restore', 'unregister'], outcome: null };
+    }
+    step('Đề xuất Plan update-service: tham số (không có) → --tray; giữ autostart; khởi động service sau khi sửa.');
+    return { steps, plans: ['update-service', 'direct-edit'], outcome: null };
+  }
+
+  function askCard(s) {
+    const steps = [], a = s.attachments.filter(x => x.kind === 'card').at(-1);
+    const fetch = text => steps.push({ text, fetch: true });
+    const step = text => steps.push({ text, fetch: false });
+    if (!a) return { steps: [{ text: 'Chưa có Card nào trong chat; Assistant phải gọi search rồi repo_info theo tên bạn gõ.', fetch: true }], plans: [], outcome: { ok: false, text: 'Hãy kéo một Card từ Library vào chat.' } };
+    const c = card(a.id);
+    if (s.design === 'current') {
+      fetch('Gọi repo_info để đọc README, mô tả và ghi chú của bạn.');
+      if (a.via === 'drag') fetch('Gọi detect để lấy Recipe.');
+      fetch('Gọi list_components để xem đã cài chưa.');
+      fetch('Gọi list_unmanaged để tìm bản cài trùng ngoài DotCode.');
+      step(c.id === '9router' ? 'Trả lời, nhưng không biết service liên quan đang dừng; muốn biết phải gọi thêm service_status.' : 'Trả lời sau khi ghép kết quả từ các tool.');
+      return { steps, plans: [], outcome: { ok: true, text: `Trả lời được, sau ${steps.filter(x => x.fetch).length} lần gọi tool.` } };
+    }
+    step('Đọc gói Card: thông tin repo, ghi chú, Detector, README, Receipt, service liên quan, bản Unmanaged.');
+    step(`Trả lời ngay: ${c.insight(s.machine)}`);
+    return { steps, plans: [], outcome: { ok: true, text: 'Trả lời ngay, không gọi thêm tool.' } };
+  }
+
+  function apply(m, plan) {
+    if (plan === 'update-service') return { m: { ...m, unitArgs: ['--tray'], receiptArgs: ['--tray'], exit: null, state: 'active' }, ok: true, text: 'DotCode viết lại unit và Receipt cùng lúc, kiểm tra lại quyền rồi khởi động. Service chạy, quyền quản lý vẫn sẵn sàng.' };
+    if (plan === 'restore') return { m: { ...m, editedOutside: false, unitArgs: ['--tray'], receiptArgs: ['--tray'], exit: null, state: 'active' }, ok: true, text: 'Bạn đã xem diff và duyệt ghi lại cấu hình DotCode (thêm --tray). Không có gì bị ghi đè ngầm.' };
+    if (plan === 'unregister') return { m: { ...m, tracked: false }, ok: true, text: 'DotCode xóa Receipt. Unit, autostart, tiến trình và dữ liệu giữ nguyên.' };
+    if (plan === 'direct-edit') return { m: { ...m, unitArgs: [...m.unitArgs, '--tray'], exit: null, state: 'active' }, ok: false, text: 'Assistant sửa thẳng file unit (bạn duyệt lệnh ghi). Service chạy, nhưng Receipt không biết → DotCode báo xung đột và chặn các thao tác quản lý.' };
+  }
+
+  function reduce(s, a) {
+    switch (a.type) {
+      case 'design': return { ...s, design: a.design, transcript: [], plans: [], outcome: null, change: `Chuyển sang ${a.design === 'current' ? 'thiết kế hiện tại' : 'thiết kế đề xuất'}. Ngữ cảnh, quyền và công cụ thay đổi theo.` };
+      case 'attach': return hasService(s) ? s : { ...s, attachments: [...s.attachments, { kind: 'service' }], change: 'Thả service 9router vào chat.' };
+      case 'attach-card': return { ...s, attachments: [...s.attachments.filter(x => x.kind !== 'card' || x.id !== a.id), { kind: 'card', id: a.id, via: a.via }],
+        change: `${a.via === 'drag' ? 'Kéo' : 'Bấm Install trên'} Card ${card(a.id).repo}${a.via === 'drag' ? ' vào chat' : ''}.` };
+      case 'clear': return { ...s, attachments: [], change: 'Gỡ mọi thứ khỏi chat.' };
+      case 'edit-outside': return { ...s, machine: { ...s.machine, editedOutside: true }, transcript: [], plans: [], outcome: null, change: 'Ai đó sửa unit bằng tay, ngoài DotCode.' };
+      case 'secret-log': return { ...s, machine: { ...s.machine, logHasSecret: true }, change: 'Service in API key ra log.' };
+      case 'ask': {
+        const r = a.topic === 'card' ? askCard(s) : askService(s);
+        return { ...s, transcript: r.steps, plans: r.plans, outcome: r.outcome, change: a.topic === 'card' ? 'Bạn hỏi: "Card này là gì, nên cài thế nào?"' : 'Bạn nhắn: "9router không chạy, sửa giúp tôi."' };
+      }
+      case 'approve': {
+        if (!s.plans.includes(a.plan)) return s;
+        const r = apply(s.machine, a.plan);
+        return { ...s, machine: r.m, plans: [], outcome: { ok: r.ok, text: r.text }, change: 'Bạn duyệt trong chat.' };
+      }
+      case 'reset': return initial(a.design ?? s.design);
+      default: return s;
+    }
+  }
+
+  return { LIBRARY, initial, reduce, context, permissions, tools, management, args, journal };
+})();
+
+// ---- Throwaway page shell ----
+const planLabels = {
+  'update-service': 'Duyệt Plan update-service', restore: 'Duyệt Plan ghi lại cấu hình (xem diff)',
+  unregister: 'Duyệt Plan bỏ theo dõi', 'direct-edit': 'Để Assistant sửa thẳng file unit (bỏ qua Plan)',
+};
+let state = AssistantModel.initial();
+const $ = id => document.getElementById(id);
+const esc = text => String(text).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
+const dispatch = action => { state = AssistantModel.reduce(state, action); render(); };
+
+function render() {
+  $('design-current').setAttribute('aria-pressed', state.design === 'current');
+  $('design-proposed').setAttribute('aria-pressed', state.design === 'proposed');
+  $('changed').innerHTML = `<strong>Vừa thay đổi:</strong> ${esc(state.change)}`;
+
+  $('library').innerHTML = AssistantModel.LIBRARY.map(c => {
+    const attached = state.attachments.find(a => a.kind === 'card' && a.id === c.id);
+    return `<div class="card${attached ? ' attached' : ''}"><h3>${esc(c.repo)}</h3><div class="meta">${esc(c.description)}</div>
+      <div>${c.badges.map(b => `<span class="badge">${esc(b)}</span>`).join('')}<span class="badge">${esc(c.installed(state.machine))}</span></div>
+      <p class="value" style="font-size:13px">Ghi chú: ${esc(c.notes)}</p>
+      <button type="button" data-card="${c.id}" data-via="drag">Kéo vào chat</button><button type="button" data-card="${c.id}" data-via="install">Bấm Install</button>
+      ${attached ? `<div class="value" style="font-size:13px">Đang trong chat · ${attached.via === 'drag' ? 'kéo vào' : 'nút Install'}</div>` : ''}</div>`;
+  }).join('');
+  document.querySelectorAll('[data-card]').forEach(b => b.onclick = () => dispatch({ type: 'attach-card', id: b.dataset.card, via: b.dataset.via }));
+
+  const facts = AssistantModel.context(state);
+  const groups = [...new Set(facts.map(f => f.group))];
+  $('context').innerHTML = groups.length ? groups.map(g => `<h3>${esc(g)}</h3><ul class="facts">${facts.filter(f => f.group === g).map(f =>
+    `<li><span class="${f.delivered ? 'yes' : 'no'}">${f.delivered ? '✓' : '✗'}</span><span><span class="label">${esc(f.label)}</span><br><span class="value">${f.delivered ? esc(f.value) : 'không có sẵn: phải tự gọi tool hoặc chạy lệnh'}</span></span></li>`).join('')}</ul>`).join('')
+    : '<p class="value">Chưa thả gì vào chat. Assistant chỉ có câu hỏi của bạn.</p>';
+
+  $('tools').innerHTML = `<table>${AssistantModel.permissions(state.design).map(([k, v]) => `<tr><td>${esc(k)}</td><td>${esc(v)}</td></tr>`).join('')}</table>
+    <h3>Công cụ DotCode</h3><ul class="facts">${AssistantModel.tools(state.design).map(t => `<li><span>·</span><span>${esc(t)}</span></li>`).join('')}</ul>`;
+
+  const m = state.machine;
+  $('machine').innerHTML = `<table>
+    <tr><td>Service</td><td>${m.state === 'active' ? '<span class="yes">đang chạy</span>' : '<span class="no">dừng</span>'}</td></tr>
+    <tr><td>Quyền quản lý</td><td>${esc(AssistantModel.management(m))}</td></tr>
+    <tr><td>Tham số trong unit</td><td><code>${esc(AssistantModel.args(m.unitArgs))}</code>${m.editedOutside ? ' + sửa tay' : ''}</td></tr>
+    <tr><td>Tham số trong Receipt</td><td>${m.tracked ? `<code>${esc(AssistantModel.args(m.receiptArgs))}</code>` : 'đã xóa Receipt'}</td></tr>
+    <tr><td>Autostart</td><td>${m.autostart ? 'bật' : 'tắt'}</td></tr>
+    <tr><td>Log thật</td><td class="value">${esc(AssistantModel.journal(m, false))}</td></tr></table>`;
+
+  const fetches = state.transcript.filter(step => step.fetch).length;
+  $('transcript').innerHTML = state.transcript.length
+    ? `<p>Số lần phải tự gọi tool hoặc lệnh chỉ để lấy ngữ cảnh: <strong class="${fetches ? 'fetch' : 'yes'}">${fetches}</strong></p>
+       <ol class="transcript">${state.transcript.map(step => `<li class="${step.fetch ? 'fetch' : ''}">${esc(step.text)}</li>`).join('')}</ol>
+       ${state.plans.length ? `<p style="margin-top:12px">${state.plans.map(p => `<button type="button" class="${p === 'direct-edit' ? '' : 'primary'}" data-plan="${p}">${esc(planLabels[p])}</button>`).join('')}</p>` : ''}
+       ${state.outcome ? `<div class="outcome ${state.outcome.ok ? 'ok' : 'bad'}">${esc(state.outcome.text)}</div>` : ''}`
+    : '<p class="value">Chưa hỏi gì.</p>';
+  document.querySelectorAll('[data-plan]').forEach(b => b.onclick = () => dispatch({ type: 'approve', plan: b.dataset.plan }));
+}
+
+const freeActions = [
+  ['Thả service 9router vào chat', { type: 'attach', item: 'service' }],
+  ['Gỡ khỏi chat', { type: 'clear' }],
+  ['Nhắn: "9router không chạy, sửa giúp tôi"', { type: 'ask', topic: 'service' }],
+  ['Hỏi về Card vừa thả: "Card này là gì, nên cài thế nào?"', { type: 'ask', topic: 'card' }],
+  ['Sửa unit bằng tay, ngoài DotCode', { type: 'edit-outside' }],
+  ['Service in API key ra log', { type: 'secret-log' }],
+  ['Đặt lại', { type: 'reset' }],
+];
+$('free').innerHTML = freeActions.map(([label], i) => `<button type="button" data-free="${i}">${esc(label)}</button>`).join('');
+document.querySelectorAll('[data-free]').forEach(b => b.onclick = () => dispatch(freeActions[b.dataset.free][1]));
+$('design-current').onclick = () => dispatch({ type: 'design', design: 'current' });
+$('design-proposed').onclick = () => dispatch({ type: 'design', design: 'proposed' });
+
+const scenarios = [
+  { title: '1 · Hiện tại bế tắc', design: 'current',
+    desc: 'Thiết kế đang chạy trong app. Thả service 9router vào chat rồi nhờ sửa. Để ý cột ngữ cảnh toàn dấu ✗, các bước màu đỏ là lần Assistant phải tự đi lấy thông tin, và kết quả cuối.',
+    steps: [['Thả service 9router', { type: 'attach', item: 'service' }], ['Nhắn "9router không chạy, sửa giúp tôi"', { type: 'ask', topic: 'service' }]] },
+  { title: '2 · Đề xuất sửa được', design: 'proposed',
+    desc: 'Cùng thao tác, nhưng Assistant là Codex đầy đủ và nhận gói ngữ cảnh khi bạn thả service. Để ý: 0 lần đi lấy ngữ cảnh, đọc thẳng mã nguồn trong Store, sửa qua Plan nên Receipt và unit khớp nhau.',
+    steps: [['Thả service 9router', { type: 'attach', item: 'service' }], ['Nhắn "9router không chạy, sửa giúp tôi"', { type: 'ask', topic: 'service' }], ['Duyệt Plan update-service', { type: 'approve', plan: 'update-service' }]] },
+  { title: '3 · Unit bị sửa ngoài', design: 'proposed',
+    desc: 'Ai đó đã sửa unit bằng tay. Assistant vẫn chẩn đoán được nhưng không được ghi đè ngầm: nó đưa hai Plan, ghi lại cấu hình (có diff, cần duyệt) hoặc bỏ theo dõi. Thử cả hai ở phần Tự bấm.',
+    steps: [['Thả service 9router', { type: 'attach', item: 'service' }], ['Sửa unit bằng tay', { type: 'edit-outside' }], ['Nhắn "9router không chạy, sửa giúp tôi"', { type: 'ask', topic: 'service' }], ['Duyệt Plan bỏ theo dõi', { type: 'approve', plan: 'unregister' }]] },
+  { title: '4 · Bỏ qua Plan', design: 'proposed',
+    desc: 'Codex đầy đủ có thể sửa thẳng file (như tôi đã làm ngoài app). Service chạy được, nhưng xem cột Máy: Receipt lệch với unit nên DotCode báo xung đột. Đây là lý do thay đổi do DotCode quản lý vẫn nên đi qua Plan, dù không cấm công cụ nào.',
+    steps: [['Thả service 9router', { type: 'attach', item: 'service' }], ['Nhắn "9router không chạy, sửa giúp tôi"', { type: 'ask', topic: 'service' }], ['Để Assistant sửa thẳng file', { type: 'approve', plan: 'direct-edit' }]] },
+  { title: '5 · Card 9router', design: 'current',
+    desc: 'Kéo Card 9router từ Library vào chat rồi hỏi. Hiện tại Assistant chỉ nhận GitHub URL nên phải gọi nhiều tool, và vẫn không biết service liên quan đang dừng. Đề xuất nhận cả Card nên trả lời ngay và tự cảnh báo service.',
+    steps: [['Kéo Card 9router vào chat', { type: 'attach-card', id: '9router', via: 'drag' }], ['Hỏi (thiết kế hiện tại)', { type: 'ask', topic: 'card' }], ['Chuyển sang thiết kế đề xuất', { type: 'design', design: 'proposed' }], ['Hỏi lại (thiết kế đề xuất)', { type: 'ask', topic: 'card' }]] },
+  { title: '6 · Card có bản Unmanaged', design: 'current',
+    desc: 'Card ui-taste chưa cài qua DotCode nhưng máy đã có bản sao sửa tay. Hiện tại, nút Install chỉ gửi thêm kết quả Detector; ghi chú và bản trùng phải đi lấy bằng tool. Đề xuất thấy cả ghi chú "đã sửa vài dòng" lẫn bản Unmanaged, nên đề nghị Migration giữ lại bản sửa.',
+    steps: [['Bấm Install trên Card ui-taste', { type: 'attach-card', id: 'ui-taste', via: 'install' }], ['Hỏi (thiết kế hiện tại)', { type: 'ask', topic: 'card' }], ['Chuyển sang thiết kế đề xuất', { type: 'design', design: 'proposed' }], ['Hỏi lại (thiết kế đề xuất)', { type: 'ask', topic: 'card' }]] },
+  { title: '7 · Log chứa secret', design: 'proposed',
+    desc: 'Service in API key ra log. Gói ngữ cảnh che các giá trị lấy từ secret file trước khi gửi cho model. Sau đó chuyển về thiết kế hiện tại: "không gửi log" không thật sự bảo vệ, vì Assistant vẫn có thể xin chạy journalctl và nhận log nguyên văn.',
+    steps: [['Service in API key ra log', { type: 'secret-log' }], ['Thả service 9router', { type: 'attach', item: 'service' }], ['Chuyển sang thiết kế hiện tại', { type: 'design', design: 'current' }], ['Nhắn "9router không chạy, sửa giúp tôi"', { type: 'ask', topic: 'service' }]] },
+];
+let tab = 0, progress = 0;
+function renderScenario() {
+  $('tabs').innerHTML = scenarios.map((s, i) => `<button type="button" role="tab" aria-selected="${i === tab}" data-tab="${i}">${esc(s.title)}</button>`).join('');
+  document.querySelectorAll('[data-tab]').forEach(b => b.onclick = () => startScenario(Number(b.dataset.tab)));
+  const s = scenarios[tab];
+  $('scenario').innerHTML = `<p>${esc(s.desc)}</p><div class="steps">${s.steps.map(([label], i) =>
+    `<button type="button" class="${i < progress ? 'done' : i === progress ? 'primary' : ''}" ${i === progress ? '' : 'disabled'} data-step="${i}">${i + 1}. ${esc(label)}</button>`).join('')}</div>
+    <button type="button" data-restart>Chạy lại kịch bản</button>`;
+  document.querySelectorAll('[data-step]').forEach(b => b.onclick = () => { dispatch(s.steps[progress][1]); progress++; renderScenario(); });
+  document.querySelector('[data-restart]').onclick = () => startScenario(tab);
+}
+function startScenario(i) { tab = i; progress = 0; state = AssistantModel.initial(scenarios[i].design); render(); renderScenario(); }
+startScenario(0);
+</script>
+</body>
+</html>
