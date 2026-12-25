@@ -14,6 +14,30 @@ import { maxPluginCandidates, validPluginCandidate } from './plugin.mjs';
 import { validBinary } from './mise.mjs';
 import { attachMcp, fileBearer, newBearer } from './mcp.mjs';
 import { answerChat } from './chat.mjs';
+import { listAppServerModels } from './codex-app-server.mjs';
+import { tmpdir } from 'node:os';
+
+const maxImageBytes = 5 * 1024 ** 2;
+const maxTurnImageBytes = 2 * maxImageBytes;
+const maxTurnImages = 4;
+function validChatImages(images) {
+  if (!Array.isArray(images) || images.length > maxTurnImages) return false;
+  let total = 0;
+  for (const url of images) {
+    if (typeof url !== 'string') return false;
+    const type = /^data:image\/(png|jpeg|webp);base64,/.exec(url);
+    if (!type) return false;
+    const encoded = url.slice(type[0].length);
+    if (encoded.length > Math.ceil(maxImageBytes / 3) * 4) return false;
+    const data = Buffer.from(encoded, 'base64');
+    total += data.length;
+    if (data.length > maxImageBytes || total > maxTurnImageBytes || data.toString('base64') !== encoded) return false;
+    if (type[1] === 'png' && !data.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex')) ||
+        type[1] === 'jpeg' && !data.subarray(0, 3).equals(Buffer.from('ffd8ff', 'hex')) ||
+        type[1] === 'webp' && (data.toString('ascii', 0, 4) !== 'RIFF' || data.toString('ascii', 8, 12) !== 'WEBP')) return false;
+  }
+  return true;
+}
 
 const textFields = ['name', 'githubUrl', 'action', 'location', 'method', 'configurationNotes', 'version'];
 const catalogFields = ['id', 'name', 'repo', 'githubUrl', 'category', 'categoryLabel', 'description', 'primaryLanguage', 'defaultInstallCommand', 'customNotes', 'customCommand'];
@@ -154,7 +178,8 @@ export function attachApi(app, {
   directory = process.env.DOTCODE_HOME || path.join(homedir(), '.dotcode'),
   fetchRelease = globalThis.fetch,
   installerOptions = {},
-  createCodex = undefined,
+  launchAppServer = /** @type {Awaited<ReturnType<typeof import('./codex-native.mjs').nativeCodex>>} */ (undefined),
+  sessionUnavailable = 'No verified Codex app-server launcher is configured.',
 } = {}) {
   directory = path.resolve(directory);
   const appDirectory = fileURLToPath(new URL('..', import.meta.url));
@@ -296,10 +321,10 @@ export function attachApi(app, {
   // MCP clients open the link outside the DotCode page, so it needs the server origin.
   const mcpPlan = ({ id, link, ...plan }, req) => ({ planId: id, ...plan, link: (localOrigin(req) || '') + link });
   // Opt in by name on both sides of MCP so the Assistant bearer cannot reach other tools.
-  let assistant;
+  let diagnostic;
   const readTools = ['search', 'repo_info', 'detect', 'list_components', 'list_models', 'list_unmanaged', 'service_status', 'existing_service_status'];
   const serviceActions = ['create-service', 'start', 'stop', 'enable', 'disable', 'autostart', 'uninstall', 'attach-model'];
-  attachMcp(app, { isLocal: isLocalRequest, token, assistant: () => assistant, tools: [
+  const operations = [
     { name: 'search', description: 'Search GitHub repositories (or inspect one URL / owner/repo) with Detector badges, like DotCode Search.',
       inputSchema: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] },
       call: ({ query }) => installer.search(query) },
@@ -339,11 +364,9 @@ export function attachApi(app, {
     { name: 'existing_service_status', description: 'Check the actual systemd state and adoption eligibility of a named user .service unit. Does not expose arguments, environment or logs.',
       inputSchema: { type: 'object', additionalProperties: false, properties: { unit: { type: 'string' } }, required: ['unit'] },
       call: whenIdle(({ unit }) => installer.existingServiceStatus(unit)) },
-    { name: 'plan', readOnlyHint: false, description: 'Propose adding a repository, installing Components, repairing a launcher, managing a service, or running a local terminal command. Adoption registers an existing active user unit without restarting or editing it. The user approves the Plan; this tool never executes it.',
+    { name: 'plan', readOnlyHint: false, description: 'Propose adding a repository, installing Components, repairing a launcher, or managing a service. Adoption registers an existing active user unit without restarting or editing it. The user approves the Plan; this tool never executes it.',
       inputSchema: { type: 'object', additionalProperties: false, properties: {
-        action: { type: 'string', enum: ['add-to-library', 'install', 'repair', 'adopt-service', 'unregister-service', 'terminal', ...serviceActions] }, githubUrl: githubUrlSchema,
-        command: { type: 'string', maxLength: 8192, description: 'Exact non-interactive shell command for terminal. Runs locally only after explicit approval; do not include secrets.' },
-        cwd: { type: 'string', description: 'Optional absolute directory inside the user’s home for terminal. Defaults to home.' },
+        action: { type: 'string', enum: ['add-to-library', 'install', 'repair', 'adopt-service', 'unregister-service', ...serviceActions] }, githubUrl: githubUrlSchema,
         unit: { type: 'string', description: 'Exact existing user service name for adopt-service. Also provide the existing Library Card GitHub URL.' },
         componentId: { type: 'string', description: 'Desktop app Receipt ID for repair, CLI Receipt ID for create-service, or service Receipt ID for other service operations.' },
         args: { type: 'array', items: { type: 'string' }, description: 'Literal arguments, one per array item, for create-service. No shell; omit the CLI binary itself.' },
@@ -361,12 +384,6 @@ export function attachApi(app, {
       }, required: ['action'] },
       call: exclusive(async (args, scope, req) => {
         const { action, githubUrl, recipe } = args;
-        if (action === 'terminal') {
-          if (!scope || Object.keys(args).some(key => !['action', 'command', 'cwd'].includes(key))) throw new InstallerError('INVALID_INPUT', 'Terminal Plans must come from Assistant with only a command and optional working directory.');
-          const proposal = await installer.planTerminal(args.command, args.cwd, scope.signal);
-          scope.planIds.add(proposal.id);
-          return mcpPlan(proposal, req);
-        }
         if (action === 'adopt-service') {
           if (Object.keys(args).some(key => !['action', 'unit', 'githubUrl'].includes(key))) throw new InstallerError('INVALID_INPUT', 'Supply the exact user unit name and the Library repository URL.');
           const key = `https://github.com/${githubRepo(githubUrl)}`;
@@ -415,7 +432,8 @@ export function attachApi(app, {
         if (scope && !scope.planIds.has(planId)) throw new InstallerError('NOT_FOUND', 'Plan not found in this chat turn.');
         return mcpPlan(installer.planStatus(planId), req);
       } },
-  ] });
+  ];
+  attachMcp(app, { isLocal: isLocalRequest, token, assistant: () => diagnostic?.scope, tools: operations });
   app.use('/api', (req, res, next) => {
     if (!isLocalRequest(req)) return res.status(403).json({ error: 'Local, same-origin requests only.' });
     if (req.method !== 'GET' && !req.is('application/json')) return res.status(415).json({ error: 'JSON required.' });
@@ -429,12 +447,52 @@ export function attachApi(app, {
     }
     next();
   };
-  let chatRunning = false;
-  app.post('/api/ai/chat', localUi, express.json({ limit: '128kb' }), async (req, res) => {
-    const { message, githubUrls = [], installCardId, history = [], workspace = [] } = req.body ?? {};
-    const stream = req.accepts(['json', 'application/x-ndjson']) === 'application/x-ndjson';
-    const emit = event => { if (!res.destroyed) res.write(JSON.stringify(event) + '\n'); };
-    if (typeof message !== 'string' || !message.trim() || message.length > 4000 || !Array.isArray(history) || history.length > 8 ||
+  // ponytail: one active turn at a time; conversations live in the browser.
+  const sessionApi = '/api/ai/session';
+  const modelId = value => typeof value === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$/.test(value);
+  const effortId = value => typeof value === 'string' && /^[a-z][a-z0-9_-]{0,31}$/.test(value);
+  // ponytail: one-minute cache of Codex's catalog; refresh sooner only if users edit config often.
+  let modelCatalog;
+  const codexModels = () => {
+    if (modelCatalog && Date.now() - modelCatalog.at < 60_000) return modelCatalog.list;
+    const list = listAppServerModels({ launch: launchAppServer, cwd: tmpdir(), signal: AbortSignal.timeout(15000) })
+      .then(models => models.filter(entry => entry && entry.hidden !== true && modelId(entry.model)).slice(0, 200).map(entry => ({
+        model: entry.model,
+        name: typeof entry.displayName === 'string' && entry.displayName.trim() ? entry.displayName.trim().slice(0, 100) : entry.model,
+        isDefault: entry.isDefault === true,
+        defaultEffort: effortId(entry.defaultReasoningEffort) ? entry.defaultReasoningEffort : null,
+        efforts: [...new Set((Array.isArray(entry.supportedReasoningEfforts) ? entry.supportedReasoningEfforts : [])
+          .map(option => option?.reasoningEffort).filter(effortId))].slice(0, 12),
+      })));
+    modelCatalog = { at: Date.now(), list };
+    list.catch(() => { if (modelCatalog?.list === list) modelCatalog = undefined; });
+    return list;
+  };
+  app.get('/api/ai/models', localUi, async (_req, res) => {
+    if (!launchAppServer) return res.status(503).json({ error: sessionUnavailable });
+    try { res.json({ models: await codexModels() }); }
+    catch { res.status(502).json({ error: 'Codex could not list models. Check your Codex configuration.' }); }
+  });
+  const publicSession = ({ id, state, goal, cwd, activity, plan, approval, settings, reply, error, choices, plans, turnId }) =>
+    ({ id, state, goal, cwd, activity: activity.filter(Boolean), plan, approval, settings, reply, error, choices, plans, turnId });
+  app.get(sessionApi, localUi, (_req, res) => res.json({ available: Boolean(launchAppServer),
+    ...(launchAppServer?.profile && { profile: launchAppServer.profile }),
+    ...(!launchAppServer && { reason: sessionUnavailable }),
+    session: diagnostic ? publicSession(diagnostic) : null }));
+  app.post(sessionApi, localUi, express.json({ limit: Math.ceil(maxTurnImageBytes / 3) * 4 + 128 * 1024 }), async (req, res) => {
+    if (!launchAppServer) return res.status(503).json({ error: sessionUnavailable });
+    if (!localOrigin(req)) return res.status(403).json({ error: 'The Assistant requires a loopback connection.' });
+    const { message, mode, model, effort, turnId, cwd, githubUrls = [], history = [], workspace = [], installCardId, images = [] } = req.body ?? {};
+    // Plain diagnostic requests still have no workspace access. Only the dock opts into tools.
+    const allowed = mode === undefined ? ['message'] : ['message', 'mode', 'model', 'effort', 'turnId', 'cwd', 'githubUrls', 'history', 'workspace', 'installCardId', 'images'];
+    if (![undefined, 'read', 'ask'].includes(mode) || Object.keys(req.body ?? {}).some(key => !allowed.includes(key)) ||
+        (model !== undefined && !modelId(model)) || (effort !== undefined && !effortId(effort)) || (turnId !== undefined && (typeof turnId !== 'string' || !/^[\w-]{1,100}$/.test(turnId)))) {
+      return res.status(400).json({ error: 'Invalid Session settings.' });
+    }
+    if (!validChatImages(images)) {
+      return res.status(400).json({ error: 'Attach up to 4 PNG, JPEG or WebP images (5 MiB each, 10 MiB total).' });
+    }
+    if (typeof message !== 'string' || (!message.trim() && !images.length) || message.length > 4000 || !Array.isArray(history) || history.length > 8 ||
         history.some(entry => !['user', 'assistant'].includes(entry?.role) || typeof entry.text !== 'string' || entry.text.length > 4000)) {
       return res.status(400).json({ error: 'Enter a message of up to 4,000 characters.' });
     }
@@ -445,37 +503,44 @@ export function attachApi(app, {
         workspace.some(item => !['service', 'model', 'unmanaged'].includes(item?.kind) || typeof item.id !== 'string' || !item.id.trim() || item.id.length > 8192)) {
       return res.status(400).json({ error: 'Choose up to eight workspace references outside Card Install.' });
     }
-    if (!Array.isArray(githubUrls)) return res.status(400).json({ error: 'Attachments must be a list of GitHub repository URLs.' });
+    if (!Array.isArray(githubUrls) || githubUrls.length > 8 || (installCardId !== undefined && (githubUrls.length || mode !== 'ask'))) return res.status(400).json({ error: 'Choose up to eight repositories, or use Ask before changes for Install.' });
     let repos;
     try { repos = [...new Set(githubUrls.map(url => `https://github.com/${githubRepo(url)}`))]; }
     catch (error) { return res.status(400).json({ error: error.message }); }
-    const origin = localOrigin(req);
-    if (!origin) return res.status(403).json({ error: 'The Assistant requires a loopback connection.' });
-    if (chatRunning) return res.status(409).json({ error: 'The Assistant is answering another question. Try again shortly.' });
+    const goal = message.trim() || 'Please describe the attached images.';
+    // The dock always runs Codex in a real folder; default to home until the user picks one.
+    let folder;
+    if (mode) {
+      try {
+        if (cwd !== undefined && (typeof cwd !== 'string' || cwd.length > 4096)) throw new Error();
+        const requested = !cwd || cwd === '~' ? homedir() : cwd.startsWith('~/') ? path.join(homedir(), cwd.slice(2)) : cwd;
+        if (!path.isAbsolute(requested)) throw new Error();
+        folder = await realpath(requested);
+        if (!(await stat(folder)).isDirectory()) throw new Error();
+      } catch { return res.status(400).json({ error: 'Choose an existing folder for this session.' }); }
+    }
+    // Unlisted models stay allowed: providers and routers may accept aliases Codex does not advertise.
+    if (effort) {
+      const models = await codexModels().catch(() => null);
+      const listed = models?.find(entry => model ? entry.model === model : entry.isDefault);
+      const efforts = listed ? listed.efforts : models?.flatMap(entry => entry.efforts);
+      if (efforts?.length && !efforts.includes(effort)) return res.status(400).json({ error: `Codex does not offer ${effort} effort for this model.` });
+    }
+    if (diagnostic?.work) return res.status(409).json({ error: 'A goal is still winding down or in progress.' });
     const controller = new AbortController();
-    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(120000)]);
-    res.once('close', () => controller.abort());
-    chatRunning = true;
-    try {
-      let card;
-      if (installCardId !== undefined) {
-        try {
-          signal.throwIfAborted();
-          const { promise: aborted, reject } = Promise.withResolvers();
-          const onAbort = addAbortListener(signal, () => reject(signal.reason));
-          try {
-            // Answer on deadline even if cancellation takes time; preparation still owns the busy lock.
-            card = await Promise.race([cardContext(installCardId, signal), aborted]);
-          } finally { onAbort[Symbol.dispose](); }
-        } catch (error) {
-          signal.throwIfAborted();
-          return installerFailure(res, error);
-        }
-      }
-      signal.throwIfAborted();
-      const resolvedWorkspace = [];
-      if (workspace.length) {
-        try {
+    // ponytail: 30-minute ceiling per turn, including time spent waiting for approval.
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(mode ? 30 * 60_000 : 120000)]);
+    const names = mode === 'ask' ? [...readTools, 'plan', 'plan_status'] : mode === 'read' ? readTools : [];
+    const scope = { token: newBearer(), tools: names, detectedCards: new Map(), planIds: new Set(), signal };
+    const run = diagnostic = { id: randomUUID(), turnId, controller, scope, state: 'Investigating', goal, cwd: folder, activity: [], plan: [], settings: { agent: 'Codex', model: null, effort: null } };
+    const revoke = () => { run.scope = undefined; };
+    const listener = addAbortListener(signal, revoke);
+    run.work = (async () => {
+      try {
+        const card = installCardId ? await cardContext(installCardId, signal) : undefined;
+        scope.card = card;
+        const resolvedWorkspace = [];
+        if (workspace.length) {
           const [services, models, unmanaged] = await whenIdle(() => Promise.all([
             workspace.some(item => item.kind === 'service') ? installer.serviceStatus().then(result => result.services) : [],
             workspace.some(item => item.kind === 'model') ? installer.listModels().then(result => result.models) : [],
@@ -493,41 +558,73 @@ export function attachApi(app, {
             resolvedWorkspace.push({ kind, item: kind === 'service' ? { componentId: match.componentId, unit: match.unit, state: match.state,
               port: match.port, listening: match.listening, autostart: match.autostart } : match });
           }
-        } catch (error) { return installerFailure(res, error); }
+        }
+        signal.throwIfAborted();
+        const context = mode && { message: goal, githubUrls: card ? [card.githubUrl] : repos,
+          card: card && { id: card.id, repo: card.repo, githubUrl: card.githubUrl, detection: card.detection },
+          workspace: resolvedWorkspace.length ? resolvedWorkspace : undefined, history: history.map(({ role, text }) => ({ role, text })) };
+        // Reuse MCP operations in process. Never hand the native CLI a DotCode credential.
+        const operationsForTurn = operations.filter(op => names.includes(op.name)).map(({ name, description, inputSchema, call }) => ({
+          name, description, inputSchema, call: args => call(args, scope, req),
+        }));
+        // Each approval request pauses the turn until the UI answers through /approval.
+        const onApproval = request => new Promise(resolve => {
+          if (signal.aborted) return resolve('decline');
+          const approvalId = randomUUID();
+          run.approval = { id: approvalId, ...request };
+          run.state = 'Approval needed';
+          const settle = decision => {
+            if (run.approval?.id !== approvalId) return;
+            run.approval = undefined;
+            if (run.state === 'Approval needed') run.state = 'Investigating';
+            abort[Symbol.dispose]();
+            resolve(decision);
+          };
+          const abort = addAbortListener(signal, () => settle('decline'));
+          run.decide = settle;
+        });
+        const { reply, choices } = await answerChat({ message: goal, images, context, model, effort, token: scope.token, tools: names,
+          cwd: folder, approvalPolicy: mode === 'ask' ? 'on-request' : 'never', onApproval,
+          onPlan: plan => { if (!signal.aborted) run.plan = plan; },
+          operations: operationsForTurn, signal, launchAppServer,
+          onSettings: settings => { if (!signal.aborted) run.settings = settings; },
+          onActivity: step => { if (!signal.aborted && step.id < 100) run.activity[step.id] = step; } });
+        signal.throwIfAborted();
+        run.reply = reply.slice(0, 16000);
+        run.choices = choices;
+        // A model reply is not independent evidence that the goal was verified.
+        run.state = 'Unresolved';
+      } catch (error) {
+        if (controller.signal.aborted) return;
+        run.state = 'Unresolved';
+        run.error = signal.aborted ? 'The turn timed out.' : error instanceof InstallerError ? error.message : 'Codex could not complete this turn. Check the model and provider settings.';
+      } finally {
+        if (scope.planIds.size) run.plans = installer.listPlans().filter(plan => scope.planIds.has(plan.id));
+        revoke();
+        listener[Symbol.dispose]();
+        run.work = undefined;
       }
-      signal.throwIfAborted();
-      const tools = [...readTools, 'plan', 'plan_status'];
-      const scope = assistant = { token: newBearer(), tools, card, detectedCards: new Map(), planIds: new Set(), signal };
-      if (stream) {
-        res.set('content-type', 'application/x-ndjson; charset=utf-8');
-        emit({ type: 'ready' });
-      }
-      const { reply, choices } = await answerChat({ message: message.trim(), githubUrls: card ? [card.githubUrl] : repos, card,
-        ...(resolvedWorkspace.length && { workspace: resolvedWorkspace }),
-        history: history.map(({ role, text }) => ({ role, text })), mcpUrl: `${origin}/mcp`,
-        token: scope.token, tools, signal, createCodex, onActivity: stream ? step => emit({ type: 'activity', ...step }) : undefined });
-      signal.throwIfAborted();
-      const plans = installer.listPlans().filter(plan => scope.planIds.has(plan.id));
-      const result = { reply, ...(choices.length && { choices }), ...((card || plans.length) && { plans }) };
-      if (!res.destroyed) {
-        if (stream) { emit({ type: 'answer', ...result }); res.end(); }
-        else res.json(result);
-      }
-    } catch (error) {
-      // SDK errors can contain raw provider responses, URLs or credentials.
-      const auth = /\b(?:401|unauthorized|authentication|not logged in|api key)\b/i.test(error.message);
-      const message = signal.aborted
-        ? (assistant ? 'Codex took too long to answer. Try again.' : 'Preparing the Card for Install took too long. Try again.') : auth
-          ? 'Codex sign-in failed. Set CODEX_API_KEY or sign in with the default file-backed Codex credential store.'
-          : 'Could not reach Codex or DotCode MCP. Check the connection and try again.';
-      if (!res.destroyed) {
-        if (res.headersSent) { emit({ type: 'error', error: message }); res.end(); }
-        else res.status(signal.aborted ? 504 : 502).json({ error: message });
-      }
-    } finally { assistant = undefined; chatRunning = false; }
+    })();
+    return res.status(202).json(publicSession(run));
   });
-  app.use('/api/ai/chat', (error, _req, res, _next) => res.status(error.type === 'entity.too.large' ? 413 : 400)
-    .json({ error: error.type === 'entity.too.large' ? 'Chat request is too large.' : 'Invalid chat request.' }));
+  app.post(`${sessionApi}/:id/approval`, localUi, express.json({ limit: '2kb' }), (req, res) => {
+    const { approvalId, decision } = req.body ?? {};
+    if (!diagnostic || diagnostic.id !== req.params.id || diagnostic.approval?.id !== approvalId) return res.status(404).json({ error: 'This approval is no longer pending.' });
+    if (!['accept', 'acceptForSession', 'decline'].includes(decision)) return res.status(400).json({ error: 'Choose accept or decline.' });
+    diagnostic.decide(decision);
+    return res.json(publicSession(diagnostic));
+  });
+  app.post(`${sessionApi}/:id/stop`, localUi, (req, res) => {
+    if (!diagnostic || diagnostic.id !== req.params.id) return res.status(404).json({ error: 'No such Session.' });
+    if (['Investigating', 'Approval needed'].includes(diagnostic.state)) {
+      diagnostic.state = 'Stopped';
+      diagnostic.scope = undefined;
+      diagnostic.controller.abort();
+    }
+    return res.json(publicSession(diagnostic));
+  });
+  app.use(sessionApi, (error, _req, res, _next) => res.status(error.type === 'entity.too.large' ? 413 : 400)
+    .json({ error: 'Invalid Session request.' }));
   const githubSettings = '/api/settings/github-token';
   app.use(githubSettings, localUi, express.json({ limit: '2kb' }));
   app.get(githubSettings, async (_req, res) => {
@@ -577,8 +674,8 @@ export function attachApi(app, {
     try { res.json(await installer.serviceStatus()); }
     catch (error) { installerFailure(res, error); }
   });
-  app.get('/api/installer/services/:id', async (req, res) => {
-    try { res.json(await installer.serviceStatus(req.params.id, { logs: req.query.logs === '1' })); }
+  app.get('/api/installer/services/:id', localUi, async (req, res) => {
+    try { res.json(await installer.serviceStatus(req.params.id, { logs: req.query.logs === '1', before: req.query.before })); }
     catch (error) { installerFailure(res, error); }
   });
   app.get('/api/installer/unmanaged', async (_req, res) => {
@@ -733,5 +830,9 @@ export function attachApi(app, {
   const cleanupTimer = setInterval(() => {
     if (!busy && !initializingCatalog) void cleanup().catch(error => console.error(`Store cleanup failed: ${error.message}`));
   }, 60_000).unref();
-  return async () => { clearInterval(cleanupTimer); };
+  return async () => {
+    clearInterval(cleanupTimer);
+    diagnostic?.controller.abort();
+    await diagnostic?.work;
+  };
 }

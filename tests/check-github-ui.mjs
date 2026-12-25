@@ -2,7 +2,7 @@
 // GitHub search, Add and subsequent catalog reads use browser fixtures; no Cards are written.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 
 const page = process.argv[2];
@@ -92,36 +92,48 @@ evaluate(`
     activations: { cli: { path: '/fixture/bin/review-library', enabled: true } } };
   window.fetch = async (input, options) => {
     const url = new URL(String(input), location.href);
-    if (url.pathname === '/api/ai/chat') {
-      if (options.headers.authorization || options.headers.accept !== 'application/x-ndjson') throw new Error('Chat must request streaming without a browser token.');
-      const request = JSON.parse(options.body);
+    if (url.pathname === '/api/ai/models') return Response.json({ models: [
+      { model: 'fixture-default', name: 'Fixture default', isDefault: true, defaultEffort: 'low', efforts: ['low', 'high', 'max'] },
+      { model: 'router-alias', name: 'router-alias', isDefault: false, defaultEffort: null, efforts: ['low'] }] });
+    if (url.pathname === '/api/ai/session/fixture/approval') {
+      window.__approvalDecision = JSON.parse(options.body);
+      return Response.json(Object.assign(window.__session, { state: 'Unresolved', approval: undefined, reply: 'Left notes.txt unchanged.' }));
+    }
+    if (url.pathname === '/api/ai/session/fixture/stop') {
+      window.__chatAborted = true;
+      return Response.json(window.__session = { ...window.__session, state: 'Stopped' });
+    }
+    if (url.pathname === '/api/ai/session') {
+      if (!options?.body) return Response.json({ available: true, session: window.__session ?? null });
+      if (options.headers.authorization) throw new Error('The browser must not supply a token.');
+      const { turnId, mode, ...request } = JSON.parse(options.body);
+      if (!turnId || mode !== 'ask') throw new Error('Expected an explicit session turn.');
       window.__chatRequests.push(request);
+      const turn = window.__session = { id: 'fixture', turnId, state: 'Investigating', settings: {}, activity: [] };
+      const finish = result => Response.json(Object.assign(turn, { state: 'Unresolved' }, result));
+      if (request.message === 'Review the file change.') {
+        const diff = ['@@ -1 +1 @@', '-old note', '+new note'].join('\\n');
+        return Response.json(Object.assign(turn, { state: 'Approval needed', activity: [{ id: 0, kind: 'file', state: 'running', title: '/fixture/notes.txt', diff }],
+          approval: { id: 'fixture-change', kind: 'file', diff } }));
+      }
+      if (request.message.startsWith('Plan ')) return finish({ reply: 'Checked the Plan result.' });
       if (request.message === 'Show a formatted example.' || request.message === 'Stop this example.') {
-        const encode = new TextEncoder();
-        const emit = (stream, event) => stream.enqueue(encode.encode(JSON.stringify(event) + '\\n'));
-        return new Response(new ReadableStream({ start(stream) {
-          options.signal.addEventListener('abort', () => { window.__chatAborted = true; stream.error(options.signal.reason); }, { once: true });
-          emit(stream, { type: 'ready' });
-          emit(stream, { type: 'activity', id: 0, tool: 'list_components', state: 'running' });
-          window.__finishReply = () => {
-            emit(stream, { type: 'activity', id: 0, tool: 'list_components', state: 'done' });
+        turn.activity.push({ id: 0, tool: 'list_components', state: 'running' });
+        window.__finishReply = () => {
+            turn.activity[0].state = 'done';
             const fence = String.fromCharCode(96).repeat(3);
             const reply = ['## Installed tools', '', 'Use **ripgrep** to search your workspace.', '', '1. Open a terminal.',
               '2. Run the command:', '', fence + 'bash', 'rg --files', fence, '', '| Tool | Status |', '| --- | --- |',
               '| ripgrep | Ready |', '', '[Documentation](https://github.com/BurntSushi/ripgrep)'].join('\\n');
-            // Split a record mid-line to exercise the browser reader's buffering.
-            const record = JSON.stringify({ type: 'answer', reply });
-            stream.enqueue(encode.encode(record.slice(0, 18)));
-            stream.enqueue(encode.encode(record.slice(18) + '\\n'));
-            stream.close();
-          };
-        } }), { headers: { 'content-type': 'application/x-ndjson' } });
+            finish({ reply });
+        };
+        return Response.json(turn);
       }
       if (request.installCardId) {
         if (window.__chatRequests.filter(turn => turn.installCardId).length === 1) {
           await new Promise(resolve => { window.__finishInstall = resolve; });
         }
-        if (request.message.startsWith('Install')) return Response.json({ reply: 'Which setup do you need?', choices: [
+        if (request.message.startsWith('Install')) return finish({ reply: 'Which setup do you need?', choices: [
           { label: 'Default', description: 'Uses the default package or skill.' }, { label: 'Alternative', description: 'Uses the alternative setup.' },
         ] });
         const id = 'fixture-plan-' + window.__chatRequests.length;
@@ -130,12 +142,16 @@ evaluate(`
         const plan = { id, link: '/#plan-' + id, status: 'pending', action: 'install', description, version: receipt.version, expiresAt: Date.now() + 3600000 };
         planReceipts.set(id, receipt);
         window.__pendingPlans.push(plan);
-        return Response.json({ reply: 'Plan ready for approval.', plans: [plan] });
+        return finish({ reply: 'Plan ready for approval.', plans: [plan] });
       }
-      if (request.message === 'Compare these repositories.') return Response.json({ reply: 'The README describes a code review library.', choices: [{ label: 'Compare setup', description: 'Review installation instructions for both repositories.' }] });
-      if (request.message === 'Describe the remaining repository.') return Response.json({ reply: 'This repository contains a review skill.' });
-      if (request.message === 'Describe the queued repository.') return Response.json({ reply: 'This repository contains a review library.' });
-      if (window.__chatRequests.length === 2) return Response.json({ error: 'Codex sign-in failed. Run codex login.' }, { status: 502 });
+      if (request.message === 'Compare these repositories.') {
+        window.__finishComparison = () => finish({ reply: 'The README describes a code review library.', choices: [{ label: 'Compare setup', description: 'Review installation instructions for both repositories.' }] });
+        return Response.json(turn);
+      }
+      if (request.message === 'Describe the remaining repository.') return finish({ reply: 'This repository contains a review skill.' });
+      if (request.message === 'Describe the queued repository.') return finish({ reply: 'This repository contains a review library.' });
+      if (window.__chatRequests.length === 2) return finish({ error: 'Codex sign-in failed. Run codex login.' });
+      finish({ error: 'Connection was interrupted.' });
       throw new TypeError('Network error');
     }
     if (url.pathname === '/api/installer/search') {
@@ -218,6 +234,8 @@ evaluate(`
     const services = [window.__service, window.__createdService].filter(Boolean);
     if (url.pathname === '/api/installer') return Response.json({ receipts: [...receipts, ...services] });
     if (url.pathname === '/api/installer/services') return Response.json({ services: services.map(service => ({ componentId: service.id, ...service.service })) });
+    if (url.pathname === '/api/installer/services/review-service' && url.searchParams.has('logs')) return Response.json(url.searchParams.get('before') === 's=fixture'
+      ? { logs: 'Earlier entry' } : { logs: 'Server ready', nextCursor: 's=fixture' });
     if (url.pathname === '/api/installer/models') return Response.json({ models: [{ path: '/models/local-fixture.gguf', name: 'local-fixture.gguf', size: 42, quant: 'Q4_K_M', mmproj: null }] });
     if (url.pathname === '/api/inventory') {
       return Response.json({ installations: [{ githubUrl: legacy.githubUrl, installed: true, version: '1.2.3', method: 'legacy', location: '/fixture/review' }] });
@@ -226,6 +244,7 @@ evaluate(`
       return Response.json({ items: [{ kind: 'service', name: 'dotcode-9router.service', path: '/fixture/systemd/user/dotcode-9router.service', ports: [20128] }],
         warnings: ['Port 20128 is declared by dotcode-9router.service, other-9router.service.'] });
     }
+    if (options?.method && options.method !== 'GET') throw new Error('Unexpected write in browser fixture: ' + url.pathname);
     return window.__searchOriginalFetch(input, options);
   };
   return true;
@@ -281,7 +300,9 @@ const capture = (name, states) => {
     const directory = process.env.DOTCODE_UI_EVIDENCE_DIR;
     mkdirSync(directory, { recursive: true });
     const prefix = path.join(directory, `github-${dimensions.width}-${name}`);
-    writeFileSync(prefix + '.png', Buffer.from(command('screenshot').data, 'base64'));
+    const image = command('screenshot');
+    if (image.path) copyFileSync(image.path, prefix + '.png');
+    else writeFileSync(prefix + '.png', Buffer.from(image.data, 'base64'));
     writeFileSync(prefix + '.json', JSON.stringify({ ...dimensions, fixture: true, states }, null, 2));
   }
 };
@@ -331,7 +352,7 @@ try {
   for (const [name, badge] of [['review-hook', 'Hook'], ['review-library', 'Library']]) {
     const selector = `.tool-card[aria-label="${name}"]`;
     command('wait', '--selector', selector);
-    assert.equal(evaluate(`return document.querySelector('${selector} .kind-label').textContent;`), badge);
+    assert.equal(evaluate(`return document.querySelector('${selector} .card-meta span').textContent;`), badge);
     assert.equal(evaluate(`return document.querySelector('${selector} .status').textContent;`), 'Not installable');
     assert.deepEqual(evaluate(`return Array.from(document.querySelectorAll('${selector} footer button'), button => button.textContent.trim());`), ['Attach to chat']);
   }
@@ -360,7 +381,34 @@ try {
     node.form.requestSubmit(); return true;
   `);
   assert.equal(evaluate('return !!document.querySelector("#chat-input");'), true, 'Chat is ready without pairing');
+  command('wait', '--selector', '#assistant .ap-a.ap-docked .ap-conversation .ap-composer');
+  assert.equal(evaluate('return document.querySelectorAll("#assistant .ap-session").length;'), 1);
+  // The composer shows the agent, model and effort; choosing never opens a modal or blocks sending.
+  const picker = '#assistant .ap-picker-trigger[aria-haspopup]';
+  click(picker);
+  command('wait', '--text', 'router-alias');
+  assert.match(evaluate(`return document.querySelector('${picker}').textContent;`), /Fixture default.*Low/);
+  click('#assistant .ap-picker-list li:nth-child(3) button');
+  assert.match(evaluate(`return document.querySelector('${picker}').textContent;`), /router-alias/);
+  click(picker);
+  evaluate(`
+    const search = document.querySelector('[aria-label="Search models"]');
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(search, 'combo-sonnet');
+    search.dispatchEvent(new Event('input', { bubbles: true }));
+    await new Promise(resolve => setTimeout(resolve, 50)); return true;
+  `);
+  command('wait', '--text', 'Model ID not listed by Codex');
+  click('#assistant .ap-picker-list li:last-child button');
+  assert.match(evaluate(`return document.querySelector('${picker}').textContent;`), /combo-sonnet/);
+  click(picker);
+  click('#assistant .ap-picker-list li:first-child button');
+  assert.match(evaluate(`return document.querySelector('${picker}').textContent;`), /Fixture default/);
+  assert.equal(evaluate('return document.querySelector("dialog:modal");'), null);
   sendChat('Compare these repositories.');
+  command('wait', '--selector', '#chat-current-turn');
+  assert.deepEqual(attachedRepos(), [], 'Sending clears the submitted context from the composer while Codex is still working');
+  assert.deepEqual(evaluate(`return [...document.querySelectorAll('.chat-message.user .chat-message-references strong')].map(ref => ref.textContent);`), ['example/review-library', 'example/review']);
+  evaluate('window.__finishComparison(); return true;');
   command('wait', '--text', 'The README describes a code review library.');
   assert.equal(evaluate(`
     const log = document.querySelector('.chat-messages');
@@ -381,13 +429,16 @@ try {
   assert.equal(evaluate('return document.querySelector("#chat-input").value;'), 'How do I use it?');
   click('[aria-label="Send message"]');
   command('wait', '--text', 'Could not reach DotCode.');
-  assert.equal(evaluate('return window.__chatRequests[2].history.length;'), 2);
+  click('.ap-dock-status .ap-review-jump');
+  command('wait', '--text', 'Connection was interrupted.');
+  assert.deepEqual(evaluate('return window.__chatRequests[2].githubUrls;'), [], 'A new message does not resend the previous repository context');
+  assert.equal(evaluate('return window.__chatRequests[2].history.length;'), 2, 'A plain follow-up keeps the previous conversation');
   const suggested = '[aria-label="Suggested answers"]';
-  command('wait', '--selector', `${suggested} button`);
-  click('[aria-label="Remove example/review-library from chat"]');
+  assert.equal(evaluate('return window.__chatRequests.length;'), 3, 'Reconnect did not resend');
+  activateAttachment(attach('example/review'));
   assert.deepEqual(attachedRepos(), ['example/review']);
   assert.equal(evaluate(`return !!document.querySelector('${suggested} button:not(:disabled)');`), false, 'Changing attachments invalidates the old suggested answer');
-  assert.equal(evaluate('return window.__chatRequests.length;'), 3, 'Removing an attachment does not send');
+  assert.equal(evaluate('return window.__chatRequests.length;'), 3, 'Attaching a repository does not send');
   sendChat('Describe the remaining repository.');
   command('wait', '--text', 'This repository contains a review skill.');
   assert.deepEqual(evaluate('return window.__chatRequests[3];'), {
@@ -515,7 +566,7 @@ try {
     assert.equal(lastRequest().history.at(-1).text, 'Which setup do you need?');
     assert.ok(lastRequest().history.filter(turn => turn.role === 'user').every(turn => !turn.text.startsWith('[example/')));
   };
-  click('[aria-label="Remove example/review from chat"]');
+  assert.deepEqual(attachedRepos(), []);
   click(install);
   command('wait', '--text', 'Preparing the Install request');
   activateAttachment(attach('example/review-library'));
@@ -615,7 +666,10 @@ try {
   command('wait', '--text', 'Installed review-library 12.34.56-beta.1.');
   assert.match(evaluate(`return [...document.querySelectorAll('#assistant article[aria-label="DotCode"]')].at(-1).textContent;`),
     /Installed review-library 12\.34\.56-beta\.1.*\/fixture\/bin\/review-library.*separate mise/s);
-  assert.equal(evaluate('return window.__chatRequests.length;'), chatRequestsBeforeApproval, 'Approval reports the installer outcome without a model call');
+  command('wait', '--text', 'Checked the Plan result.');
+  assert.equal(evaluate('return window.__chatRequests.length;'), chatRequestsBeforeApproval + 1, 'Approval sends the outcome back so Codex can continue');
+  assert.match(lastRequest().message, /^Plan approved\. Install review-library/);
+  assert.match(evaluate('return [...document.querySelectorAll("#assistant .chat-automatic")].at(-1).textContent;'), /^Plan approved\./);
   command('wait', '--selector', `${miseCard} .card-manage summary`);
   click(`${miseCard} .card-manage summary`);
   command('wait', '--selector', `${miseCard} [aria-label="Enable review-library on PATH"]`);
@@ -636,9 +690,14 @@ try {
   navigate('services', 'Services');
   const service = '[aria-label="review.service"]';
   command('wait', '--selector', service);
-  assert.match(evaluate(`return document.querySelector(${JSON.stringify(service)}).textContent;`), /TCP 20128 · listening.*Remove.*Stop/s);
+  assert.match(evaluate(`return document.querySelector(${JSON.stringify(service)}).textContent;`), /TCP 20128 · listening.*Logs.*Stop/s);
   click('[aria-label="Logs for review.service"]');
-  assert.match(evaluate('return document.querySelector("dialog:modal").textContent;'), /journalctl --user -u review\.service/);
+  command('wait', '--text', 'Server ready');
+  click('dialog:modal footer button');
+  command('wait', '--text', 'Earlier entry');
+  assert.equal(evaluate('return document.querySelector(".service-journal").textContent;'), 'Server ready\nEarlier entry');
+  assert.equal(evaluate(`return !!document.querySelector('[aria-label="Remove review.service"] svg');`), true);
+  capture('service-logs', ['On-demand journal with older log entries']);
   click('dialog:modal header button');
   click('[aria-label="Attach review.service to chat"]');
   command('wait', '--text', 'review.service');
@@ -699,8 +758,12 @@ try {
   click('[aria-label="Stop response"]');
   command('wait', '--text', 'Response stopped.');
   assert.equal(evaluate(`return window.__chatAborted && document.querySelector('#chat-input').value === 'Stop this example.';`), true);
+  navigate('library', 'Library');
+  if (evaluate('return matchMedia("(max-width: 800px)").matches;')) click('[aria-label="Close assistant"]');
+  activateAttachment(attach('example/review-library'));
   sendChat('Show a formatted example.');
   command('wait', '--text', 'Read installed Components…');
+  assert.deepEqual(attachedRepos(), [], 'Repository and workspace context belong to the submitted message');
   capture('assistant-running', ['Live activity before the answer', 'Stop response']);
   evaluate('window.__finishReply(); return true;');
   command('wait', '--selector', '.chat-code pre');
@@ -712,8 +775,13 @@ try {
       && block.querySelector('code').textContent.trim() === 'rg --files';
   `), true);
   const activity = '.chat-message.assistant:last-child .chat-activity';
+  const steps = `${activity} .ap-steps`;
+  assert.equal(evaluate(`return document.querySelector('${steps}').open;`), false, 'Activity is folded after the reply');
+  click(`${steps} > summary`);
+  assert.equal(evaluate(`return document.querySelector('${steps}').open;`), true);
   assert.match(evaluate(`return document.querySelector('${activity}').textContent;`), /Read installed ComponentsDone/);
-  click('.chat-turn-bar button:last-child');
+  click(`${steps} > summary`);
+  click('.chat-turn-bar .ap-review-jump');
   assert.equal(evaluate('return document.activeElement.id;'), 'chat-latest-reply');
   assert.match(evaluate('return document.querySelector(".chat-messages").textContent;'), /Response stopped\./, 'A later reply does not erase an interrupted turn');
   evaluate(`
@@ -741,7 +809,16 @@ try {
     return true;
   `);
   capture('assistant-attachments', ['GitHub and service cards separate from the user message']);
-  click('[aria-label="New chat"]');
+  sendChat('Review the file change.');
+  command('wait', '--selector', '#chat-approval .ap-diff[open]');
+  assert.equal(evaluate('return document.querySelector("#chat-current-turn .ap-steps").open;'), true);
+  assert.equal(evaluate('return getComputedStyle(document.querySelector("#chat-current-turn .chat-spinner")).animationName;'), "chat-spin");
+  assert.equal(evaluate('return document.querySelector("#chat-approval [data-line=add]").textContent.trim();'), '+new note');
+  capture('assistant-approval', ['Activity open, loading animated, and approval controls visible']);
+  click('#chat-approval button:last-child');
+  command('wait', '--text', 'Left notes.txt unchanged.');
+  assert.deepEqual(evaluate('return window.__approvalDecision;'), { approvalId: 'fixture-change', decision: 'decline' });
+  click('[aria-label="New session"]');
   command('wait', '--text', 'What would you like to manage?');
   assert.deepEqual(attachedRepos(), []);
   assert.equal(evaluate('return document.querySelectorAll(".chat-message").length;'), 0);
@@ -756,7 +833,7 @@ try {
   capture('assistant-history', ['Two local chats', 'Current conversation marked', 'History hidden from the transcript']);
   click('#chat-history li:last-child button');
   command('wait', '--selector', '.chat-code pre');
-  assert.deepEqual(attachedRepos(), ['example/review-library', 'Servicereview.service']);
+  assert.deepEqual(attachedRepos(), [], 'Reopening a chat does not restore sent attachments to the composer');
   click('[aria-label="Clear chat"]');
   command('wait', '--selector', 'dialog:modal[aria-label="Clear chat?"]');
   click('dialog:modal footer button:first-child');
@@ -775,5 +852,11 @@ try {
   assert.equal(evaluate('return document.querySelectorAll(".chat-message").length;'), 2, 'Reload restores only the retained conversation');
   console.log('GitHub and workspace UI checks passed.');
 } finally {
-  evaluate('if (window.__searchOriginalFetch) window.fetch = window.__searchOriginalFetch; return true;');
+  evaluate(`
+    if (window.__searchOriginalFetch) window.fetch = window.__searchOriginalFetch;
+    const chats = JSON.parse(localStorage.getItem('${historyKey}'))?.chats ?? [];
+    if (chats.length && chats.every(chat => ['Compare these repositories.', 'Describe the remaining repository.'].includes(chat.messages[0]?.text ?? chat.pending?.user?.text))) localStorage.removeItem('${historyKey}');
+    return true;
+  `);
+  command('reload');
 }

@@ -358,8 +358,10 @@
 .ap-steps > summary small { color: var(--dim); font-size: inherit; }
 .ap-steps > summary::-webkit-details-marker, .ap-step > summary::-webkit-details-marker { display: none; }
 .ap-step-list { display: grid; gap: 6px; margin: 4px 0 0 6px; padding-left: 12px; border-left: 1px solid var(--edge); }
-.ap-step > summary { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 9px; padding: 5px 4px; border-radius: 6px; color: var(--ink); font-size: 13px; cursor: pointer; list-style: none; }
+.ap-step > summary, .ap-step-row { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 9px; padding: 5px 4px; border-radius: 6px; color: var(--ink); font-size: 13px; list-style: none; }
+.ap-step > summary { cursor: pointer; }
 .ap-step > summary:hover { background: var(--hover); }
+.ap-step > summary > span:first-of-type { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ap-step > summary svg { color: var(--dim); }
 .ap-step.failed > summary > svg:first-child { color: var(--red); }
 .ap-step.verified > summary > svg:first-child { color: var(--green); }
@@ -393,3 +395,14 @@
 .ap-option:has(:checked) .ap-option-check { visibility: visible; }
 .ap-choice-group label:has(:focus-visible) { outline: 2px solid var(--blue); outline-offset: -2px; }
 .ap-settings footer .ap-quiet { padding-inline: 6px; }
+
+.ap-steps > summary { max-width: 100%; }
+.ap-steps > summary svg { flex: none; }
+.ap-steps > summary > span:first-of-type { flex: none; }
+.ap-step-list :is(summary, .ap-step-row) > small { color: var(--dim); font-size: 11px; }
+.ap-docked .ap-step > summary:has(> small), .ap-docked .ap-step-row { grid-template-columns: auto minmax(0, 1fr) auto; }
+.ap-docked .ap-step > summary:has(> small):has(.ap-chevron) { grid-template-columns: auto minmax(0, 1fr) auto auto; }
+.ap-step-row svg { color: var(--dim); }
+.ap-step.failed .ap-step-row svg { color: var(--red); }
+.ap-step.running :is(summary, .ap-step-row) > svg:first-child { color: var(--blue); }
+.ap-shell .ap-steps[open] > summary > .ap-chevron { rotate: 180deg; }

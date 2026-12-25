@@ -1,7 +1,7 @@
 // #104 fixture workspaces and the #112 dock preview.
 import { useEffect, useImperativeHandle, useRef, useState, type Dispatch, type FormEvent, type ReactNode, type Ref, type RefObject, type SetStateAction } from 'react';
-import { ArrowLeft, ArrowRight, ArrowUp, Bot, Check, Cpu, Eye, Lock, LockOpen, ShieldCheck, Sparkles, Zap, ChevronDown, ChevronRight, CircleAlert, CircleCheck, Clock3, FileText, FlaskConical, Link2, MessageSquare, Paperclip, Plus, Radio, Settings2, Square, Terminal, Wrench, X } from 'lucide-react';
-import { ChatReply, CopyText } from './ChatReply';
+import { ArrowLeft, ArrowRight, ArrowUp, Bot, Check, Cpu, Eye, Lock, LockOpen, ShieldCheck, Sparkles, Zap, ChevronDown, ChevronRight, CircleAlert, CircleCheck, Clock3, FileText, FlaskConical, Link2, MessageSquare, Paperclip, Plus, Radio, Settings2, Square, Terminal, X } from 'lucide-react';
+import { ChatReply, CopyText, StepGroup } from './ChatReply';
 import { incidents, runtimes, type Agent, type Evidence, type Incident } from './assistantPrototypeFixtures';
 import { workspaceAttachmentLimit, type WorkspaceAttachment } from '../workspaceAttachment';
 import './assistantPrototype.css';
@@ -44,18 +44,17 @@ function ActivityRow({ item }: { item: Evidence }) {
 }
 
 // Dock: one summary line per group; each step opens to its command and output.
-function StepGroup({ items }: { items: Evidence[] }) {
+function FixtureSteps({ items }: { items: Evidence[] }) {
   if (!items.length) return null;
   const failed = items.filter(item => item.status === 'Failed').length;
-  return <details className="ap-steps" open><summary><Wrench size={14} /><span>{items.length} {items.length === 1 ? 'step' : 'steps'}{failed > 0 && <small> · {failed} failed</small>}</span></summary>
-    <div className="ap-step-list">{items.map(item => {
+  return <StepGroup count={items.length} failed={failed} expanded>{items.map(item => {
       const Icon = item.status === 'Failed' ? CircleAlert : item.status === 'Verified' ? CircleCheck : Terminal;
       return <details key={item.title} className={`ap-step ${item.status.toLowerCase()}`}><summary><Icon size={15} /><span>{item.title}</span><span className="sr-only"> · {item.status}</span><ChevronDown className="ap-chevron" size={15} /></summary>
         <p>{item.note}</p><pre className="ap-step-command">{item.command}</pre><pre className="ap-step-output" tabIndex={0}>{item.output}</pre></details>;
-    })}</div></details>;
+    })}</StepGroup>;
 }
 
-function SettingOption({ name, checked = false, disabled = false, onChange, icon, title, note }: { name: string; checked?: boolean; disabled?: boolean; onChange?: () => void; icon: ReactNode; title: string; note?: string }) {
+export function SettingOption({ name, checked = false, disabled = false, onChange, icon, title, note }: { name: string; checked?: boolean; disabled?: boolean; onChange?: () => void; icon: ReactNode; title: string; note?: string }) {
   return <label className="ap-option"><input type="radio" name={name} checked={checked} disabled={disabled} onChange={onChange} />{icon}<span><strong>{title}</strong>{note && <small>{note}</small>}</span><Check className="ap-option-check" size={15} /></label>;
 }
 
@@ -117,9 +116,9 @@ function ConversationVariant({ docked, s, step, items, review, outcome, composer
       <div className="ap-message ap-user"><div className="ap-message-meta">You</div><ChatReply text={d.prompt} /></div>
       {start}
       {step >= 0 && <div className="ap-message"><div className="ap-message-meta"><MessageSquare size={14} /> Assistant</div><p>{step < 3 ? 'I’ll check the target and confirm what is actually failing before making any changes.' : d.diagnosis}</p>
-      {docked ? <StepGroup items={items.slice(0, 3)} /> : <div className="ap-event-list">{items.slice(0, 3).map(item => <ActivityRow key={item.title} item={item} />)}</div>}
+      {docked ? <FixtureSteps items={items.slice(0, 3)} /> : <div className="ap-event-list">{items.slice(0, 3).map(item => <ActivityRow key={item.title} item={item} />)}</div>}
       {step >= 3 && <p>{d.recovery}</p>}{review}
-      {items.length > 3 && (docked ? <StepGroup items={items.slice(3)} /> : <div className="ap-event-list">{items.slice(3).map(item => <ActivityRow key={item.title} item={item} />)}</div>)}</div>}
+      {items.length > 3 && (docked ? <FixtureSteps items={items.slice(3)} /> : <div className="ap-event-list">{items.slice(3).map(item => <ActivityRow key={item.title} item={item} />)}</div>)}</div>}
       {outcome}<ConversationNotes s={s} />
     </div></div><div className="ap-compose-wrap">{composer}</div></div>
   </div>;

@@ -1,4 +1,5 @@
 import { posix } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { assetDigest, miseRecipe, validBinary } from './mise.mjs';
 import { archiveName, assessReleaseAsset, readReleaseMachine, releaseAssetName, validVariant } from './release.mjs';
 import { maxSubagentBytes, maxSubagentCandidates, subagentFormat, subagentName } from './subagent.mjs';
@@ -152,11 +153,20 @@ export function createGithub({ fetchRemote = globalThis.fetch, now = Date.now, g
     try {
       const url = new URL(endpoint, 'https://api.github.com');
       if (url.origin !== 'https://api.github.com') throw invalid();
-      const budget = AbortSignal.timeout(15000);
-      const response = await fetchRemote(url.href, {
-        headers: { accept: 'application/vnd.github+json', 'user-agent': 'DotCode', ...(credential ? { authorization: `Bearer ${credential}` } : {}) },
-        redirect: 'error', signal: signal ? AbortSignal.any([signal, budget]) : budget,
-      });
+      const fetchOnce = () => {
+        signal?.throwIfAborted();
+        const budget = AbortSignal.timeout(15000);
+        return fetchRemote(url.href, {
+          headers: { accept: 'application/vnd.github+json', 'user-agent': 'DotCode', ...(credential ? { authorization: `Bearer ${credential}` } : {}) },
+          redirect: 'error', signal: signal ? AbortSignal.any([signal, budget]) : budget,
+        });
+      };
+      let response = await fetchOnce();
+      if (response.status === 504) {
+        await response.body?.cancel();
+        await delay(250, undefined, { signal });
+        response = await fetchOnce();
+      }
       signal?.throwIfAborted();
       if (optional && response.status === 404) return null;
       if (!response.ok) throw Object.assign(new Error(isRateLimit(response.status)
@@ -473,7 +483,35 @@ export function createGithub({ fetchRemote = globalThis.fetch, now = Date.now, g
     publishedExecutables: async (recipe, signal) => verifiedPublication(recipe, githubRepo(recipe.source.githubUrl), await token(signal), signal),
     latestRelease: async (githubUrl, signal) => {
       const repo = githubRepo(githubUrl);
-      const release = await findRelease(repo, await token(signal), 'latest', signal);
+      const credential = await token(signal);
+      let release;
+      try { release = await findRelease(repo, credential, 'latest', signal); }
+      catch (error) {
+        if (error.status !== 504) throw error;
+        // ponytail: an official tag is useful during an outage but cannot authorize a download.
+        // Do not scrape release pages for asset metadata; retry the API on the next check.
+        let tag;
+        try {
+          const budget = AbortSignal.timeout(5000);
+          const response = await fetchRemote(`https://github.com/${repo}/releases/latest`, {
+            headers: { 'user-agent': 'DotCode' }, redirect: 'manual', signal: signal ? AbortSignal.any([signal, budget]) : budget,
+          });
+          const location = response.headers.get('location');
+          if ([301, 302, 303, 307, 308].includes(response.status) && location) {
+            const url = new URL(location, 'https://github.com');
+            const prefix = `/${repo}/releases/tag/`;
+            if (url.origin === 'https://github.com' && url.pathname.startsWith(prefix)) {
+              const value = decodeURIComponent(url.pathname.slice(prefix.length));
+              if (releaseTagValid(value)) tag = value;
+            }
+          }
+          await response.body?.cancel();
+        } catch { signal?.throwIfAborted(); }
+        signal?.throwIfAborted();
+        error.message = tag ? `GitHub lists ${tag}, but DotCode could not verify its download (HTTP 504). No update was prepared. Try again later.`
+          : 'GitHub Releases timed out (HTTP 504) after retrying. No update was prepared. Try again later.';
+        throw error;
+      }
       return { release, ...await assessRelease(repo, release, readMachine, signal) };
     },
     inspect: async (githubUrl, signal) => inspectRepo(githubRepo(githubUrl), await token(signal), undefined, signal),

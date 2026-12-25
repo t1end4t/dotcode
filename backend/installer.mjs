@@ -1571,8 +1571,14 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
       const options = { timeout: 60_000, maxBuffer: 1024 * 1024, signal };
       const bin = await miseBin(options);
       await mkdir(cwd, { recursive: true, mode: 0o700 });
+      const requirements = [];
+      for (const name of installed.requirements) {
+        const target = await resolved(path.join(requirementsDir(receipt), name));
+        if (!fromNix(target)) throw new InstallerError('INVALID_SOURCE', `Stored mise version is missing its ${name} Requirement.`);
+        requirements.push(target);
+      }
       const { stdout } = await run(bin, ['--no-config', 'latest', `${type}:${packageName}`],
-        { ...options, cwd, env: miseEnv(directory, cwd, [], env) });
+        { ...options, cwd, env: miseEnv(directory, cwd, requirements, env) });
       const version = stdout.trim();
       if (version === receipt.version) return receipt;
       const recipe = miseRecipe(value, type, packageName, version, name);
@@ -2374,13 +2380,16 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     return { ok: true };
   }
 
-  async function serviceStatus(id, { logs = false } = {}) {
+  async function serviceStatus(id, { logs = false, before } = {}) {
+    if (before !== undefined && (!logs || typeof before !== 'string' || !/^[a-zA-Z0-9;=]{1,512}$/.test(before))) {
+      fail('INVALID_INPUT', 'Invalid journal cursor. Refresh the logs and try again.');
+    }
     const { receipts } = await state();
     const matches = receipts.filter(item => item.kind === 'service');
     if (id === undefined) return { services: await Promise.all(matches.map(item => service.status(item, false))) };
     const receipt = matches.find(item => item.id === id);
     if (!receipt) fail('NOT_FOUND', 'Installed service not found.');
-    return service.status(receipt, logs);
+    return service.status(receipt, logs, before);
   }
 
   const kinds = new Map([['skill', skill], ['subagent', subagent], ['plugin', plugin], ['cli', cli], ['desktop-app', appImage], ['mcp', mcp], ['service', {

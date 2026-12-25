@@ -58,39 +58,37 @@ repository name or URL in your question. The Assistant can inspect local invento
 verify a repository, and propose adding it to the Library or installing from an
 existing Card without starting from the Library. **Prepare migration** in a saved
 Unmanaged draft opens an editable chat request with the current installation and
-replacement source. By default, the Assistant disables native shell and code mode and starts in a
-read-only sandbox with network access and approvals disabled. This constrains
-sandboxed commands, not Codex itself: Codex still contacts its provider and
-DotCode MCP. The sandbox is not a filesystem read boundary.
+replacement source.
 
-Open the local app and send a message. No browser pairing is required. The transcript
-shows tool activity as it happens, then renders the completed answer as Markdown
-with copyable code blocks. You can stop a response from the composer. DotCode gives
-Codex a separate per-turn MCP bearer, and proposed Plans still require explicit
-approval in the UI. For tasks without a built-in action, Assistant can propose a
-**Terminal Plan**. Approving runs the displayed non-interactive command as your
-local account, outside the Codex sandbox. Review the command and working directory
-before approval. Output is displayed locally and is not sent back to Codex.
+Open the local app and send a message. DotCode
+finds `codex` on the server `PATH` (including package-manager shims) and starts
+`codex app-server`; `DOTCODE_CODEX_BINARY` selects another trusted executable. DotCode
+does not sign in, read credentials, or override Codex's provider or billing route; if
+Codex is configured for a local router, the Session uses it. The composer shows the
+model and effort for the conversation; choose from the models your Codex configuration
+lists, or type any model ID your provider accepts. Effort offers only the levels the
+selected model supports. The shield button switches between **Ask before changes** and
+**Read only**.
 
-For a trusted single-user setup, launch with `DOTCODE_ASSISTANT_LOCAL_ACCESS=1`
-(for example, `direnv exec . env DOTCODE_ASSISTANT_LOCAL_ACCESS=1 npm run dev`).
-This enables Codex's native commands outside the sandbox with the app user's file
-and network permissions, without a per-command approval prompt. DotCode still
-shows approval controls for Plans proposed through its tools. Use only on loopback,
-never on a shared machine or through a proxy. Repository files and tool output
-can contain prompt injections; this mode is not a security boundary.
+This is **Native Codex configuration**, not Protected mode or OS isolation. Codex runs
+with its own tools in the conversation's **working folder** (the folder button in the
+composer; home by default, and a new conversation starts from the previous folder). The
+sandbox is read-only: Codex can read files and run inspection commands on its own, and
+the transcript shows its plan, commands and output as they happen. When it needs to edit
+a file or run a command that writes, the turn pauses on **Approval needed** with the diff
+or exact command. **Approve** applies it and Codex continues; **Reject** tells Codex, which
+adapts or explains. **Read only** (the shield button) never approves changes.
+DotCode tools for the Library, installs, services and Models are available alongside
+Codex's own tools; DotCode Plans still need approval, and the outcome is sent back to
+Codex so the conversation continues. **Stop** cancels the turn without retracting data
+already sent to the provider. If the connection drops, **Reconnect** reads the turn's state
+without resending. The Assistant can only act if your Codex model and provider support
+tool calls; check with `codex exec "run pwd"`.
 
-Set `CODEX_API_KEY` in the server environment, or sign in with `codex login`
-using Codex’s default file-backed credential store. Codex ignores
-`OPENAI_API_KEY` and `OPENAI_BASE_URL`, so DotCode does not forward them. DotCode’s bundled Codex reads
-`auth.json` from the server’s `CODEX_HOME` (default `~/.codex`). It ignores
-`config.toml`, including any setting that changes the credential store, so a
-keyring-only login is not sufficient. It also ignores rules, hooks, plugins,
-memories, and your MCP servers. Codex still reads `$CODEX_HOME/AGENTS.md` and
-may read personal skills. Completed chats are saved in this browser for this DotCode
-address. **New chat** keeps the old conversation in **Chat history**. **Clear chat**
-deletes only the current conversation, not its Plans. Each request sends recent
-turns from the current chat and attachment scope to Codex.
+Conversations are saved in this browser for this DotCode address. **New session**
+keeps the old conversation in the session strip and **Chat history**. **Clear chat**
+deletes only the current conversation, not its Plans. Each request sends recent turns
+from the current conversation and attachment scope to Codex.
 While the Assistant runs the Detector, Install and other installer actions report
 that another task is running; retry when the answer arrives.
 
@@ -175,7 +173,7 @@ Built with React, TypeScript, Vite, and Express. Server code is in `backend/`, t
 
 ### Workspace UI
 
-Create or control services from installed CLIs, review local GGUF files, and search detected Unmanaged installations. Models **On disk** reads local files; **Discover** uses a sample catalog and **Try model** simulates a conversation without loading a model. Service logs stay local; the Logs button shows the `journalctl` command. Migration drafts do not change existing installations.
+Create or control services from installed CLIs, review local GGUF files, and search detected Unmanaged installations. Models **On disk** reads local files; **Discover** uses a sample catalog and **Try model** simulates a conversation without loading a model. The **Logs** button shows the service’s user journal on demand, newest first. **Load older** reads back through the retained history. Logs may contain sensitive data; they are shown only in the local UI and are not attached to Assistant or MCP requests. Migration drafts do not change existing installations.
 Settings can export repository and Component references or save an import as a browser-local restore list; importing does not install anything.
 
 For Search/Add and Assistant, run `node tests/check-github-ui.mjs <browserPageId>`
@@ -204,12 +202,6 @@ On a Library Card, click **Install** to find skills containing `SKILL.md`
 selection in **Pending Plans** before approving. Git must be available on `PATH`;
 installing skills does not require Nix.
 
-The offline demo creates a two-skill Git repository and exercises chat selection,
-approval, and independent Receipt controls without a live Codex session or Nix:
-
-```sh
-node --test --test-name-pattern='a two-skill Card' tests/chat.test.mjs
-```
 
 The files Backend fetches the selected directory at an exact Git commit into
 `DOTCODE_HOME/store/skills/<component>/<commit>`. Receipts live separately in

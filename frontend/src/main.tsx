@@ -2,7 +2,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { createRoot } from "react-dom/client";
-import { ArrowRight, ArrowUp, ArrowUpRight, BookOpen, Check, ChevronDown, CircleAlert, CircleCheck, Download, FileText, Github, HardDrive, History, Library, Server, Cpu, MessageSquare, Monitor, PanelRightClose, PanelRightOpen, Plus, Search, Settings, Square, SquarePen, Star, Terminal, Trash2, Upload, X, Zap } from "lucide-react";
+import { ArrowRight, ArrowUp, ArrowUpRight, BookOpen, Check, ChevronDown, CircleAlert, CircleCheck, Download, FileText, Github, HardDrive, History, Library, Server, Cpu, MessageSquare, Monitor, PanelRightClose, PanelRightOpen, Plus, Search, Settings, Square, Paperclip, Star, Terminal, Trash2, Upload, X, Zap } from "lucide-react";
 import "./index.css";
 import { readApiJson, useCatalog } from "./useCatalog";
 import { InstallerControls, Models, Services, displayVersion, installationState, primaryReceipt, type InstallKind } from "./installer";
@@ -11,8 +11,9 @@ import { attachmentKey, attachmentKinds, workspaceAttachmentLimit, workspaceDrop
 import { readSetup, writeSetup, setupFileLimit, type SetupEntry } from "./setup";
 import { AttachRepoButton, GitHubSearch, repoDrag, repoDrop, repoKey } from "./components/GitHubSearch";
 import { AssistantPrototype, type DockAttachment } from "./components/AssistantPrototype";
-import { ChatActivity, ChatReply, CopyText, type Activity } from "./components/ChatReply";
-import { chatHistoryKey, chatTitle, newChat, readChatHistory, writeChatHistory, type ChatHistory, type ChatReference, type Choice, type Message } from "./chatHistory";
+import { ApprovalCard, FolderPicker, ModeToggle, ModelPicker, useCodexSession } from "./components/CodexSession";
+import { ChatActivity, ChatPlan, ChatReply, CopyText } from "./components/ChatReply";
+import { chatHistoryKey, chatTitle, newChat, readChatHistory, writeChatHistory, type ChatHistory, type ChatImage, type ChatReference, type Choice, type Message, type PendingTurn, type SessionOptions } from "./chatHistory";
 import { GitHubSettings } from "./components/GitHubSettings";
 import { attachToChat, chatScope, updateChatScope } from "./chatScope";
 import type { ManageableItem } from "./data/items";
@@ -110,14 +111,21 @@ const repoLabel = (url: string) => url.slice("https://github.com/".length).repla
 type PlanComponent = { componentId: string; description: string; version: string };
 type Plan = { id: string; action: string; expiresAt: number; description: string } &
   (PlanComponent | { components: PlanComponent[] } | { action: 'add-to-library'; version?: never } | { action: 'terminal'; command: string; cwd: string; version?: never });
-type ChatRequest = { message: string; githubUrls?: string[]; installCardId?: string; workspace?: Pick<WorkspaceAttachment, 'id' | 'kind'>[] };
-type ChatAnswer = { reply: string; choices?: Choice[]; plans?: Plan[] };
+type ChatRequest = { message: string; githubUrls?: string[]; installCardId?: string; workspace?: Pick<WorkspaceAttachment, 'id' | 'kind'>[]; images?: string[] };
+const imageTypes = ['image/png', 'image/jpeg', 'image/webp'];
+const maxImageBytes = 5 * 1024 ** 2;
+const emptyImages: ChatImage[] = [];
+const readChatImage = (file: File) => new Promise<ChatImage>((resolve, reject) => {
+  const reader = new FileReader();
+  reader.onload = () => resolve({ name: file.name, url: String(reader.result), size: file.size });
+  reader.onerror = () => reject(reader.error);
+  reader.readAsDataURL(file);
+});
 type InstalledComponent = { name: string; version: string; cli?: { backend: string; path: string } };
 
 function ConnectedLibrary() {
   const catalog = useCatalog();
-  // ponytail: Assistant is the #112 dock prototype with fixture data until Session backends land (#114/#115).
-  return <Prototype catalog={catalog} dockedPreview />;
+  return <Prototype catalog={catalog} />;
 }
 
 function Prototype({ catalog, dockedPreview = false }: { catalog?: ReturnType<typeof useCatalog>; dockedPreview?: boolean }) {
@@ -154,7 +162,11 @@ function Prototype({ catalog, dockedPreview = false }: { catalog?: ReturnType<ty
   const clearChatDialog = useRef<HTMLDialogElement>(null);
   const historyButton = useRef<HTMLButtonElement>(null);
   const chat = chatHistory.chats.find(entry => entry.id === chatHistory.activeId)!;
-  const { contextRepo, scope, draft, messages } = chat;
+  const { contextRepo, scope, draft, messages, draftImages = emptyImages } = chat;
+  const imagePicker = useRef<HTMLInputElement>(null);
+  const [imageUpload, setImageUpload] = useState<{ chatId: string; pending?: boolean; error?: string }>();
+  const imageUploadPending = imageUpload?.pending;
+  const imageUploadError = imageUpload?.chatId === chat.id ? imageUpload.error : undefined;
   const updateChat = (change: (current: typeof chat) => Partial<typeof chat>) =>
     setChatHistory(previous => ({ ...previous, chats: previous.chats.map(entry => entry.id === chat.id ? { ...entry, ...change(entry) } : entry) }));
   const setContextRepo = (contextRepo: string | null) => updateChat(() => ({ contextRepo }));
@@ -165,11 +177,28 @@ function Prototype({ catalog, dockedPreview = false }: { catalog?: ReturnType<ty
   const setAttachments = (change: (previous: string[]) => string[]) =>
     setScope(previous => updateChatScope(previous, { githubUrls: change(previous.githubUrls) }));
   const didAttachInDiscovery = useRef(false);
-  const [pendingPrompt, setPendingPrompt] = useState<Message>();
-  const [chatPending, setChatPending] = useState(false);
-  const [steps, setSteps] = useState<Activity[]>([]);
-  const [chatStatus, setChatStatus] = useState("");
-  const chatRequest = useRef<AbortController | null>(null);
+  const options: SessionOptions = chat.options ?? { mode: 'ask' };
+  const owner = chatHistory.chats.find(entry => entry.pending);
+  const pendingPrompt = chat.pending?.user;
+  const chatPending = !!pendingPrompt;
+  const canAttachImages = !!catalog && !chatPending && !imageUploadPending;
+  const codex = useCodexSession(!!catalog, owner?.pending, turn => {
+    if (!owner?.pending || turn.turnId !== owner.pending.id) return;
+    const { id, user, scope, choiceGeneration, submittedContext } = owner.pending;
+    const error = turn.state === 'Stopped' ? 'Response stopped.' : turn.error || (!turn.reply && 'The answer was interrupted. Try again.');
+    const result: Message = { role: 'assistant', turnId: turn.turnId, text: error || turn.reply!, steps: turn.activity, plan: turn.plan?.length ? turn.plan : undefined,
+      planIds: turn.plans?.map(plan => plan.id), ...(error ? { interrupted: true } : { choices: turn.choices, scope, choiceGeneration, submittedContext }) };
+    setChatHistory(previous => ({ ...previous, chats: previous.chats.map(entry => entry.pending?.id !== id ? entry : {
+      ...entry, pending: undefined, draft: error && !entry.draft ? user.text : entry.draft,
+      scope: error && submittedContext && entry.scope.choiceGeneration === choiceGeneration ? updateChatScope(entry.scope, submittedContext) : entry.scope,
+      draftImages: error && user.images?.some(image => 'url' in image) ? user.images.filter(image => 'url' in image) : entry.draftImages,
+      messages: [...entry.messages, error ? user : { ...user, scope }, result],
+    }) }));
+    if (turn.plans?.length) void loadPlans();
+  });
+  const steps = chatPending ? codex.current?.activity : undefined;
+  const approval = chatPending ? codex.current?.approval : undefined;
+  const chatStatus = codex.error || (approval ? 'Waiting for your approval' : pendingPrompt?.references?.some(ref => ref.kind === 'install') ? 'Preparing the Install request…' : 'Working…');
   // Follow-up answers after Install stay in that Card's context so the Assistant can finalize the Plan.
   const setInstallCardId = (id: string | null) => setScope(previous => updateChatScope(previous, { installCardId: id }));
   const [plans, setPlans] = useState<Plan[] | null>(catalog ? null : []);
@@ -284,17 +313,18 @@ function Prototype({ catalog, dockedPreview = false }: { catalog?: ReturnType<ty
   const showChat = (next: ChatHistory) => {
     setChatHistory(next);
     setHistoryOpen(false);
-    setSteps([]);
     followChat.current = true;
     requestAnimationFrame(focusComposer);
   };
+  const retained = chatHistory.chats.filter(entry => entry.messages.length || entry.draft.trim() || entry.draftImages?.length || entry.pending ||
+    (imageUploadPending && entry.id === imageUpload?.chatId) ||
+    entry.scope.githubUrls.length || entry.scope.workspace?.length || entry.contextRepo || entry.options);
   const startNewChat = () => {
-    if (chatRequest.current) return;
-    const next = newChat();
-    showChat({ activeId: next.id, chats: [next, ...chatHistory.chats.filter(entry => entry.messages.length || entry.draft.trim())] });
+    const next = { ...newChat(), options: chat.options };
+    showChat({ activeId: next.id, chats: [next, ...retained] });
   };
   const clearChat = () => {
-    if (chatRequest.current) return;
+    if (chatPending) return;
     const next = newChat();
     const updated = { activeId: next.id, chats: [next, ...chatHistory.chats.filter(entry => entry.id !== chat.id)] };
     if (!saveChatHistory(updated)) return;
@@ -406,6 +436,9 @@ function Prototype({ catalog, dockedPreview = false }: { catalog?: ReturnType<ty
     if (!/^https:\/\/github\.com\/[a-z\d-]{1,39}\/[\w.-]{1,100}\/?$/i.test(url)) return;
     const key = repoKey(url);
     if (['', '.', '..'].includes(key.split('/').at(-1) ?? '')) return;
+    if (!dockedPreview && attachments.length >= 8 && !attachments.some(entry => repoKey(entry) === key)) {
+      setAnnouncement('Attach up to eight repositories at a time.'); return;
+    }
     if (dockedPreview) attachToDock.current?.({ kind: 'repository', id: key, label: repoLabel(url) });
     else {
       setScope(previous => attachToChat(previous, url));
@@ -433,22 +466,39 @@ function Prototype({ catalog, dockedPreview = false }: { catalog?: ReturnType<ty
     if (chatOpen) focusComposer();
   };
   const prepareMigration = (item: WorkspaceAttachment, source: string) => {
-    if (chatRequest.current) return;
-    const next = newChat();
+    if (chatPending) return;
+    const next = { ...newChat(), options: chat.options };
     next.scope = { ...next.scope, workspace: [item], githubUrls: /^https:\/\/github\.com\//i.test(source) ? [source] : [] };
     next.draft = `Help me prepare a migration for the attached ${item.label} installation using ${source}. Check compatibility, conflicts, verification, and rollback. Keep the original installation unchanged.`;
     setChatOpen(true);
-    showChat({ activeId: next.id, chats: [next, ...chatHistory.chats.filter(entry => entry.messages.length || entry.draft.trim())] });
+    showChat({ activeId: next.id, chats: [next, ...retained] });
   };
   const assistantDrop = workspaceDrop(attachWorkspace, repoDrop(attachRepo));
+  const addImages = async (files: File[]) => {
+    if (!files.length || !canAttachImages) return;
+    const problem = files.some(file => !imageTypes.includes(file.type) || file.size === 0) ? 'Choose a PNG, JPEG or WebP image.'
+      : files.some(file => file.size > maxImageBytes) ? 'Each image must be 5 MiB or smaller.'
+      : draftImages.length + files.length > 4 ? 'Attach up to 4 images per message.'
+      : draftImages.reduce((bytes, image) => bytes + image.size, 0) + files.reduce((bytes, file) => bytes + file.size, 0) > 2 * maxImageBytes
+        ? 'Combined images must be 10 MiB or smaller.' : '';
+    if (problem) { setImageUpload({ chatId: chat.id, error: problem }); return; }
+    setImageUpload({ chatId: chat.id, pending: true });
+    try {
+      const images = await Promise.all(files.map(readChatImage));
+      updateChat(current => ({ draftImages: [...(current.draftImages ?? []), ...images] }));
+      setImageUpload(undefined);
+    } catch {
+      setImageUpload({ chatId: chat.id, error: 'Could not read the images. Choose the files again.' });
+    }
+  };
   const closeChat = () => { setHistoryOpen(false); setChatOpen(false); chatToggle.current?.focus(); };
   const requestUninstall = (card: Card, trigger: HTMLButtonElement) => { uninstallTrigger.current = trigger; setUninstallRepo(card.repo); };
   const closeUninstall = () => { uninstallDialog.current?.close(); setUninstallRepo(null); if (uninstallTrigger.current?.isConnected) uninstallTrigger.current.focus(); else chatToggle.current?.focus(); };
-  const submitChat = async (event: React.FormEvent) => {
+  const submitChat = (event: React.FormEvent) => {
     event.preventDefault();
     const message = draft.trim();
-    if (!message || chatRequest.current) return;
-    const user = userMessage(message);
+    if ((!message && !draftImages.length) || codex.blocked || imageUploadPending) return;
+    const user = { ...userMessage(message), ...(draftImages.length > 0 && { images: draftImages }) };
     if (!catalog) {
       const migration = /\b(migrate|migration|unmanaged|9router)\b/i.test(message);
       const review = /\b(review|installed|inventory)\b/i.test(message);
@@ -457,11 +507,11 @@ function Prototype({ catalog, dockedPreview = false }: { catalog?: ReturnType<ty
         setPlans(previous => [...(previous ?? []), { id, action: 'migration', expiresAt: Date.now() + 3_600_000, componentId: id, description: 'Review migration for 9router. Confirm a replacement source in Unmanaged before switching.', version: '' }]);
         setMessages(previous => [...previous, user, { role: 'assistant', text: 'I prepared a migration review. The existing service stays untouched.', planIds: [id] }]);
       } else setMessages(previous => [...previous, user, { role: 'assistant', text: review ? `${installed} repositories with installed tools, ${previewServices.length} configured services, and ${previewModels.length} model files in this sample workspace.` : 'No AI provider is connected in this preview. Try reviewing installed tools or planning a migration.' }]);
-      setDraft("");
+      updateChat(current => ({ draft: '', draftImages: [], scope: { ...current.scope, githubUrls: [], workspace: undefined } }));
+      setImageUpload(undefined);
       return;
     }
-    setDraft("");
-    if (!(await sendChat(user, followUp(message)))) setDraft(draft);
+    sendChat(user, { ...followUp(message), ...(draftImages.length > 0 && { images: draftImages.map(image => image.url) }) });
   };
   const activeScope = installCardId ? { installCardId } : { githubUrls: attachments,
     ...(workspaceAttachments.length && { workspace: workspaceAttachments.map(({ kind, id }) => ({ kind, id })) }) };
@@ -471,80 +521,40 @@ function Prototype({ catalog, dockedPreview = false }: { catalog?: ReturnType<ty
       ...workspaceAttachments.map(({ kind, label }) => ({ kind, label }))];
   const userMessage = (text: string): Message => ({ role: "user", text, references });
   const followUp = (message: string) => ({ message, ...activeScope });
-  // A choice is the same as typing its label: it continues the conversation and never approves a Plan.
-  const answerChoice = (choice: Choice) => {
+  // A suggested answer continues the turn that offered it, without approving a Plan.
+  const answerChoice = (choice: Choice, reply: Message) => {
     if (chatPending) return;
-    void sendChat(userMessage(choice.label), followUp(choice.label));
+    const request = reply.submittedContext ? { message: choice.label, ...reply.submittedContext } : followUp(choice.label);
+    const user = reply.submittedContext ? { role: 'user' as const, text: choice.label, references: messages.at(-2)?.references } : userMessage(choice.label);
+    sendChat(user, request, scope.choiceGeneration, reply.submittedContext);
   };
-  const sendChat = async (user: Message, request: ChatRequest, choiceGeneration = scope.choiceGeneration) => {
-    if (chatRequest.current) return false;
-    const controller = chatRequest.current = new AbortController();
-    const turnSteps = new Map<number, Activity>();
-    const scopeKey = chatScope(request);
-    followChat.current = true;
-    setSteps([]);
-    setChatStatus(request.installCardId ? "Preparing the Install request…" : "Starting Codex…");
-    setChatPending(true);
-    setPendingPrompt(user);
-    try {
-      const response = await fetch("/api/ai/chat", {
-        method: "POST", headers: { "content-type": "application/json", accept: "application/x-ndjson" }, signal: controller.signal,
-        body: JSON.stringify({ ...request,
-          history: messages.filter(message => message.scope === scopeKey).slice(-8).map(({ role, text }) => ({ role, text: text.slice(0, 4000) })) }),
-      });
-      let answer: ChatAnswer | undefined;
-      if (!response.ok || !response.body || !response.headers.get("content-type")?.startsWith("application/x-ndjson")) {
-        answer = await readApiJson(response);
-      } else {
-        const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
-        let line = "";
-        try {
-          while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            const lines = (line + value).split("\n");
-            line = lines.pop()!;
-            for (const text of lines) {
-              let event;
-              try { event = JSON.parse(text); }
-              catch { throw new Error("The response was interrupted. Try again."); }
-              if (event.type === "error") throw new Error(event.error);
-              if (event.type === "ready") setChatStatus("Working on your request…");
-              if (event.type === "activity") {
-                turnSteps.set(event.id, event);
-                setSteps([...turnSteps.values()]);
-              }
-              if (event.type === "answer") answer = event;
-            }
-          }
-        } finally { await reader.cancel(); }
-      }
-      const { reply, choices = [], plans: proposed = [] } = answer ?? {};
-      if (typeof reply !== "string" || !reply.trim()) throw new Error("The answer was interrupted. Try again.");
-      setMessages(previous => [...previous, { ...user, scope: scopeKey }, { role: "assistant", text: reply, choices, scope: scopeKey, choiceGeneration,
-        planIds: proposed.map(plan => plan.id), steps: [...turnSteps.values()] }]);
-      if (proposed.length) {
-        ++planRequest.current;
-        const ids = new Set(proposed.map(plan => plan.id));
-        setPlans(previous => [...(previous ?? []).filter(plan => !ids.has(plan.id)), ...proposed]);
-        void loadPlans();
-      }
-      return true;
-    } catch (error) {
-      const text = controller.signal.aborted ? "Response stopped." : error instanceof Error && !(error instanceof TypeError)
-        ? error.message : "Could not reach DotCode. Check the connection and try again.";
-      // Keep the interrupted exchange visible, but never feed it into a later request.
-      setMessages(previous => [...previous, user, { role: 'assistant', text, interrupted: true, steps: [...turnSteps.values()] }]);
-      return false;
-    } finally {
-      chatRequest.current = null;
-      setPendingPrompt(undefined);
-      setChatPending(false);
+  const sendChat = (user: Message, request: ChatRequest, generation = scope.choiceGeneration, submittedContext?: PendingTurn['submittedContext']) => {
+    if (codex.blocked) return;
+    if (request.installCardId && options.mode === 'read') {
+      setAnnouncement('Switch to Ask before changes (shield button) to prepare an Install.');
+      setDraft(request.message);
+      return;
     }
+    const turnId = crypto.randomUUID();
+    // A plain follow-up keeps the recent conversation, but does not reattach its sources.
+    const previousReply = !request.installCardId && !request.githubUrls?.length && !request.workspace?.length
+      ? messages.filter(message => message.role === 'assistant' && message.choiceGeneration === generation).at(-1) : undefined;
+    const scopeKey = previousReply?.scope ?? chatScope(request);
+    const consumeContext = !request.installCardId && !user.automatic && !submittedContext && (attachments.length || workspaceAttachments.length);
+    const sentContext = consumeContext ? { githubUrls: attachments, workspace: scope.workspace } : submittedContext;
+    followChat.current = true;
+    if (request.images?.length) setImageUpload(undefined);
+    updateChat(current => ({ draft: current.draft.trim() === user.text ? '' : current.draft,
+      ...(request.images?.length && { draftImages: [] }),
+      // Clearing sent attachments is not a user scope change: their reply can still offer suggested answers.
+      ...(consumeContext && { scope: { ...current.scope, githubUrls: [], workspace: undefined } }),
+      pending: { id: turnId, user, scope: scopeKey, choiceGeneration: generation, submittedContext: sentContext } }));
+    const history = messages.filter(message => message.scope === scopeKey).slice(-8).map(({ role, text }) => ({ role, text: text.slice(0, 4000) }));
+    void codex.post({ ...request, ...options, model: options.model || undefined, history, turnId });
   };
   // Install only opens chat with the Card; the server attaches the saved Card and a fresh Detector result.
   const startInstall = (card: Card, kind?: InstallKind) => {
-    if (!card.source || chatRequest.current) return;
+    if (!card.source || codex.blocked) return;
     setContextRepo(card.repo); setHistoryOpen(false); setChatOpen(true);
     setInstallCardId(card.source.id);
     const message = kind === 'skill' ? `Help me choose which remaining skills to install from ${card.name}.` : kind === 'cli' ? `Install a CLI from ${card.name}.`
@@ -554,6 +564,13 @@ function Prototype({ catalog, dockedPreview = false }: { catalog?: ReturnType<ty
       : kind === 'plugin' ? `Help me choose a remaining plugin to install from ${card.name}.` : `Install ${card.name}.`;
     const choiceGeneration = updateChatScope(scope, { installCardId: card.source.id }).choiceGeneration;
     void sendChat({ role: "user", text: message, references: [{ kind: "install", label: card.repo }] }, { message, installCardId: card.source.id }, choiceGeneration);
+  };
+  // The conversation continues after a decision: Codex learns the outcome and verifies or adapts.
+  const reportPlan = (plan: Plan, outcome: "approved" | "rejected", failure?: string) => {
+    const reply = messages.find(message => message.planIds?.includes(plan.id));
+    if (!catalog || !reply || codex.blocked) return;
+    const text = `Plan ${outcome}${failure ? ` but failed: ${failure}` : "."} ${plan.description}\nThe user ${outcome} this DotCode Plan. Continue from here: ${outcome === "approved" ? "verify the result and say what is next" : "adapt your approach or explain the alternatives"}.`;
+    sendChat({ role: "user", text, automatic: true }, reply.submittedContext ? { message: text, ...reply.submittedContext } : followUp(text), scope.choiceGeneration, reply.submittedContext);
   };
   const decidePlan = async (plan: Plan, decision: "approve" | "reject") => {
     if (decidingPlan) return;
@@ -589,8 +606,11 @@ function Prototype({ catalog, dockedPreview = false }: { catalog?: ReturnType<ty
           : { ...entry, messages: [...entry.messages, { role: 'assistant', installResult, text, scope }] }) }));
         feedback({ notice: 'Install complete.' });
       } else feedback({ notice: decision === "reject" ? "Plan rejected." : catalog ? "Plan applied." : "Review saved. No changes made." });
+      reportPlan(plan, decision === "reject" ? "rejected" : "approved", result?.ok === false ? result.message ?? "It did not complete." : undefined);
     } catch (error) {
-      feedback({ error: error instanceof Error && !(error instanceof TypeError) ? error.message : "Could not reach DotCode. Check the connection and try again." });
+      const message = error instanceof Error && !(error instanceof TypeError) ? error.message : "Could not reach DotCode. Check the connection and try again.";
+      feedback({ error: message });
+      if (!(error instanceof TypeError)) reportPlan(plan, decision === "reject" ? "rejected" : "approved", message);
     } finally {
       setDecidingPlan(undefined);
       if (catalog) {
@@ -607,9 +627,9 @@ function Prototype({ catalog, dockedPreview = false }: { catalog?: ReturnType<ty
     const progress = decidingPlan?.decision === 'reject' ? 'Rejecting Plan…' : plan?.action === 'install' ? 'Installing…' : 'Applying Plan…';
     const reviewable = pending && pending.expiresAt > Date.now() && !feedback?.notice;
     const resultTone = feedback?.error ? 'failed' : feedback?.notice ? feedback.notice === 'Plan rejected.' ? 'neutral' : 'done' : undefined;
-    return <section key={id} id={`plan-${id}`} className="chat-plan" data-pending={Boolean(reviewable && !busy)} tabIndex={-1} aria-label="Plan review">
+    return <section key={id} id={`plan-${id}`} className="chat-plan ap-review" data-pending={Boolean(reviewable && !busy)} tabIndex={-1} aria-label="Plan review">
       <header className="chat-plan-header">
-        <span><FileText size={14} aria-hidden="true" />{reviewable && !busy ? 'Proposed change' : 'Plan review'}</span>
+        <span className="ap-section-label"><FileText size={15} aria-hidden="true" />{reviewable && !busy ? 'Proposed change' : 'Plan review'}</span>
         {plan && <h3>{plan.action === 'terminal' ? 'Run terminal command' : plan.action === 'adopt-service' ? 'Adopt existing service' : plan.action === 'add-to-library' ? 'Add to Library' : 'components' in plan ? `Install ${plan.components.length} Components` : 'Review the requested change'}</h3>}
       </header>
       {plan && ('components' in plan
@@ -622,7 +642,7 @@ function Prototype({ catalog, dockedPreview = false }: { catalog?: ReturnType<ty
       {feedback?.output && <details className="chat-evidence"><summary>Command output (local)</summary><pre className="terminal-output" tabIndex={0}>{feedback.output}</pre></details>}
       {reviewable && <>
         <small>Expires at <time dateTime={new Date(pending.expiresAt).toISOString()}>{new Date(pending.expiresAt).toLocaleTimeString()}</time></small>
-        <div className="plan-actions"><button type="button" className="button primary" disabled={!!decidingPlan} onClick={() => void decidePlan(pending, "approve")}>Approve</button><button type="button" className="button" disabled={!!decidingPlan} onClick={() => void decidePlan(pending, "reject")}>Reject</button></div>
+        <div className="ap-review-actions"><button type="button" className="ap-button ap-primary" disabled={!!decidingPlan} onClick={() => void decidePlan(pending, "approve")}>Approve</button><button type="button" className="ap-button" disabled={!!decidingPlan} onClick={() => void decidePlan(pending, "reject")}>Reject</button></div>
       </>}
     </section>;
   };
@@ -663,7 +683,7 @@ function Prototype({ catalog, dockedPreview = false }: { catalog?: ReturnType<ty
         {catalog && !catalog.catalogLoaded ? <p role="status">Loading Library…</p> : visible.length ? <div className="card-grid">{visible.map(card => {
           const Icon = card.referenceBadge === "Hook" ? Zap : card.referenceBadge === "Library" ? Library : card.kind ? icons[card.kind] : Github;
           const url = card.source?.githubUrl ?? `https://github.com/${card.repo}`;
-          const installer = card.source && catalog && !card.referenceBadge && <InstallerControls item={card.source} onChanged={catalog.refreshInventory} onInstall={kind => startInstall(card, kind)} installDisabled={chatPending} />;
+          const installer = card.source && catalog && !card.referenceBadge && <InstallerControls item={card.source} onChanged={catalog.refreshInventory} onInstall={kind => startInstall(card, kind)} installDisabled={codex.blocked} />;
           const managed = installer && card.state !== "available" && card.state !== "unmanaged";
           return <article key={card.repo} className={`tool-card repository-card ${chatOpen && (contextRepo === card.repo || attachments.some(attached => repoKey(attached) === repoKey(url))) ? "in-context" : ""}`} aria-label={card.name} {...repoDrag(url)}>
           <header className="card-heading">
@@ -690,7 +710,7 @@ function Prototype({ catalog, dockedPreview = false }: { catalog?: ReturnType<ty
           <div className="library-heading"><h1>Unmanaged</h1><button className="button" onClick={() => void catalog.refreshUnmanaged()}>Rescan</button></div>
           {catalog.unmanaged ? <p role="alert" className="library-error">Unmanaged scan unavailable: {catalog.unmanaged.error}</p> : <p role="status">Scanning…</p>}
         </> : <Unmanaged items={catalog?.unmanaged && 'items' in catalog.unmanaged ? catalog.unmanaged.items : undefined} warnings={catalog?.unmanaged && 'warnings' in catalog.unmanaged ? catalog.unmanaged.warnings : undefined}
-          drafts={migrationDrafts} setDrafts={setMigrationDrafts} onAttach={attachWorkspace} onRefresh={catalog?.refreshUnmanaged} onPrepareMigration={prepareMigration} preparingDisabled={chatPending}
+          drafts={migrationDrafts} setDrafts={setMigrationDrafts} onAttach={attachWorkspace} onRefresh={catalog?.refreshUnmanaged} onPrepareMigration={prepareMigration} preparingDisabled={!!owner}
           sampleRepoSearch={catalog ? undefined : query => searchSampleRepositories(query).map(repo => ({ ...repo, githubUrl: `https://github.com/${repo.repo}`, primaryLanguage: repo.language ?? '' }))} />)}
       </main>
       <div ref={assistantDock} className="assistant-dock" />
@@ -700,34 +720,50 @@ function Prototype({ catalog, dockedPreview = false }: { catalog?: ReturnType<ty
         else if (!discoveryOpen) closeChat();
       }}>
         {dockedPreview ? <AssistantPrototype docked onClose={closeChat} attachmentRef={attachToDock} inputRef={chatInput} /> : <>
-        <header className="assistant-header">
-          <div className="chat-heading"><h2>Assistant</h2><p>{catalog ? 'Codex · Request-based' : 'Sample workspace'}</p></div>
-          <div className="chat-header-actions">
-            <button type="button" className="icon-button" title="New chat" aria-label="New chat" disabled={chatPending} onClick={startNewChat}><SquarePen size={17} /></button>
-            <button ref={historyButton} type="button" className="icon-button" title="Chat history" aria-label="Chat history" aria-expanded={historyOpen} aria-controls="chat-history" disabled={chatPending} onClick={() => setHistoryOpen(open => !open)}><History size={17} /></button>
-            <button type="button" className="icon-button" title="Clear chat" aria-label="Clear chat" disabled={chatPending || !(messages.length || draft || references.length)} onClick={() => clearChatDialog.current?.showModal()}><Trash2 size={16} /></button>
-            <button type="button" className="icon-button" title="Close assistant" onClick={closeChat} aria-label="Close assistant"><PanelRightClose size={17} /></button>
-          </div>
+        <div className="ap-shell ap-a ap-docked">
+        <header className="ap-dock-header"><h2>Assistant</h2><span>{catalog ? 'Codex' : 'Preview'}</span>
+          <button type="button" className="ap-icon" title="New session" aria-label="New session" onClick={startNewChat}><Plus size={17} /></button>
+          <button ref={historyButton} type="button" className="ap-icon" title="Chat history" aria-label="Chat history" aria-expanded={historyOpen} aria-controls="chat-history" onClick={() => setHistoryOpen(open => !open)}><History size={17} /></button>
+          <button type="button" className="ap-icon" title="Clear chat" aria-label="Clear chat" disabled={chatPending || imageUploadPending || !(messages.length || draft || references.length || draftImages.length)} onClick={() => clearChatDialog.current?.showModal()}><Trash2 size={16} /></button>
+          <button type="button" className="ap-icon" title="Close assistant" onClick={closeChat} aria-label="Close assistant"><X size={17} /></button>
         </header>
-        {!historyOpen && (awaitingReview.length > 0 || decidingPlan && visiblePlan(decidingPlan.id) || latestPlanResult && visiblePlan(latestPlanResult) || chatPending || latestReply) && <div className="chat-turn-bar" role="group" aria-label="Conversation shortcuts">
-          {awaitingReview.length > 0 && <button type="button" className="button chat-review-link" onClick={() => jumpToChat(`plan-${awaitingReview[0].id}`)}>Review Plan{awaitingReview.length > 1 && ` (${awaitingReview.length})`}</button>}
-          {decidingPlan && visiblePlan(decidingPlan.id) && <button type="button" className="button" onClick={() => jumpToChat(`plan-${decidingPlan.id}`)}>Plan in progress</button>}
-          {!decidingPlan && latestPlanResult && visiblePlan(latestPlanResult) && <button type="button" className="button" onClick={() => jumpToChat(`plan-${latestPlanResult}`)}>Latest Plan result</button>}
-          {(chatPending || latestReply) && <button type="button" className="button" onClick={() => jumpToChat(chatPending ? 'chat-current-turn' : 'chat-latest-reply')}>{chatPending ? 'Current activity' : 'Latest reply'}</button>}
+        <div className="ap-workspace"><div className="ap-conversation">
+        <section className="ap-sessions" aria-label="Sessions"><div className="ap-session-list">
+          {chatHistory.chats.map(entry => <button key={entry.id} type="button" className="ap-session" aria-current={entry === chat ? 'true' : undefined}
+            onClick={() => showChat({ ...chatHistory, activeId: entry.id })}>
+            <span className="ap-session-title" title={chatTitle(entry)}>{chatTitle(entry)}</span>
+            <span className={`ap-status ${entry.pending ? 'live' : ''}`}><i />{entry.pending ? 'In progress' : ''}</span>
+          </button>)}
+        </div></section>
+        <div className="ap-conversation-main">
+        {!historyOpen && <div className="ap-context ap-dock-status chat-turn-bar" role="group" aria-label="Conversation shortcuts">
+          <span className={`ap-status ${approval || awaitingReview.length ? 'wait' : chatPending ? 'live' : ''}`} role="status"><i />
+            {codex.error ? 'Disconnected' : catalog && !codex.status ? 'Checking…' : catalog && !codex.status?.available ? 'Unavailable' : approval || awaitingReview.length ? 'Approval needed' : chatPending ? 'Investigating' : owner ? 'Busy in another session' : 'Ready'}
+          </span>
+          {codex.error ? <button className="ap-button ap-quiet ap-review-jump" onClick={codex.reconnect}>Reconnect</button>
+            : approval ? <button className="ap-button ap-quiet ap-review-jump" onClick={() => jumpToChat('chat-approval')}>Review change <ArrowRight size={14} /></button>
+            : awaitingReview.length ? <button className="ap-button ap-quiet ap-review-jump" onClick={() => jumpToChat(`plan-${awaitingReview[0].id}`)}>Review change <ArrowRight size={14} /></button>
+            : decidingPlan && visiblePlan(decidingPlan.id) ? <button className="ap-button ap-quiet ap-review-jump" onClick={() => jumpToChat(`plan-${decidingPlan.id}`)}>Plan in progress</button>
+            : chatPending || latestReply ? <button className="ap-button ap-quiet ap-review-jump" onClick={() => jumpToChat(chatPending ? 'chat-current-turn' : 'chat-latest-reply')}>{chatPending ? 'Current activity' : 'Latest reply'} <ArrowRight size={14} /></button>
+            : <span className="ap-current">{catalog ? options.mode === 'read' ? 'Read only' : 'Ask before changes' : 'Sample workspace'}</span>}
+          {!decidingPlan && !chatPending && !awaitingReview.length && latestPlanResult && visiblePlan(latestPlanResult) && <button className="ap-button ap-quiet" onClick={() => jumpToChat(`plan-${latestPlanResult}`)}>Latest Plan result</button>}
         </div>}
+        {codex.error && <p className="chat-history-warning" role="alert">{codex.error}</p>}
+        {codex.status?.reason && <p className="chat-history-warning" role="status">{codex.status.reason}</p>}
         {historyIssue && <p className="chat-history-warning" role="status">{historyIssue}</p>}
         <section id="chat-history" className="chat-history" aria-labelledby="chat-history-title" hidden={!historyOpen}>
-          <header><h3 id="chat-history-title">Chat history</h3><p>{catalog ? "Saved in this browser · Not running sessions" : "Sample workspace only"}</p></header>
-          {chatHistory.chats.some(entry => entry.messages.length || entry.draft.trim()) ? <ul>{chatHistory.chats.filter(entry => entry.messages.length || entry.draft.trim()).map(entry => <li key={entry.id}>
+          <header><h3 id="chat-history-title">Chat history</h3><p>{catalog ? "Saved in this browser" : "Sample workspace only"}</p></header>
+          {retained.length > 0 ? <ul>{retained.map(entry => <li key={entry.id}>
             <button type="button" aria-current={entry.id === chat.id ? "true" : undefined} onClick={() => {
-              if (!chatRequest.current) showChat({ ...chatHistory, activeId: entry.id });
+              showChat({ ...chatHistory, activeId: entry.id });
             }}><MessageSquare size={15} aria-hidden="true" /><span title={chatTitle(entry)}>{chatTitle(entry)}</span>{entry.id === chat.id && <small>Current</small>}</button>
           </li>)}</ul> : <p className="chat-history-empty">No conversations yet. Send a message to start one.</p>}
         </section>
-        <div key={chat.id} ref={chatLog} className="chat-messages" role="log" aria-label="Conversation" hidden={historyOpen} onScroll={event => {
+        <div key={chat.id} ref={chatLog} className="chat-messages ap-scroll ap-transcript" role="log" aria-label="Conversation" hidden={historyOpen} onScroll={event => {
           const log = event.currentTarget;
           if (!historyOpen) followChat.current = log.scrollHeight - log.scrollTop - log.clientHeight < 48;
         }}>
+          <div className="ap-thread">
           {!messages.length && !pendingPrompt && <div className="chat-intro">
             <h3>{context ? context.name : "What would you like to manage?"}</h3>
             <p>{context?.description || "Ask about a repository, check your local tools, or prepare a Plan to review."}</p>
@@ -736,41 +772,56 @@ function Prototype({ catalog, dockedPreview = false }: { catalog?: ReturnType<ty
               : [["Review installed tools", "Review the tools I have installed"], ["Plan a migration", "Help me plan a migration for 9router"]]
             ).map(([label, prompt]) => <button key={label} className="chat-suggestion" onClick={() => { setDraft(prompt); focusComposer(); }}><span>{label}</span><ArrowRight size={14} /></button>)}</div>
           </div>}
-          {(pendingPrompt ? [...messages, pendingPrompt] : messages).map((message, index) => <article key={index} id={message === latestReply ? "chat-latest-reply" : undefined} tabIndex={message === latestReply ? -1 : undefined} className={`chat-message ${message.role}`} aria-label={message.role === "user" ? "You" : message.installResult ? 'DotCode' : "Assistant"}>
+          {(pendingPrompt ? [...messages, pendingPrompt] : messages).map((message, index) => <article key={index} id={message === latestReply ? "chat-latest-reply" : undefined} tabIndex={message === latestReply ? -1 : undefined} className={`ap-message chat-message ${message.role}${message.role === "user" && !message.automatic ? " ap-user" : ""}`} aria-label={message.role === "user" ? "You" : message.installResult ? 'DotCode' : "Assistant"}>
             {message.installResult ? <div className="chat-prose">
               <strong>Install result</strong>
               <p>{message.text.split('\n\n')[0]}</p>
               {message.installResult.launchers.map(path => <p key={path}>Launcher: <code>{path}</code></p>)}
               {message.text.split('\n\n').slice(1).map(paragraph => <p key={paragraph}>{paragraph}</p>)}
-            </div> : message.role === "user" ? <>
+            </div> : message.automatic ? <p className="chat-automatic">{message.text.split("\n")[0]}</p> : message.role === "user" ? <>
               {!!message.references?.length && <ul className="chat-message-references" aria-label="Message attachments">{message.references.map(({ kind, label }, index) => {
                 const repository = kind === "repository" || kind === "install";
                 const Icon = repository ? Github : kind === "service" ? Server : kind === "model" ? Cpu : HardDrive;
                 return <li key={index}><Icon size={17} aria-hidden="true" /><span><small>{kind === "install" ? "Install context" : kind === "repository" ? "GitHub repository" : attachmentKinds[kind]}</small><strong>{label}</strong></span></li>;
               })}</ul>}
-              <p>{message.text}</p>
+              {!!message.images?.length && <ul className="chat-images" aria-label="Sent images">{message.images.map((image, index) => <li key={index}>
+                {'url' in image ? <img src={image.url} alt={image.name} title={image.name} /> : <span><Paperclip size={14} aria-hidden="true" />{image.name}</span>}
+              </li>)}</ul>}
+              {message.text && <p>{message.text}</p>}
             </> : <>
-              <div className="chat-message-meta" aria-hidden="true"><MessageSquare size={14} />Assistant</div>
-              {message.interrupted ? <p className="chat-error" role="status">{message.text}</p> : <ChatReply text={message.text} />}
+              <div className="ap-message-meta" aria-hidden="true"><MessageSquare size={14} />Assistant</div>
+              <ChatPlan plan={message.plan ?? []} />
               <ChatActivity steps={message.steps ?? []} />
+              {message.interrupted ? <p className="chat-error" role="status">{message.text}</p> : <ChatReply text={message.text} />}
               {message.planIds?.map(reviewPlan)}
               {!!message.choices?.length && message.choiceGeneration === scope.choiceGeneration && !pendingPrompt && index === messages.length - 1 && <div className="chat-choices" role="group" aria-label="Suggested answers">
-                {message.choices.map(choice => <button key={choice.label} className="chat-choice" disabled={chatPending} onClick={() => answerChoice(choice)}><strong>{choice.label}</strong>{choice.description && <span>{choice.description}</span>}</button>)}
+                {message.choices.map(choice => <button key={choice.label} className="chat-choice" disabled={chatPending} onClick={() => answerChoice(choice, message)}><strong>{choice.label}</strong>{choice.description && <span>{choice.description}</span>}</button>)}
                 <small>Or type your own answer. Choosing does not approve a Plan.</small>
               </div>}
               {!message.interrupted && <CopyText text={message.text} label="Copy response" />}
             </>}
           </article>)}
           {otherPlanIds.length > 0 && <div className="chat-message assistant" aria-label="Other Plans">{otherPlanIds.map(reviewPlan)}</div>}
-          {chatPending && <div id="chat-current-turn" className="chat-message assistant" tabIndex={-1}>
-            <div className="chat-message-meta" aria-hidden="true"><MessageSquare size={14} />Assistant</div>
-            <ChatActivity steps={steps} status={chatStatus} />
+          {chatPending && <div id="chat-current-turn" className="ap-message chat-message assistant" tabIndex={-1}>
+            <div className="ap-message-meta" aria-hidden="true"><MessageSquare size={14} />Assistant</div>
+            <ChatPlan plan={codex.current?.plan ?? []} live={!codex.error} />
+            <ChatActivity steps={steps ?? []} status={chatStatus} paused={approval ? "Waiting for approval" : codex.error ? "Disconnected" : undefined} />
+            {approval && <ApprovalCard approval={approval} decide={decision => void codex.decide(decision)} busy={!codex.canStop} />}
           </div>}
-        </div>
-        {!historyOpen && <>
+        </div></div>
+        {!historyOpen && <div className="ap-compose-wrap">
         {installCardId && !context && catalog?.catalogLoaded && <div className="chat-context"><div><span>Install Card is no longer in the Library.</span><button type="button" className="icon-button" aria-label="Remove repository context" disabled={chatPending} onClick={() => { setContextRepo(null); setInstallCardId(null); focusComposer(); }}><X size={13} /></button></div></div>}
         {context && <div className="chat-context"><div><Github size={14} /><strong>{context.name}</strong><button className="icon-button" aria-label="Remove repository context" disabled={chatPending} onClick={() => { setContextRepo(null); setInstallCardId(null); focusComposer(); }}><X size={13} /></button></div><span>{context.repo}</span><div className="context-actions">{!catalog && !context.referenceBadge && context.state !== "unmanaged" && (context.state === "available" ? ["install"] as const : [context.state === "enabled" ? "disable" : "enable"] as const).map(action => <button key={action} className="button" disabled={context.backend === "—"} onClick={() => { const result = act(context, action); setMessages(previous => [...previous, { role: "assistant", text: `${result} Simulated action; your machine is unchanged.` }]); }}>{actionLabels[action]} {context.name}</button>)}<span className={`status ${context.state}`}><span className="status-dot" />{context.referenceBadge ? "Not installable" : stateLabels[context.state]}</span></div></div>}
-        <form className="chat-composer" onSubmit={submitChat}>
+        <form className="chat-composer ap-composer" onSubmit={submitChat}
+          onPaste={event => {
+            if (!canAttachImages) return;
+            const files = Array.from(event.clipboardData.files).filter(file => file.type.startsWith('image/'));
+            if (!files.length) return;
+            if (!event.clipboardData.getData('text/plain')) event.preventDefault();
+            void addImages(files);
+          }}
+          onDragOver={event => { if (event.dataTransfer.types.includes('Files')) { event.preventDefault(); event.dataTransfer.dropEffect = canAttachImages ? 'copy' : 'none'; } }}
+          onDrop={event => { if (event.dataTransfer.files.length) { event.preventDefault(); void addImages(Array.from(event.dataTransfer.files)); } }}>
         {attachments.length > 0 && context && catalog && <p id="attachment-scope" className="chat-scope-note">Remove Install context to ask about attached repositories.</p>}
         {attachments.length > 0 && <ul className="chat-context chat-attachments" aria-label="Attached repositories" aria-describedby={context && catalog ? "attachment-scope" : undefined}>{attachments.map(url => <li key={url}>
           <Github size={13} aria-hidden="true" /><span>{repoLabel(url)}</span><button type="button" className="icon-button" aria-label={`Remove ${repoLabel(url)} from chat`} onClick={() => {
@@ -781,14 +832,33 @@ function Prototype({ catalog, dockedPreview = false }: { catalog?: ReturnType<ty
         {!installCardId && workspaceAttachments.length > 0 && <ul className="chat-context chat-attachments workspace-attachments" aria-label="Attached workspace items">{workspaceAttachments.map(item => <li key={attachmentKey(item)} title={item.id}>
           <span><small>{attachmentKinds[item.kind]}</small>{item.label}</span><button type="button" className="icon-button" disabled={chatPending} aria-label={`Remove ${item.label} (${attachmentKinds[item.kind]}) from chat`} onClick={() => { setScope(previous => updateChatScope(previous, { workspace: previous.workspace?.filter(entry => attachmentKey(entry) !== attachmentKey(item)) })); focusComposer(); }}><X size={13} aria-hidden="true" /></button>
         </li>)}</ul>}
+          {draftImages.length > 0 && <ul className="chat-images" aria-label="Attached images">{draftImages.map((image, index) => <li key={index}>
+            <img src={image.url} alt={image.name} title={image.name} />
+            <button type="button" className="ap-icon" aria-label={`Remove ${image.name}`} onClick={() => {
+              updateChat(current => ({ draftImages: current.draftImages?.filter(entry => entry !== image) }));
+              focusComposer();
+            }}><X size={14} aria-hidden="true" /></button>
+          </li>)}</ul>}
+          {imageUploadError && <p className="chat-image-error" role="alert">{imageUploadError}</p>}
+          {catalog && <input ref={imagePicker} type="file" accept={imageTypes.join(',')} multiple hidden aria-label="Choose images" onChange={event => {
+            void addImages(Array.from(event.currentTarget.files ?? []));
+            event.currentTarget.value = '';
+          }} />}
           <label className="sr-only" htmlFor="chat-input">Message assistant</label>
-          <textarea ref={chatInput} id="chat-input" value={draft} onChange={event => setDraft(event.target.value)} placeholder="Ask a question or add context…" rows={1} maxLength={4000} readOnly={chatPending} onKeyDown={event => { if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); event.currentTarget.form?.requestSubmit(); } }} />
-          <div><span>{catalog ? "Attachments are sent with your message" : "Sample workspace · no AI connected"}</span>
-            {chatPending ? <button className="send-button" type="button" aria-label="Stop response" onClick={() => { chatRequest.current?.abort(); focusComposer(); }}><Square size={14} fill="currentColor" /></button>
-              : <button className="send-button" type="submit" disabled={!draft.trim()} aria-label="Send message"><ArrowUp size={17} /></button>}
+          <textarea ref={chatInput} id="chat-input" value={draft} onChange={event => setDraft(event.target.value)} placeholder="Add context or ask a follow-up…" rows={1} maxLength={4000} readOnly={chatPending} onKeyDown={event => { if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); event.currentTarget.form?.requestSubmit(); } }} />
+          <div className="ap-compose-actions">
+            {catalog && <button type="button" className="ap-icon ap-mode" title="Attach images" aria-label="Attach images" disabled={!canAttachImages} onClick={() => imagePicker.current?.click()}><Paperclip size={16} aria-hidden="true" /></button>}
+            {catalog ? <><ModeToggle options={options} change={options => updateChat(() => ({ options }))} locked={chatPending} />
+              <FolderPicker key={chat.id} options={options} change={options => updateChat(() => ({ options }))} locked={chatPending} /></>
+              : <span className="ap-drop-hint"><Paperclip size={15} />Drop to attach</span>}
+            <span className="ap-compose-spacer" />
+            {catalog && <ModelPicker key={chat.id} options={options} change={options => updateChat(() => ({ options }))} locked={chatPending} />}
+            {chatPending ? <button className="ap-button ap-send ap-stop" disabled={!codex.canStop} type="button" aria-label="Stop response" onClick={() => { void codex.stop(); focusComposer(); }}><Square size={14} fill="currentColor" /></button>
+              : <button className="ap-button ap-send" type="submit" disabled={(!draft.trim() && !draftImages.length) || codex.blocked || imageUploadPending} aria-label="Send message"><ArrowUp size={17} /></button>}
           </div>
         </form>
-        </>}
+        </div>}
+        </div></div></div></div>
         <WorkspaceDialog title="Clear chat?" dialogRef={clearChatDialog}>
           <form className="workspace-form" onSubmit={event => { event.preventDefault(); clearChat(); }}>
             <p>This permanently removes this conversation from this browser. Other chats and Plans stay unchanged.</p>

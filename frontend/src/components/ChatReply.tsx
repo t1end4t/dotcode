@@ -1,5 +1,5 @@
-import React, { useState } from "react";
-import { Check, Circle, CircleX, Copy, LoaderCircle } from "lucide-react";
+import React, { useState, type ReactNode } from "react";
+import { Check, ChevronDown, Circle, CircleAlert, CircleX, Copy, FileText, LoaderCircle, Terminal, Wrench } from "lucide-react";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 
@@ -9,18 +9,65 @@ const labels = {
   list_unmanaged: "Check unmanaged installations", existing_service_status: "Check existing user service",
   plan: "Prepare a Plan for review", plan_status: "Check Plan status",
 };
-export type Activity = { id: number; tool: keyof typeof labels; state: "running" | "done" | "failed" };
+export type Activity = { id: number; tool?: keyof typeof labels; kind?: "command" | "file"; title?: string;
+  state: "running" | "done" | "failed" | "declined"; output?: string; diff?: string };
+export type PlanStep = { step: string; status: "pending" | "inProgress" | "completed" };
 
-export function ChatActivity({ steps, status }: { steps: Activity[]; status?: string }) {
-  if (!steps.length) return status ? <p className="chat-progress" role="status"><LoaderCircle size={14} aria-hidden="true" />{status}</p> : null;
-  const working = status && !steps.some(step => step.state === "running");
+const fileName = (paths = "") => paths.split(", ").map(file => file.split("/").at(-1)).join(", ");
+const stepLabel = (step: Activity) => step.tool ? labels[step.tool] ?? "Tool action"
+  : step.kind === "file" ? `Edit ${fileName(step.title)}` : step.kind === "command" ? step.title || "Run command" : "Tool action";
+const stateLabel = { running: "Running", done: "Done", failed: "Failed", declined: "Declined" };
+
+// Unified diff with added and removed lines marked; file headers stay plain.
+export function Diff({ text }: { text: string }) {
+  return <pre className="chat-diff" tabIndex={0} aria-label="Changes">{text.split("\n").map((line, index) =>
+    <span key={index} data-line={/^\+(?!\+\+)/.test(line) ? "add" : /^-(?!--)/.test(line) ? "remove" : undefined}>{line}{"\n"}</span>)}</pre>;
+}
+
+export function ChatPlan({ plan, live = false }: { plan: PlanStep[]; live?: boolean }) {
+  if (!plan.length) return null;
+  return <ol className="chat-plan-steps" aria-label="Codex plan">{plan.map((entry, index) => <li key={index} data-status={entry.status}>
+    {entry.status === "completed" ? <Check size={14} aria-hidden="true" /> : <Circle size={14} aria-hidden="true" />}
+    <span className={live && entry.status === "inProgress" ? "chat-shimmer" : undefined}>{entry.step}</span></li>)}</ol>;
+}
+
+// Conversation A uses the same disclosure in its prototype and live transcript.
+export function StepGroup({ count, failed, children, expanded = false }: {
+  count: number; failed: number; children: ReactNode; expanded?: boolean;
+}) {
+  return <details className="ap-steps" open={expanded || undefined}>
+    <summary><Wrench size={14} aria-hidden="true" />
+      <span>{count} {count === 1 ? "step" : "steps"}{failed > 0 && <small> · {failed} failed</small>}</span>
+      <ChevronDown className="ap-chevron" size={14} aria-hidden="true" />
+    </summary>
+    <div className="ap-step-list">{children}</div>
+  </details>;
+}
+
+export function ChatActivity({ steps, status, paused }: { steps: Activity[]; status?: string; paused?: string }) {
+  const live = !!status && paused !== "Disconnected";
+  const progress = live && <p className="chat-progress" role="status"><LoaderCircle size={15} className="chat-spinner" aria-hidden="true" /><span className="chat-shimmer">{paused ?? status}</span></p>;
+  if (!steps.length) return progress || null;
   return <div className="chat-activity">
-    <ul aria-label="Tool activity">{steps.map(step => <li key={step.id} data-state={step.state}>
-      {step.state === "running" ? <Circle size={14} aria-hidden="true" /> : step.state === "done" ? <Check size={14} aria-hidden="true" /> : <CircleX size={14} aria-hidden="true" />}
-      <span role={step.state === "running" && status ? "status" : undefined}>{labels[step.tool] ?? "Tool action"}{step.state === "running" && status ? "…" : ""}</span>
-      <small>{step.state === "running" ? status ? "Running" : "Interrupted" : step.state === "done" ? "Done" : "Failed"}</small>
-    </li>)}</ul>
-    {working && <p className="chat-progress" role="status"><LoaderCircle size={14} aria-hidden="true" />{status}</p>}
+    <StepGroup count={steps.length} failed={steps.filter(step => step.state === "failed").length}
+      expanded={live}>
+      {steps.map(step => {
+        const { state, kind, title, diff, output } = step;
+        const Icon = state === "failed" ? CircleAlert : state === "declined" ? CircleX : state === "running" ? Circle
+          : kind === "command" ? Terminal : kind === "file" ? FileText : Check;
+        const label = state === "running" ? paused ?? (status ? "Running" : "Interrupted") : stateLabel[state];
+        const detail = kind === "command" && title || diff || output;
+        const active = live && state === "running";
+        const row = <><Icon size={15} aria-hidden="true" /><span className={active ? "chat-shimmer" : undefined}>{stepLabel(step)}{active && !paused ? "…" : ""}</span><small>{label}</small>
+          {detail && <ChevronDown className="ap-chevron" size={15} aria-hidden="true" />}</>;
+        const className = `ap-step ${state}`;
+        return detail ? <details key={step.id} className={className}><summary>{row}</summary>
+          {kind === "command" && title && <pre className="ap-step-command" tabIndex={0}>{title}</pre>}
+          {diff && <Diff text={diff} />}{output && <pre className="ap-step-output" tabIndex={0}>{output}</pre>}
+        </details> : <div key={step.id} className={className}><div className="ap-step-row">{row}</div></div>;
+      })}
+    </StepGroup>
+    {progress}
   </div>;
 }
 

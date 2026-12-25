@@ -338,6 +338,34 @@ test('an AppImage release that drops a companion CLI removes its command until r
   await assert.rejects(readlink(command), { code: 'ENOENT' });
 });
 
+test('Check updates reports a public release tag without planning an unverified AppImage', async t => {
+  const { options, downloads } = await fixture(t);
+  const fetchRemote = options.fetchRemote;
+  let updating = false;
+  let attempts = 0;
+  const installer = createInstaller({ ...options, getGithubToken: async () => 'fixture-token', fetchRemote: async (url, options) => {
+    if (updating && url === `https://api.github.com/repos${new URL(githubUrl).pathname}/releases/latest`) {
+      attempts++;
+      return new Response(null, { status: 504 });
+    }
+    if (updating && url === `${githubUrl}/releases/latest`) {
+      assert.equal(options.redirect, 'manual');
+      assert.equal(options.headers.authorization, undefined);
+      return Response.redirect(`${githubUrl}/releases/tag/v2.0.0`);
+    }
+    return fetchRemote(url, options);
+  } });
+  const { candidates: [{ recipe }] } = await installer.detect({ githubUrl });
+  await installer.execute((await installer.plan({ action: 'install', githubUrl, recipe })).id);
+  const [original] = (await installer.snapshot()).receipts;
+  const before = downloads.length;
+  updating = true;
+  await assert.rejects(installer.plan({ action: 'update', componentId: original.id }), /GitHub lists v2\.0\.0.*could not verify/i);
+  assert.equal(attempts, 2);
+  assert.equal(downloads.length, before);
+  assert.equal((await installer.snapshot()).receipts[0].version, original.version);
+});
+
 test('AppImage updates verify before switching, retain one rollback, and carry its Pin', async t => {
   const { installer, options, publish, downloads, builds } = await fixture(t, null);
   const { candidates: [{ recipe }] } = await installer.detect({ githubUrl });

@@ -20,14 +20,21 @@ test('assistant replies render Markdown and code without executing HTML or loadi
   assert.doesNotMatch(html, /<img|onerror|javascript:|example\.test\/pixel/);
 });
 
-test('Assistant activity names the failed attempt and the next action before opening details', () => {
+test('Assistant activity names the failed attempt and the next action with a visible loader', () => {
   const html = renderToStaticMarkup(<ChatActivity status="Working on your request…" steps={[
     { id: 1, tool: 'service_status', state: 'failed' },
     { id: 2, tool: 'existing_service_status', state: 'running' },
   ]} />);
-  assert.match(html, /Check service status.*Failed.*Check existing user service….*Running/);
-  assert.equal(html.match(/Check service status/g)?.length, 1);
-  assert.doesNotMatch(html, /<details/);
+  assert.match(html, /<details class="ap-steps" open=""><summary>.*2 steps.*1 failed/);
+  assert.match(html, /chat-spinner.*Working on your request…/);
+  assert.match(html, /Check service status.*Failed.*Check existing user service.*Running/);
+  const paused = renderToStaticMarkup(<ChatActivity status="Working…" paused="Waiting for approval" steps={[
+    { id: 1, kind: 'file', title: '/fixture/notes.txt', diff: '+new line', state: 'running' },
+  ]} />);
+  assert.match(paused, /<details class="ap-step running"><summary>.*Edit notes.txt.*Waiting for approval.*<\/summary>.*\+new line/);
+  assert.match(paused, /chat-spinner.*<span class="chat-shimmer">Waiting for approval<\/span>/);
+  const finished = renderToStaticMarkup(<ChatActivity steps={[{ id: 1, tool: "service_status", state: "done" }]} />);
+  assert.doesNotMatch(finished, /chat-spinner|chat-shimmer| open=/);
 });
 
 test('Assistant folds diff evidence without hiding the reply', () => {

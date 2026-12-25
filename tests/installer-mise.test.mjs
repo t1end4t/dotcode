@@ -47,6 +47,7 @@ async function fixture(t, type = 'npm', { publish = (_url, data) => Response.jso
     if (args[1] === 'latest') {
       assert.deepEqual(args, ['--no-config', 'latest', `${backendType}:${packageName}`]);
       assert.equal(options.env.GITHUB_TOKEN, undefined);
+      assert.equal(options.env.PATH.split(':')[0], path.join(toolchain, 'bin'));
       return { stdout: publishedVersion + '\n' };
     }
     const pinned = backendType === 'github' ? `[platforms_linux_${process.arch}_url=${githubUrl}/releases/download/${installedVersion}/${publishedAsset},version_prefix=""]` : '';
