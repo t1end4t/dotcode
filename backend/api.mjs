@@ -179,6 +179,8 @@ export function attachApi(app, {
   fetchRelease = globalThis.fetch,
   installerOptions = {},
   launchAppServer = /** @type {Awaited<ReturnType<typeof import('./codex-native.mjs').nativeCodex>>} */ (undefined),
+  // Test harness injection only; server startup never configures this mock route.
+  claudeFixture = undefined,
   sessionUnavailable = 'No verified Codex app-server launcher is configured.',
 } = {}) {
   directory = path.resolve(directory);
@@ -475,16 +477,21 @@ export function attachApi(app, {
   });
   const publicSession = ({ id, state, goal, cwd, activity, plan, approval, settings, reply, error, choices, plans, turnId }) =>
     ({ id, state, goal, cwd, activity: activity.filter(Boolean), plan, approval, settings, reply, error, choices, plans, turnId });
-  app.get(sessionApi, localUi, (_req, res) => res.json({ available: Boolean(launchAppServer),
+  app.get(sessionApi, localUi, (_req, res) => res.json({ available: Boolean(launchAppServer || claudeFixture),
+    ...(claudeFixture && { claudeFixture: claudeFixture.profile }),
     ...(launchAppServer?.profile && { profile: launchAppServer.profile }),
-    ...(!launchAppServer && { reason: sessionUnavailable }),
+    ...(!launchAppServer && !claudeFixture && { reason: sessionUnavailable }),
     session: diagnostic ? publicSession(diagnostic) : null }));
   app.post(sessionApi, localUi, express.json({ limit: Math.ceil(maxTurnImageBytes / 3) * 4 + 128 * 1024 }), async (req, res) => {
-    if (!launchAppServer) return res.status(503).json({ error: sessionUnavailable });
+    const agent = req.body?.agent;
+    if (agent !== undefined && agent !== 'Claude Code') return res.status(400).json({ error: 'Unknown Session agent.' });
+    const claude = agent === 'Claude Code' ? claudeFixture : undefined;
+    if (agent && !claude) return res.status(503).json({ error: 'No verified Claude Code profile is configured.' });
+    if (!agent && !launchAppServer) return res.status(503).json({ error: sessionUnavailable });
     if (!localOrigin(req)) return res.status(403).json({ error: 'The Assistant requires a loopback connection.' });
     const { message, mode, model, effort, turnId, cwd, githubUrls = [], history = [], workspace = [], installCardId, images = [] } = req.body ?? {};
     // Plain diagnostic requests still have no workspace access. Only the dock opts into tools.
-    const allowed = mode === undefined ? ['message'] : ['message', 'mode', 'model', 'effort', 'turnId', 'cwd', 'githubUrls', 'history', 'workspace', 'installCardId', 'images'];
+    const allowed = claude ? ['message', 'agent'] : mode === undefined ? ['message'] : ['message', 'mode', 'model', 'effort', 'turnId', 'cwd', 'githubUrls', 'history', 'workspace', 'installCardId', 'images'];
     if (![undefined, 'read', 'ask'].includes(mode) || Object.keys(req.body ?? {}).some(key => !allowed.includes(key)) ||
         (model !== undefined && !modelId(model)) || (effort !== undefined && !effortId(effort)) || (turnId !== undefined && (typeof turnId !== 'string' || !/^[\w-]{1,100}$/.test(turnId)))) {
       return res.status(400).json({ error: 'Invalid Session settings.' });
@@ -532,7 +539,7 @@ export function attachApi(app, {
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(mode ? 30 * 60_000 : 120000)]);
     const names = mode === 'ask' ? [...readTools, 'plan', 'plan_status'] : mode === 'read' ? readTools : [];
     const scope = { token: newBearer(), tools: names, detectedCards: new Map(), planIds: new Set(), signal };
-    const run = diagnostic = { id: randomUUID(), turnId, controller, scope, state: 'Investigating', goal, cwd: folder, activity: [], plan: [], settings: { agent: 'Codex', model: null, effort: null } };
+    const run = diagnostic = { id: randomUUID(), turnId, controller, scope: claude ? undefined : scope, state: 'Investigating', goal, cwd: folder, activity: [], plan: [], settings: claude?.profile ?? { agent: 'Codex', model: null, effort: null } };
     const revoke = () => { run.scope = undefined; };
     const listener = addAbortListener(signal, revoke);
     run.work = (async () => {
@@ -583,12 +590,15 @@ export function attachApi(app, {
           const abort = addAbortListener(signal, () => settle('decline'));
           run.decide = settle;
         });
-        const { reply, choices } = await answerChat({ message: goal, images, context, model, effort, token: scope.token, tools: names,
-          cwd: folder, approvalPolicy: mode === 'ask' ? 'on-request' : 'never', onApproval,
-          onPlan: plan => { if (!signal.aborted) run.plan = plan; },
-          operations: operationsForTurn, signal, launchAppServer,
-          onSettings: settings => { if (!signal.aborted) run.settings = settings; },
-          onActivity: step => { if (!signal.aborted && step.id < 100) run.activity[step.id] = step; } });
+        const onActivity = step => { if (!signal.aborted && step.id < 100) run.activity[step.id] = step; };
+        const { reply, choices } = claude
+          ? await claude.diagnose({ message: goal, signal, onActivity })
+          : await answerChat({ message: goal, images, context, model, effort, token: scope.token, tools: names,
+            cwd: folder, approvalPolicy: mode === 'ask' ? 'on-request' : 'never', onApproval,
+            onPlan: plan => { if (!signal.aborted) run.plan = plan; },
+            operations: operationsForTurn, signal, launchAppServer,
+            onSettings: settings => { if (!signal.aborted) run.settings = settings; },
+            onActivity });
         signal.throwIfAborted();
         run.reply = reply.slice(0, 16000);
         run.choices = choices;
@@ -597,7 +607,7 @@ export function attachApi(app, {
       } catch (error) {
         if (controller.signal.aborted) return;
         run.state = 'Unresolved';
-        run.error = signal.aborted ? 'The turn timed out.' : error instanceof InstallerError ? error.message : 'Codex could not complete this turn. Check the model and provider settings.';
+        run.error = signal.aborted ? 'The turn timed out.' : error instanceof InstallerError ? error.message : `${agent ?? 'Codex'} could not complete this turn. Check the model and provider settings.`;
       } finally {
         if (scope.planIds.size) run.plans = installer.listPlans().filter(plan => scope.planIds.has(plan.id));
         revoke();

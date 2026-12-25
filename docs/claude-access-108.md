@@ -68,3 +68,9 @@ The mock returned one `Write`, then a completion. Every turn below reported succ
 | Full access | Blocked for unrestricted native host access with no independent disclosure boundary. No constrained end-to-end implementation verified. | `bypassPermissions` worked for a fixture write. Unverified as a product profile; requires explicit opt-in and visibility into what DotCode cannot observe or govern. Installer invariants are separate. |
 
 Safe fallback: filtered scoped diagnostics with changes performed explicitly by the human, or brokered changes only after the real approval boundary is independently verified. Use isolated homes, explicit tool/settings allowlists, restricted host mounts and network routes, and a separate user approval surface. Keep raw runtime history out of DotCode's history by default. Stop or explain when guarantees can't be met. Step 2 can revisit which policies belong in the UI; this probe does not change #97.
+
+## Isolated Session integration — #115
+
+With project dependencies installed, run `direnv exec . sh tests/check-claude-session.sh` from the repo root. This reuses the pinned SDK and mock provider in a private network namespace, with no Codex launcher or real credentials. The existing local Session API exposes the fixture profile, starts work independently of its HTTP response, reconnects through GET without replay, and aborts the SDK/provider request on Stop. The test checks that the broker returns the port-conflict marker without transmitting the adjacent secret or project instructions.
+
+This fixture is not registered by production startup. It does not certify a production access mode, billing route, native configuration, repair, browser flow, or restart recovery.

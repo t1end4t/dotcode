@@ -183,6 +183,8 @@ test('diagnostic Sessions fail closed without a host-supplied launcher', async t
   assert.equal((await post({ message: 'Never fall back' })).status, 404);
   assert.equal((await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ message: 'Do not send' }) })).status, 503);
+  assert.equal((await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ message: 'Do not send', agent: 'Claude Code' }) })).status, 503);
 });
 
 test('installed Codex respects its configured loopback provider without DotCode authentication', {

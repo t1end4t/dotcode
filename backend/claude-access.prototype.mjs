@@ -37,6 +37,7 @@ const server = createServer(async (req, res) => {
     res.writeHead(404).end();
     return;
   }
+  if (run.fixture) assert.equal(req.headers['x-api-key'], 'fixture-provider-only');
   const body = Buffer.concat(chunks).toString();
   for (const marker of markers) if (body.includes(marker)) run.seen.add(marker);
   const { tools = [], messages: inputMessages = [] } = JSON.parse(body);
@@ -47,7 +48,7 @@ const server = createServer(async (req, res) => {
   else run.requests++;
   const call = child ? (run.childToolSets.length === 1 ? { name: 'Read', input: { file_path: `${cwd}/sample` } } : undefined)
     : run.calls[run.requests - 1];
-  await call?.before?.();
+  await call?.before?.(res);
   const id = ++messages;
   const block = call ? { type: 'tool_use', id: `toolu_fixture_${id}`, name: call.name, input: {} } : ok('');
   const delta = call ? { type: 'input_json_delta', partial_json: JSON.stringify(call.input) }
@@ -106,6 +107,15 @@ function fixture(path, contents) {
 
 try {
   mkdirSync(home);
+  if (process.argv.includes('--session')) {
+    await import('./claude-session.fixture.mjs').then(({ checkSession }) => checkSession({
+      query, createSdkMcpServer, tool, cwd, env, model,
+      stage(call) {
+        run = { fixture: true, calls: [call], requests: 0, seen: new Set(), advertised: new Set() };
+        return run;
+      },
+    }));
+  } else {
   for (const [name, expected, callbacks, options] of [
     ['callback-deny', false, 1, {}],
     ['callback-allow', true, 1, { canUseTool: (_, input) => ({ behavior: 'allow', updatedInput: input }) }],
@@ -242,6 +252,7 @@ try {
       if (run.init || run.requests || !(error instanceof Error)) throw error;
       console.log(JSON.stringify({ alternateStartupError: error.message }));
     }
+  }
   }
 } finally {
   server.closeAllConnections();
