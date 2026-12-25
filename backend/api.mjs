@@ -494,8 +494,8 @@ export function attachApi(app, {
     try { res.json({ models: await codexModels(folder) }); }
     catch { res.status(502).json({ error: 'Codex could not list models. Check your Codex configuration.' }); }
   });
-  const publicSession = ({ id, state, goal, cwd, activity, plan, approval, settings, reply, error, choices, plans, turnId }) =>
-    ({ id, state, goal, cwd, activity: activity.filter(Boolean), plan, approval, settings, reply, error, choices, plans, turnId });
+  const publicSession = ({ id, state, goal, cwd, activity, plan, approval, settings, reply, error, choices, plans, turnId, followUps }) =>
+    ({ id, state, goal, cwd, activity: activity.filter(Boolean), plan, approval, settings, reply, error, choices, plans, turnId, followUps });
   app.get(sessionApi, localUi, (_req, res) => res.json({ available: Boolean(launchAppServer || claudeRuntime?.profile),
     claude: claudeRuntime?.profile, claudeReason: claudeRuntime?.reason,
     ...(launchAppServer?.profile && { profile: launchAppServer.profile }),
@@ -563,7 +563,19 @@ export function attachApi(app, {
     const names = mode === 'ask' ? [...readTools, 'plan', 'plan_status'] : mode === 'read' ? readTools : [];
     const scope = { token: newBearer(), tools: names, detectedCards: new Map(), planIds: new Set(), signal };
     const claudeEffort = claude && (effort ?? (claude.profile.efforts[model].includes(claude.profile.effort) ? claude.profile.effort : undefined));
-    const run = diagnostic = { id: randomUUID(), turnId, controller, scope, state: 'Investigating', goal, cwd: folder, activity: [], plan: [], settings: claude ? { ...claude.profile, model, effort: claudeEffort } : { agent: 'Codex', model: null, effort: null } };
+    const run = diagnostic = { id: randomUUID(), turnId, controller, scope, state: 'Investigating', goal, cwd: folder, activity: [], plan: [], settings: claude ? { ...claude.profile, model, effort: claudeEffort } : { agent: 'Codex', model: null, effort: null },
+      ...(claude && { followUps: [], accepting: true }) };
+    // After each Claude reply: record it, then hand over the next queued message or close the queue.
+    const next = reply => {
+      const answered = run.followUps.findLast(entry => entry.state === 'sent');
+      // Visible while the queue continues; the final reply below is the same text.
+      if (answered) answered.reply = reply.slice(0, 16000);
+      else run.reply = reply.slice(0, 16000);
+      const following = signal.aborted ? undefined : run.followUps.find(entry => entry.state === 'queued');
+      if (!following) { run.accepting = false; return; }
+      following.state = 'sent';
+      return following.text;
+    };
     const revoke = () => { run.scope = undefined; };
     const listener = addAbortListener(signal, revoke);
     run.work = (async () => {
@@ -623,7 +635,7 @@ export function attachApi(app, {
         const onActivity = step => { if (!signal.aborted && step.id < 100) run.activity[step.id] = step; };
         const { reply, choices } = claude
           ? await claude.run({ input: JSON.stringify(context), images, model, effort: claudeEffort, mode, folder, onApproval, signal, onActivity,
-            operations: operationsForTurn })
+            operations: operationsForTurn, next })
           : await answerChat({ message: goal, images, context, model, effort, token: scope.token, tools: names,
             cwd: folder, approvalPolicy: mode === 'ask' ? 'on-request' : 'never', onApproval,
             onPlan: plan => { if (!signal.aborted) run.plan = plan; },
@@ -640,6 +652,7 @@ export function attachApi(app, {
         run.state = 'Unresolved';
         run.error = signal.aborted ? 'The turn timed out.' : error instanceof InstallerError ? error.message : `${agent ?? 'Codex'} could not complete this turn. Check the model and provider settings.`;
       } finally {
+        run.accepting = false;
         if (scope.planIds.size) run.plans = installer.listPlans().filter(plan => scope.planIds.has(plan.id));
         revoke();
         listener[Symbol.dispose]();
@@ -655,11 +668,24 @@ export function attachApi(app, {
     diagnostic.decide(decision);
     return res.json(publicSession(diagnostic));
   });
+  // ponytail: Claude only, up to 8 queued messages per goal. Codex mid-run input belongs to #114.
+  app.post(`${sessionApi}/:id/messages`, localUi, express.json({ limit: '32kb' }), (req, res) => {
+    const text = req.body?.text;
+    if (!diagnostic || diagnostic.id !== req.params.id) return res.status(404).json({ error: 'No such Session.' });
+    if (!localOrigin(req)) return res.status(403).json({ error: 'The Assistant requires a loopback connection.' });
+    if (typeof text !== 'string' || !text.trim() || text.length > 4000 || Object.keys(req.body).length !== 1) {
+      return res.status(400).json({ error: 'Enter a message of up to 4,000 characters.' });
+    }
+    if (!diagnostic.accepting || diagnostic.followUps.length >= 8) return res.status(409).json({ error: 'This goal no longer takes messages. Send it as a new message.' });
+    diagnostic.followUps.push({ text: text.trim(), state: 'queued' });
+    return res.json(publicSession(diagnostic));
+  });
   app.post(`${sessionApi}/:id/stop`, localUi, (req, res) => {
     if (!diagnostic || diagnostic.id !== req.params.id) return res.status(404).json({ error: 'No such Session.' });
     if (['Investigating', 'Approval needed'].includes(diagnostic.state)) {
       diagnostic.state = 'Stopped';
       diagnostic.scope = undefined;
+      diagnostic.accepting = false;
       diagnostic.controller.abort();
     }
     return res.json(publicSession(diagnostic));

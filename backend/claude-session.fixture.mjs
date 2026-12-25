@@ -23,7 +23,8 @@ export async function serveDemo(options) {
   attachApi(app, { directory: "/fixture/dotcode", claudeRuntime: {
     ...runtime,
     run(args) {
-      options.stage({ name: "mcp__dotcode__service_status", input: {} }, () => new Promise(resolve => setTimeout(resolve, 3000)));
+      // Long enough to try Stop or queue a follow-up while the step runs.
+      options.stage({ name: "mcp__dotcode__service_status", input: {} }, () => new Promise(resolve => setTimeout(resolve, 8000)));
       return runtime.run(args);
     },
   } });
@@ -109,9 +110,22 @@ export async function checkSession(options) {
       assert.equal(finished.reply, 'fixture complete');
       assert.ok(!observed.seen.has('FIXTURE_PROJECT_INSTRUCTIONS'));
       assert.equal(finished.activity[0].state, decision === 'accept' ? 'done' : 'declined');
+      assert.match(finished.activity[0].diff, /^\+approved fixture$/m);
       if (decision === 'accept') assert.equal(await readFile(file, 'utf8'), 'approved fixture');
       else await assert.rejects(access(file), { code: 'ENOENT' });
     }
+    // Step evidence: the agent's note, the command and its output, without the provider credential.
+    stage({ name: 'Bash', input: { command: 'echo FIXTURE_OUT; echo "$ANTHROPIC_AUTH_TOKEN"', description: 'Print the fixture marker' } });
+    const ran = await submitNative('ask');
+    assert.equal(ran.status, 202);
+    const command = await until(session => session.state !== 'Investigating');
+    assert.equal(command.approval.kind, 'command');
+    assert.equal((await post(`/${command.id}/approval`, { approvalId: command.approval.id, decision: 'accept' })).status, 200);
+    const evidence = (await until(session => session.state === 'Unresolved')).activity[0];
+    assert.equal(evidence.state, 'done');
+    assert.equal(evidence.note, 'Print the fixture marker');
+    assert.match(evidence.output, /FIXTURE_OUT\n\[redacted\]/);
+    assert.doesNotMatch(JSON.stringify((await get()).session), /fixture-provider-only/);
     const read = stage({ name: 'Read', input: { file_path: file } });
     assert.equal((await submitNative('read')).status, 202);
     const inspect = await until(session => session.state !== 'Investigating');
@@ -120,6 +134,25 @@ export async function checkSession(options) {
     assert.equal((await post(`/${inspect.id}/approval`, { approvalId: inspect.approval.id, decision: 'accept' })).status, 200);
     assert.equal((await until(session => session.state === 'Unresolved')).reply, 'fixture complete');
     assert.ok(!read.advertised.has('Bash') && !read.advertised.has('Write') && !read.advertised.has('Edit'));
+    // A message sent mid-run waits for the current reply, then continues the same Claude conversation.
+    let resume;
+    const gate = new Promise(resolve => { resume = resolve; });
+    const queued = stage({ name: 'mcp__dotcode__service_status', input: {}, before: () => gate });
+    const first = await start();
+    await until(session => session?.id === first.id && queued.requests === 1);
+    const followUp = text => post(`/${first.id}/messages`, { text });
+    assert.equal((await followUp(' ')).status, 400);
+    const accepted = await followUp('Also check FIXTURE_FOLLOW_UP.');
+    assert.equal(accepted.status, 200);
+    assert.deepEqual((await accepted.json()).followUps, [{ text: 'Also check FIXTURE_FOLLOW_UP.', state: 'queued' }]);
+    assert.ok(!queued.seen.has('FIXTURE_FOLLOW_UP'));
+    resume();
+    const answered = await until(session => session.state === 'Unresolved');
+    assert.equal(answered.reply, 'fixture complete');
+    assert.deepEqual(answered.followUps, [{ text: 'Also check FIXTURE_FOLLOW_UP.', state: 'sent', reply: 'fixture complete' }]);
+    assert.equal(queued.requests, 3);
+    assert.ok(queued.seen.has('FIXTURE_FOLLOW_UP'));
+    assert.equal((await followUp('Too late')).status, 409);
     const paused = new Promise(resolve => { release = resolve; });
     let disconnected;
     const stopped = stage({ name: 'mcp__dotcode__service_status', input: {}, before: response => {

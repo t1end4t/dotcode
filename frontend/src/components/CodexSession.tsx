@@ -8,9 +8,11 @@ const endpoint = '/api/ai/session';
 type Turn = {
   id: string; turnId?: string; state: 'Investigating' | 'Approval needed' | 'Unresolved' | 'Stopped';
   cwd?: string; plan?: PlanStep[]; approval?: Approval;
-  activity: Message['steps']; settings: { model?: string; effort?: string; provider?: string };
+  activity: Message['steps']; settings: { agent?: string; model?: string; effort?: string; provider?: string };
   reply?: string; error?: string; choices?: Message['choices']; plans?: { id: string }[];
+  followUps?: FollowUp[];
 };
+export type FollowUp = { text: string; state: 'queued' | 'sent'; reply?: string };
 type Approval = { id: string; kind: 'command' | 'file' | 'read'; once?: boolean; command?: string; cwd?: string; reason?: string; diff?: string };
 const running = (turn?: Turn | null) => turn?.state === 'Investigating' || turn?.state === 'Approval needed';
 type CodexModel = { model: string; name: string; isDefault: boolean; defaultEffort: string | null; efforts: string[] };
@@ -94,7 +96,24 @@ export function useCodexSession(enabled: boolean, pending: PendingTurn | undefin
       setError('The decision could not be confirmed. Reconnect to check the turn.');
     } finally { busy.current = false; setPosting(false); }
   };
-  return { status, current, error, reconnect, post, decide, stop: () => post({}, true),
+  // Claude queues a mid-run message for the same conversation; it is answered after the current reply.
+  const sendFollowUp = async (text: string) => {
+    if (!current || busy.current) return 'Wait for the current request to finish.';
+    busy.current = true;
+    setPosting(true);
+    try {
+      const turn: Turn = await readApiJson(await fetch(`${endpoint}/${encodeURIComponent(current.id)}/messages`, {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ text }), signal: AbortSignal.timeout(10000),
+      }));
+      setStatus(previous => previous && { ...previous, session: turn });
+      return '';
+    } catch (cause) {
+      // Not a disconnect: the goal keeps running, and the draft stays for the user to resend.
+      return cause instanceof Error ? cause.message : 'The message was not queued.';
+    } finally { busy.current = false; setPosting(false); }
+  };
+  return { status, current, error, reconnect, post, decide, sendFollowUp, stop: () => post({}, true),
+    acceptsFollowUps: running(current) && current?.settings.agent === 'Claude Code' && !error,
     blocked: enabled && (!status?.available || !!error || posting || !!pending || running(session)),
     canStop: running(current) && !posting };
 }

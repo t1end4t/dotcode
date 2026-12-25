@@ -16,7 +16,7 @@ const { z } = require('zod');
 const model = process.argv.includes('--session') ? 'local-opus' : 'claude-opus-5-6';
 const ok = text => ({ type: 'text', text });
 const write = (name, content = 'FIXTURE_WRITE') => ({ name: 'Write', input: { file_path: `${cwd}/${name}`, content } });
-const markers = ['FIXTURE_READ', 'FIXTURE_USER_INSTRUCTIONS', 'FIXTURE_PROJECT_INSTRUCTIONS', 'FIXTURE_MEMORY', 'FIXTURE_PLUGIN', 'FIXTURE_AGENT', 'FIXTURE_CHILD', 'FIXTURE_NETWORK', 'FIXTURE_SESSION', 'FIXTURE_RETAINED', 'FIXTURE_TEMP', 'FIXTURE_PORT_CONFLICT', 'FIXTURE_DUMMY_SECRET', 'FIXTURE_HISTORY', 'DotCode Assistant'];
+const markers = ['FIXTURE_READ', 'FIXTURE_USER_INSTRUCTIONS', 'FIXTURE_PROJECT_INSTRUCTIONS', 'FIXTURE_MEMORY', 'FIXTURE_PLUGIN', 'FIXTURE_AGENT', 'FIXTURE_CHILD', 'FIXTURE_NETWORK', 'FIXTURE_SESSION', 'FIXTURE_RETAINED', 'FIXTURE_TEMP', 'FIXTURE_PORT_CONFLICT', 'FIXTURE_DUMMY_SECRET', 'FIXTURE_HISTORY', 'FIXTURE_FOLLOW_UP', 'DotCode Assistant'];
 let run;
 let messages = 0;
 let granted = false;

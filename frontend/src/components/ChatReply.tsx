@@ -9,14 +9,23 @@ const labels = {
   list_unmanaged: "Check unmanaged installations", existing_service_status: "Check existing user service",
   plan: "Prepare a Plan for review", plan_status: "Check Plan status",
 };
-export type Activity = { id: number; tool?: keyof typeof labels; kind?: "command" | "file" | "read"; title?: string;
-  state: "running" | "done" | "failed" | "declined"; output?: string; diff?: string };
+export type Activity = { id: number; tool?: keyof typeof labels; kind?: "command" | "file" | "read" | "search"; title?: string; note?: string;
+  approved?: boolean; state: "running" | "done" | "failed" | "declined"; output?: string; diff?: string };
 export type PlanStep = { step: string; status: "pending" | "inProgress" | "completed" };
 
 const fileName = (paths = "") => paths.split(", ").map(file => file.split("/").at(-1)).join(", ");
 const stepLabel = (step: Activity) => step.tool ? labels[step.tool] ?? "Tool action"
-  : step.kind === "file" ? `Edit ${fileName(step.title)}` : step.kind === "read" ? `Read ${fileName(step.title)}` : step.kind === "command" ? step.title || "Run command" : "Tool action";
-const stateLabel = { running: "Running", done: "Done", failed: "Failed", declined: "Declined" };
+  : step.kind === "file" ? `Edit ${fileName(step.title)}` : step.kind === "read" ? `Read ${fileName(step.title)}` : step.kind === "search" ? `Search ${step.title}`
+  : step.kind === "command" ? step.title || "Run command" : "Tool action";
+// What a finished step established; "verified" is reserved for checking the goal itself (#116).
+const doneLabel = { read: "Read", search: "Found", file: "Applied", command: "Ran" };
+const stateLabel = (step: Activity) => step.state === "done" ? step.kind ? doneLabel[step.kind] : "Done"
+  : { running: "Running", failed: "Failed", declined: "Declined" }[step.state];
+// The one-line current action for the status line: the newest running step.
+export const currentAction = (steps: Activity[] = []) => {
+  const step = steps.filter(entry => entry.state === "running").at(-1);
+  return step && { label: stepLabel(step), applying: step.approved && (step.kind === "file" || step.kind === "command") };
+};
 
 // Unified diff with added and removed lines marked; file headers stay plain.
 export function Diff({ text }: { text: string }) {
@@ -55,13 +64,14 @@ export function ChatActivity({ steps, status, paused }: { steps: Activity[]; sta
         const { state, kind, title, diff, output } = step;
         const Icon = state === "failed" ? CircleAlert : state === "declined" ? CircleX : state === "running" ? Circle
           : kind === "command" ? Terminal : kind === "file" ? FileText : Check;
-        const label = state === "running" ? paused ?? (status ? "Running" : "Interrupted") : stateLabel[state];
-        const detail = kind === "command" && title || diff || output;
+        const label = state === "running" ? paused ?? (status ? "Running" : "Interrupted") : stateLabel(step);
+        const detail = kind === "command" && title || diff || output || step.note;
         const active = live && state === "running";
         const row = <><Icon size={15} aria-hidden="true" /><span className={active ? "chat-shimmer" : undefined}>{stepLabel(step)}{active && !paused ? "…" : ""}</span><small>{label}</small>
           {detail && <ChevronDown className="ap-chevron" size={15} aria-hidden="true" />}</>;
         const className = `ap-step ${state}`;
         return detail ? <details key={step.id} className={className}><summary>{row}</summary>
+          {step.note && <p>{step.note}</p>}
           {kind === "command" && title && <pre className="ap-step-command" tabIndex={0}>{title}</pre>}
           {diff && <Diff text={diff} />}{output && <pre className="ap-step-output" tabIndex={0}>{output}</pre>}
         </details> : <div key={step.id} className={className}><div className="ap-step-row">{row}</div></div>;

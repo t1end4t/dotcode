@@ -132,8 +132,19 @@ export async function nativeClaude() {
   };
 }
 
+const lines = (prefix, text) => String(text ?? '').split('\n').map(line => prefix + line).join('\n');
+// Readable change for review and the step: removed lines, then added lines.
+const fileDiff = (name, input) => `${name === 'Write' ? 'write' : 'update'} ${input.file_path}\n` + (name === 'Write' ? lines('+', input.content)
+  : `${lines('-', input.old_string)}\n${lines('+', input.new_string)}`);
+// Filtered output: the tail a person needs, never the provider credential that approved commands inherit.
+const filtered = (response, secrets) => {
+  const text = typeof response === 'string' ? response : [response?.stdout, response?.stderr].filter(Boolean).join('\n') ||
+    (Array.isArray(response?.filenames) ? response.filenames.join('\n') : typeof response?.content === 'string' ? response.content : '');
+  return secrets.reduce((output, secret) => output.replaceAll(secret, '[redacted]'), text).slice(-4000);
+};
+
 // Never inherit native allow rules. Gate even tools the CLI normally runs without canUseTool.
-function gatedTools(mode, signal, onApproval, onActivity) {
+function gatedTools(mode, signal, onApproval, onActivity, secrets) {
   const tools = ['Read', 'Glob', 'Grep'];
   if (mode === 'ask') tools.push('Edit', 'Write', 'Bash');
   const steps = new Map();
@@ -143,25 +154,31 @@ function gatedTools(mode, signal, onApproval, onActivity) {
     // DotCode tools need no prompt (changes go through Plans); every native tool asks once per call.
     if (!signal.aborted && name.startsWith('mcp__dotcode__')) return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'allow' } };
     if (signal.aborted || !tools.includes(name) || !input || input.run_in_background || steps.has(id)) return deny;
-    const kind = name === 'Bash' ? 'command' : ['Edit', 'Write'].includes(name) ? 'file' : 'read';
-    const details = JSON.stringify(input, null, 2);
+    const kind = name === 'Bash' ? 'command' : ['Edit', 'Write'].includes(name) ? 'file' : ['Glob', 'Grep'].includes(name) ? 'search' : 'read';
+    const details = kind === 'file' ? fileDiff(name, input) : JSON.stringify(input, null, 2);
     if (details.length > 32000) return deny;
-    const title = kind === 'command' ? input.command : input.file_path ?? input.path ?? name;
-    const step = { id: nextStep++, kind, title: String(title).slice(0, 500) };
+    const title = kind === 'command' ? input.command : kind === 'search' ? `${input.pattern}${input.path ? ` in ${input.path}` : ''}` : input.file_path ?? name;
+    const step = { id: nextStep++, kind, title: String(title).slice(0, 500),
+      ...(typeof input.description === 'string' && { note: input.description.slice(0, 300) }), ...(kind === 'file' && { diff: details }) };
     steps.set(id, step);
     onActivity({ ...step, state: 'running' });
-    const decision = await onApproval({ kind, cwd, once: true, reason: `${name} · Native tool results go directly to your provider.`,
+    const decision = await onApproval({ kind: kind === 'search' ? 'read' : kind, cwd, once: true, reason: `${name} · Native tool results go directly to your provider.`,
       ...(kind === 'file' ? { diff: details } : { command: kind === 'command' ? input.command : details }) });
     if (signal.aborted || decision !== 'accept') {
       onActivity({ ...step, state: 'declined' });
       steps.delete(id);
       return deny;
     }
+    step.approved = true;
+    onActivity({ ...step, state: 'running' });
     return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'allow' } };
   };
-  const after = async ({ tool_use_id: id, hook_event_name: event }) => {
+  const after = async ({ tool_use_id: id, hook_event_name: event, tool_response: response, error }) => {
     const step = steps.get(id);
-    if (step) onActivity({ ...step, state: event === 'PostToolUse' ? 'done' : 'failed' });
+    // File contents and diffs already show elsewhere; commands, searches and failures show their output.
+    const failed = event !== 'PostToolUse';
+    const output = step && (failed || ['command', 'search'].includes(step.kind)) && filtered(failed ? error : response, secrets);
+    if (step) onActivity({ ...step, state: event === 'PostToolUse' ? 'done' : 'failed', ...(output && { output }) });
     return {};
   };
   return { tools, hooks: {
@@ -172,7 +189,7 @@ function gatedTools(mode, signal, onApproval, onActivity) {
 
 // One Claude turn with the same input as a Codex dock turn: DotCode context, history and images.
 async function runClaude({ query, createSdkMcpServer, tool }, z, binary, env, version,
-  { input, images = [], model, effort, signal, onActivity, operations, mode, folder, onApproval }) {
+  { input, images = [], model, effort, signal, onActivity, operations, mode, folder, onApproval, next }) {
   const scratch = await mkdtemp(path.join(tmpdir(), 'dotcode-claude-'));
   const abortController = new AbortController();
   const abort = () => abortController.abort();
@@ -198,9 +215,19 @@ async function runClaude({ query, createSdkMcpServer, tool }, z, binary, env, ve
       const [, media_type, data] = /^data:(image\/[a-z]+);base64,(.*)$/.exec(url);
       return { type: 'image', source: { type: 'base64', media_type, data } };
     })];
+    // Follow-ups wait for the current reply; `next` hands over one queued message at a time, then ends input.
+    const inputs = [];
+    let wake = () => {};
     async function* prompt() {
       yield { type: 'user', message: { role: 'user', content }, parent_tool_use_id: null };
+      while (true) {
+        while (!inputs.length) await new Promise(resolve => { wake = resolve; });
+        const text = inputs.shift();
+        if (text === undefined) return;
+        yield { type: 'user', message: { role: 'user', content: [{ type: 'text', text }] }, parent_tool_use_id: null };
+      }
     }
+    let first;
     let initialized = false;
     for await (const event of query({ prompt: prompt(), options: {
       cwd: folder, pathToClaudeCodeExecutable: binary, env: launchEnv(env, scratch, true), model, effort, abortController,
@@ -209,7 +236,7 @@ async function runClaude({ query, createSdkMcpServer, tool }, z, binary, env, ve
       strictMcpConfig: true, persistSession: false, permissionMode: 'dontAsk',
       allowedTools: operations.map(({ name }) => `mcp__dotcode__${name}`),
       mcpServers: { dotcode: createSdkMcpServer({ name: 'dotcode', tools }) },
-      ...gatedTools(mode, signal, onApproval, onActivity),
+      ...gatedTools(mode, signal, onApproval, onActivity, [env.ANTHROPIC_API_KEY, env.ANTHROPIC_AUTH_TOKEN].filter(Boolean)),
     } })) {
       signal.throwIfAborted();
       if (event.type === 'system' && event.subtype === 'init') {
@@ -217,7 +244,13 @@ async function runClaude({ query, createSdkMcpServer, tool }, z, binary, env, ve
             event.apiKeySource !== (env.ANTHROPIC_API_KEY ? 'ANTHROPIC_API_KEY' : 'none')) throw new Error('Claude connection mismatch.');
         initialized = true;
       }
-      if (initialized && event.type === 'result' && event.subtype === 'success' && !event.is_error && event.result.trim()) return { reply: event.result, choices: [] };
+      if (!initialized || event.type !== 'result') continue;
+      if (event.subtype !== 'success' || event.is_error || !event.result.trim()) break;
+      first ??= event.result;
+      const following = next?.(event.result);
+      inputs.push(following);
+      wake();
+      if (following === undefined) return { reply: first, choices: [] };
     }
     throw new Error('Claude did not complete the turn.');
   } finally {

@@ -42,7 +42,7 @@ const validMessage = (item: any) => item && ['user', 'assistant'].includes(item.
   && optional(item.references, entries => list(entries, ref => ref && (ref.kind === 'install' || ref.kind === 'repository' || kind(ref.kind)) && string(ref.label)))
   && optional(item.automatic, value => typeof value === 'boolean')
   && optional(item.steps, entries => list(entries, step => step && generation(step.id) && ['running', 'done', 'failed', 'declined'].includes(step.state)
-    && ['tool', 'kind', 'title', 'output', 'diff'].every(key => optional(step[key], string))))
+    && ['tool', 'kind', 'title', 'note', 'output', 'diff'].every(key => optional(step[key], string)) && optional(step.approved, value => typeof value === 'boolean')))
   && optional(item.plan, entries => list(entries, entry => entry && string(entry.step) && ['pending', 'inProgress', 'completed'].includes(entry.status)))
   && optional(item.planIds, entries => list(entries, id => typeof id === 'string' && /^[\w-]+$/.test(id)))
   && optional(item.choices, entries => list(entries, choice => choice && string(choice.label) && string(choice.description)));
