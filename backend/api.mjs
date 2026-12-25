@@ -510,18 +510,19 @@ export function attachApi(app, {
     if (!localOrigin(req)) return res.status(403).json({ error: 'The Assistant requires a loopback connection.' });
     const { message, mode, model, effort, turnId, cwd, githubUrls = [], history = [], workspace = [], installCardId, images = [] } = req.body ?? {};
     // Plain diagnostic requests still have no workspace access. Only the dock opts into tools.
-    const allowed = claude ? ['message', 'agent', 'turnId', 'model', 'profileId', 'effort', 'cwd', 'mode'] : mode === undefined ? ['message'] : ['message', 'mode', 'model', 'effort', 'turnId', 'cwd', 'githubUrls', 'history', 'workspace', 'installCardId', 'images'];
+    const allowed = [...(mode === undefined ? ['message'] : ['message', 'mode', 'model', 'effort', 'turnId', 'cwd', 'githubUrls', 'history', 'workspace', 'installCardId', 'images']),
+      ...(agent ? ['agent', 'profileId'] : [])];
     if (![undefined, 'read', 'ask'].includes(mode) || Object.keys(req.body ?? {}).some(key => !allowed.includes(key)) ||
         (model !== undefined && !modelId(model)) || (effort !== undefined && !effortId(effort)) || (turnId !== undefined && (typeof turnId !== 'string' || !/^[\w-]{1,100}$/.test(turnId)))) {
       return res.status(400).json({ error: 'Invalid Session settings.' });
     }
     if (claude) {
-      if (mode ? (!claude.profile.nativeTools || !cwd) : cwd !== undefined) return res.status(400).json({ error: 'Native Claude tools require a supported Claude Code CLI and a working folder.' });
       if (req.body.profileId !== claude.profile.id || !await claude.current()) {
         return res.status(409).json({ error: 'Claude Code connection changed. Restart DotCode and review the profile before sending.' });
       }
       if (!claude.profile.models.includes(model)) return res.status(400).json({ error: 'Choose a configured Claude Code model.' });
       if (effort && !claude.profile.efforts[model].includes(effort)) return res.status(400).json({ error: 'Claude Code does not offer this effort for this model.' });
+      if (!mode) return res.status(400).json({ error: 'Choose Read only or Ask before changes for Claude Code.' });
     }
     if (!validChatImages(images)) {
       return res.status(400).json({ error: 'Attach up to 4 PNG, JPEG or WebP images (5 MiB each, 10 MiB total).' });
@@ -559,10 +560,10 @@ export function attachApi(app, {
     const controller = new AbortController();
     // ponytail: 30-minute ceiling per turn, including time spent waiting for approval.
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(mode ? 30 * 60_000 : 120000)]);
-    const names = claude ? [] : mode === 'ask' ? [...readTools, 'plan', 'plan_status'] : mode === 'read' ? readTools : [];
+    const names = mode === 'ask' ? [...readTools, 'plan', 'plan_status'] : mode === 'read' ? readTools : [];
     const scope = { token: newBearer(), tools: names, detectedCards: new Map(), planIds: new Set(), signal };
     const claudeEffort = claude && (effort ?? (claude.profile.efforts[model].includes(claude.profile.effort) ? claude.profile.effort : undefined));
-    const run = diagnostic = { id: randomUUID(), turnId, controller, scope: claude ? undefined : scope, state: 'Investigating', goal, cwd: folder, activity: [], plan: [], settings: claude ? { ...claude.profile, model, effort: claudeEffort } : { agent: 'Codex', model: null, effort: null } };
+    const run = diagnostic = { id: randomUUID(), turnId, controller, scope, state: 'Investigating', goal, cwd: folder, activity: [], plan: [], settings: claude ? { ...claude.profile, model, effort: claudeEffort } : { agent: 'Codex', model: null, effort: null } };
     const revoke = () => { run.scope = undefined; };
     const listener = addAbortListener(signal, revoke);
     run.work = (async () => {
@@ -621,7 +622,8 @@ export function attachApi(app, {
         });
         const onActivity = step => { if (!signal.aborted && step.id < 100) run.activity[step.id] = step; };
         const { reply, choices } = claude
-          ? await claude.diagnose({ message: goal, model, effort: claudeEffort, mode, folder, onApproval, signal, onActivity, services: whenIdle(() => installer.serviceStatus()) })
+          ? await claude.run({ input: JSON.stringify(context), images, model, effort: claudeEffort, mode, folder, onApproval, signal, onActivity,
+            operations: operationsForTurn })
           : await answerChat({ message: goal, images, context, model, effort, token: scope.token, tools: names,
             cwd: folder, approvalPolicy: mode === 'ask' ? 'on-request' : 'never', onApproval,
             onPlan: plan => { if (!signal.aborted) run.plan = plan; },

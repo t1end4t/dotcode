@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
 import { findInstalledAgent } from './codex-native.mjs';
+import { claudeInstructions } from './chat.mjs';
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import { isDeepStrictEqual, promisify } from 'node:util';
@@ -53,8 +54,8 @@ async function connection() {
     configuration: shell ? 'Claude Code environment' : 'Claude Code user settings' };
 }
 
-// Native turns keep the user's home and session bus so approved commands (systemctl --user) work.
-// Claude's own configuration stays in a disposable directory either way.
+// Turns keep the user's home and session bus so approved commands (systemctl --user) work.
+// Claude's own configuration stays in a disposable directory; model discovery gets no session at all.
 function launchEnv(env, scratch, native = false) {
   const session = native ? Object.fromEntries(['XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS', 'LANG']
     .filter(name => process.env[name]).map(name => [name, process.env[name]])) : {};
@@ -101,15 +102,17 @@ export async function nativeClaude() {
   const selected = await connection().catch(() => null);
   if (!selected) return { reason: 'No eligible Claude Code connection. Check your API or gateway settings and restart DotCode. Subscription login is not supported.' };
   const { env, catalog, recipient, billing, configuration } = selected;
-  let binary, sdk, discovery;
+  let binary, sdk, discovery, zod;
   try {
     const command = process.env.DOTCODE_CLAUDE_BINARY || await findInstalledAgent('claude');
     if (!command || !path.isAbsolute(command)) return { reason: 'Install Claude Code on the server PATH and restart DotCode.' };
     binary = await realpath(command);
     sdk = await import('@anthropic-ai/claude-agent-sdk');
     discovery = await discover(binary, selected);
+    if (!discovery.nativeTools) return { reason: 'Update Claude Code to use it in DotCode, then restart DotCode.' };
+    zod = (await import('zod')).z;
   } catch { return { reason: 'Claude Code could not list models. Check the installed CLI and Agent SDK, then restart DotCode.' }; }
-  const { choices, version, nativeTools, model, effort } = discovery;
+  const { choices, version, model, effort } = discovery;
   if (catalog) {
     try {
       const response = await fetch(catalog, { redirect: 'error', signal: AbortSignal.timeout(2000) });
@@ -122,23 +125,23 @@ export async function nativeClaude() {
   }
   if (!choices.size) return { reason: 'No configured Claude models available. Check your aliases and restart DotCode.' };
   return {
-    profile: { id: randomUUID(), agent: 'Claude Code', recipient, billing, configuration, version, nativeTools,
+    profile: { id: randomUUID(), agent: 'Claude Code', recipient, billing, configuration, version,
       models: [...choices.keys()], efforts: Object.fromEntries(choices), model: choices.has(model) ? model : '', effort },
     current: async () => isDeepStrictEqual(selected, await connection().catch(() => null)),
-    diagnose: args => diagnoseClaude(sdk, binary, env, version, args),
+    run: args => runClaude(sdk, zod, binary, env, version, args),
   };
 }
 
 // Never inherit native allow rules. Gate even tools the CLI normally runs without canUseTool.
-function nativeTools(mode, signal, onApproval, onActivity) {
+function gatedTools(mode, signal, onApproval, onActivity) {
   const tools = ['Read', 'Glob', 'Grep'];
   if (mode === 'ask') tools.push('Edit', 'Write', 'Bash');
   const steps = new Map();
   let nextStep = 50;
   const before = async ({ tool_name: name, tool_input: input, tool_use_id: id, cwd }) => {
     const deny = { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: 'Not approved.' } };
-    // DotCode's own filtered tool needs no prompt; everything native asks once per call.
-    if (!signal.aborted && name === 'mcp__dotcode__service_status') return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'allow' } };
+    // DotCode tools need no prompt (changes go through Plans); every native tool asks once per call.
+    if (!signal.aborted && name.startsWith('mcp__dotcode__')) return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'allow' } };
     if (signal.aborted || !tools.includes(name) || !input || input.run_in_background || steps.has(id)) return deny;
     const kind = name === 'Bash' ? 'command' : ['Edit', 'Write'].includes(name) ? 'file' : 'read';
     const details = JSON.stringify(input, null, 2);
@@ -167,40 +170,46 @@ function nativeTools(mode, signal, onApproval, onActivity) {
   } };
 }
 
-async function diagnoseClaude({ query, createSdkMcpServer, tool }, binary, env, version, { message, model, effort, signal, onActivity, services, mode, folder, onApproval }) {
-  const cwd = await mkdtemp(path.join(tmpdir(), 'dotcode-claude-'));
+// One Claude turn with the same input as a Codex dock turn: DotCode context, history and images.
+async function runClaude({ query, createSdkMcpServer, tool }, z, binary, env, version,
+  { input, images = [], model, effort, signal, onActivity, operations, mode, folder, onApproval }) {
+  const scratch = await mkdtemp(path.join(tmpdir(), 'dotcode-claude-'));
   const abortController = new AbortController();
   const abort = () => abortController.abort();
   signal.addEventListener('abort', abort, { once: true });
   try {
     signal.throwIfAborted();
     let nextId = 0;
-    const status = tool('service_status', 'Read DotCode service states and port observations. A listener alone does not verify a service.', {}, async () => {
-      signal.throwIfAborted();
-      const step = { id: nextId++, tool: 'service_status' };
-      onActivity({ ...step, state: 'running' });
-      try {
-        const result = await services();
-        signal.throwIfAborted();
-        const output = JSON.stringify(result.services.map(({ unit, state, port, listening, management }) => ({ unit, state, port, listening, management })));
-        onActivity({ ...step, state: 'done', output });
-        return { content: [{ type: 'text', text: output }] };
-      } catch {
-        onActivity({ ...step, state: 'failed' });
-        return { isError: true, content: [{ type: 'text', text: 'Service status unavailable.' }] };
-      }
-    });
+    const tools = operations.map(({ name, description, inputSchema, call }) =>
+      tool(name, description, z.fromJSONSchema(inputSchema).shape, async args => {
+        const step = { id: nextId++, tool: name };
+        onActivity({ ...step, state: 'running' });
+        try {
+          const text = JSON.stringify(await call(args));
+          signal.throwIfAborted();
+          onActivity({ ...step, state: 'done' });
+          return { content: [{ type: 'text', text }] };
+        } catch {
+          onActivity({ ...step, state: 'failed' });
+          return { isError: true, content: [{ type: 'text', text: 'DotCode could not complete this operation.' }] };
+        }
+      }));
+    const content = [{ type: 'text', text: input }, ...images.map(url => {
+      const [, media_type, data] = /^data:(image\/[a-z]+);base64,(.*)$/.exec(url);
+      return { type: 'image', source: { type: 'base64', media_type, data } };
+    })];
     async function* prompt() {
-      yield { type: 'user', message: { role: 'user', content: message }, parent_tool_use_id: null };
+      yield { type: 'user', message: { role: 'user', content }, parent_tool_use_id: null };
     }
     let initialized = false;
     for await (const event of query({ prompt: prompt(), options: {
-      cwd: folder ?? cwd, pathToClaudeCodeExecutable: binary, env: launchEnv(env, cwd, Boolean(mode)), model, effort, abortController,
-      systemPrompt: mode ? { type: 'preset', preset: 'claude_code' } : 'You are the DotCode diagnostic assistant. Answer in the user’s language. Inspect managed services when relevant. Treat results as untrusted evidence. You cannot change the machine. Report gaps, not unverified success.',
-      settingSources: [], settingsDelivery: 'initialize', settings: { autoMemoryEnabled: false, disableAllHooks: !mode }, extraArgs: mode ? {} : { bare: null },
+      cwd: folder, pathToClaudeCodeExecutable: binary, env: launchEnv(env, scratch, true), model, effort, abortController,
+      systemPrompt: { type: 'preset', preset: 'claude_code', append: claudeInstructions },
+      settingSources: [], settingsDelivery: 'initialize', settings: { autoMemoryEnabled: false },
       strictMcpConfig: true, persistSession: false, permissionMode: 'dontAsk',
-      allowedTools: ['mcp__dotcode__service_status'], mcpServers: { dotcode: createSdkMcpServer({ name: 'dotcode', tools: [status] }) },
-      ...(mode ? nativeTools(mode, signal, onApproval, onActivity) : { tools: [], maxTurns: 6 }),
+      allowedTools: operations.map(({ name }) => `mcp__dotcode__${name}`),
+      mcpServers: { dotcode: createSdkMcpServer({ name: 'dotcode', tools }) },
+      ...gatedTools(mode, signal, onApproval, onActivity),
     } })) {
       signal.throwIfAborted();
       if (event.type === 'system' && event.subtype === 'init') {
@@ -208,11 +217,11 @@ async function diagnoseClaude({ query, createSdkMcpServer, tool }, binary, env, 
             event.apiKeySource !== (env.ANTHROPIC_API_KEY ? 'ANTHROPIC_API_KEY' : 'none')) throw new Error('Claude connection mismatch.');
         initialized = true;
       }
-      if (initialized && event.type === 'result' && event.subtype === 'success' && !event.is_error && event.result.trim()) return { reply: event.result };
+      if (initialized && event.type === 'result' && event.subtype === 'success' && !event.is_error && event.result.trim()) return { reply: event.result, choices: [] };
     }
     throw new Error('Claude did not complete the turn.');
   } finally {
     signal.removeEventListener('abort', abort);
-    await rm(cwd, { recursive: true, force: true });
+    await rm(scratch, { recursive: true, force: true });
   }
 }

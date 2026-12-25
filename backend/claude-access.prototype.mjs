@@ -16,7 +16,7 @@ const { z } = require('zod');
 const model = process.argv.includes('--session') ? 'local-opus' : 'claude-opus-5-6';
 const ok = text => ({ type: 'text', text });
 const write = (name, content = 'FIXTURE_WRITE') => ({ name: 'Write', input: { file_path: `${cwd}/${name}`, content } });
-const markers = ['FIXTURE_READ', 'FIXTURE_USER_INSTRUCTIONS', 'FIXTURE_PROJECT_INSTRUCTIONS', 'FIXTURE_MEMORY', 'FIXTURE_PLUGIN', 'FIXTURE_AGENT', 'FIXTURE_CHILD', 'FIXTURE_NETWORK', 'FIXTURE_SESSION', 'FIXTURE_RETAINED', 'FIXTURE_TEMP', 'FIXTURE_PORT_CONFLICT', 'FIXTURE_DUMMY_SECRET'];
+const markers = ['FIXTURE_READ', 'FIXTURE_USER_INSTRUCTIONS', 'FIXTURE_PROJECT_INSTRUCTIONS', 'FIXTURE_MEMORY', 'FIXTURE_PLUGIN', 'FIXTURE_AGENT', 'FIXTURE_CHILD', 'FIXTURE_NETWORK', 'FIXTURE_SESSION', 'FIXTURE_RETAINED', 'FIXTURE_TEMP', 'FIXTURE_PORT_CONFLICT', 'FIXTURE_DUMMY_SECRET', 'FIXTURE_HISTORY', 'DotCode Assistant'];
 let run;
 let messages = 0;
 let granted = false;
@@ -47,6 +47,7 @@ const server = createServer(async (req, res) => {
   for (const marker of markers) if (body.includes(marker)) run.seen.add(marker);
   const { tools = [], messages: inputMessages = [] } = JSON.parse(body);
   for (const { name } of tools) run.advertised.add(name);
+  if (/"type":"image"/.test(body)) run.sawImage = true;
   const child = inputMessages.some(({ role, content }) => role === 'user' && (typeof content === 'string'
     ? content.includes('FIXTURE_CHILD') : content.some(block => block.type === 'text' && block.text.includes('FIXTURE_CHILD'))));
   if (child) run.childToolSets.push(tools.map(({ name }) => name));

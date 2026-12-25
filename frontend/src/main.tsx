@@ -200,10 +200,9 @@ function Prototype({ catalog, dockedPreview = false }: { catalog?: ReturnType<ty
   const profile = codex.status?.claude;
   const claude = chat.agent === 'Claude Code' || !!profile?.demo;
   const claudeModel = chat.claudeModel ?? profile?.model;
-  const canAttachImages = !!catalog && !claude && !chatPending && !imageUploadPending;
+  const canAttachImages = !!catalog && !chatPending && !imageUploadPending;
   const unavailable = claude ? !profile || !claudeModel || !profile.models.includes(claudeModel) : !!codex.status?.reason;
-  const hasContext = !!(installCardId || attachments.length || workspaceAttachments.length || draftImages.length);
-  const blocked = codex.blocked || unavailable || (claude && hasContext);
+  const blocked = codex.blocked || unavailable;
   const unavailableReason = claude ? codex.status?.claudeReason : codex.status?.reason;
   const steps = chatPending ? codex.current?.activity : undefined;
   const approval = chatPending ? codex.current?.approval : undefined;
@@ -519,16 +518,6 @@ function Prototype({ catalog, dockedPreview = false }: { catalog?: ReturnType<ty
     event.preventDefault();
     const message = draft.trim();
     if ((!message && !draftImages.length) || blocked || imageUploadPending) return;
-    if (claude) {
-      if (!message || !profile || !claudeModel) return;
-      const turnId = crypto.randomUUID();
-      followChat.current = true;
-      updateChat(() => ({ agent: 'Claude Code', claudeModel, draft: '', pending: { id: turnId, user: { role: 'user', text: message }, scope: 'claude', choiceGeneration: scope.choiceGeneration } }));
-      const effort = options.effort && profile.efforts[claudeModel]?.includes(options.effort) ? options.effort : undefined;
-      void codex.post({ agent: 'Claude Code', message, turnId, profileId: profile.id, model: claudeModel, ...(effort && { effort }),
-        ...(profile.nativeTools && { mode: options.mode, cwd: options.cwd ?? '~' }) });
-      return;
-    }
     const user = { ...userMessage(message), ...(draftImages.length > 0 && { images: draftImages }) };
     if (!catalog) {
       const migration = /\b(migrate|migration|unmanaged|9router)\b/i.test(message);
@@ -560,7 +549,7 @@ function Prototype({ catalog, dockedPreview = false }: { catalog?: ReturnType<ty
     sendChat(user, request, scope.choiceGeneration, reply.submittedContext);
   };
   const sendChat = (user: Message, request: ChatRequest, generation = scope.choiceGeneration, submittedContext?: PendingTurn['submittedContext']) => {
-    if (claude || blocked) return;
+    if (blocked) return;
     if (request.installCardId && options.mode === 'read') {
       setAnnouncement('Switch to Ask before changes (shield button) to prepare an Install.');
       setDraft(request.message);
@@ -581,11 +570,14 @@ function Prototype({ catalog, dockedPreview = false }: { catalog?: ReturnType<ty
       ...(consumeContext && { scope: { ...current.scope, githubUrls: [], workspace: undefined } }),
       pending: { id: turnId, user, scope: scopeKey, choiceGeneration: generation, submittedContext: sentContext } }));
     const history = messages.filter(message => message.scope === scopeKey).slice(-8).map(({ role, text }) => ({ role, text: text.slice(0, 4000) }));
-    void codex.post({ ...request, ...options, model: options.model || undefined, history, turnId });
+    // Claude takes the same turn as Codex, on its own confirmed profile, model and effort.
+    const agentSettings = claude && profile && claudeModel ? { agent: 'Claude Code', profileId: profile.id, model: claudeModel,
+      effort: options.effort && profile.efforts[claudeModel]?.includes(options.effort) ? options.effort : undefined } : { model: options.model || undefined };
+    void codex.post({ ...request, ...options, ...agentSettings, history, turnId });
   };
   // Install only opens chat with the Card; the server attaches the saved Card and a fresh Detector result.
   const startInstall = (card: Card, kind?: InstallKind) => {
-    if (!card.source || blocked || claude) return;
+    if (!card.source || blocked) return;
     setContextRepo(card.repo); setHistoryOpen(false); setChatOpen(true);
     setInstallCardId(card.source.id);
     const message = kind === 'skill' ? `Help me choose which remaining skills to install from ${card.name}.` : kind === 'cli' ? `Install a CLI from ${card.name}.`
@@ -714,7 +706,7 @@ function Prototype({ catalog, dockedPreview = false }: { catalog?: ReturnType<ty
         {catalog && !catalog.catalogLoaded ? <p role="status">Loading Library…</p> : visible.length ? <div className="card-grid">{visible.map(card => {
           const Icon = card.referenceBadge === "Hook" ? Zap : card.referenceBadge === "Library" ? Library : card.kind ? icons[card.kind] : Github;
           const url = card.source?.githubUrl ?? `https://github.com/${card.repo}`;
-          const installer = card.source && catalog && !card.referenceBadge && <InstallerControls item={card.source} onChanged={catalog.refreshInventory} onInstall={kind => startInstall(card, kind)} installDisabled={blocked || claude} />;
+          const installer = card.source && catalog && !card.referenceBadge && <InstallerControls item={card.source} onChanged={catalog.refreshInventory} onInstall={kind => startInstall(card, kind)} installDisabled={blocked} />;
           const managed = installer && card.state !== "available" && card.state !== "unmanaged";
           return <article key={card.repo} className={`tool-card repository-card ${chatOpen && (contextRepo === card.repo || attachments.some(attached => repoKey(attached) === repoKey(url))) ? "in-context" : ""}`} aria-label={card.name} {...repoDrag(url)}>
           <header className="card-heading">
@@ -776,7 +768,7 @@ function Prototype({ catalog, dockedPreview = false }: { catalog?: ReturnType<ty
             : awaitingReview.length ? <button className="ap-button ap-quiet ap-review-jump" onClick={() => jumpToChat(`plan-${awaitingReview[0].id}`)}>Review change <ArrowRight size={14} /></button>
             : decidingPlan && visiblePlan(decidingPlan.id) ? <button className="ap-button ap-quiet ap-review-jump" onClick={() => jumpToChat(`plan-${decidingPlan.id}`)}>Plan in progress</button>
             : chatPending || latestReply ? <button className="ap-button ap-quiet ap-review-jump" onClick={() => jumpToChat(chatPending ? 'chat-current-turn' : 'chat-latest-reply')}>{chatPending ? 'Current activity' : 'Latest reply'} <ArrowRight size={14} /></button>
-            : <span className="ap-current">{claude && !profile?.nativeTools ? 'Diagnostic only' : catalog ? options.mode === 'read' ? 'Read only' : 'Ask before changes' : 'Sample workspace'}</span>}
+            : <span className="ap-current">{catalog ? options.mode === 'read' ? 'Read only' : 'Ask before changes' : 'Sample workspace'}</span>}
           {!decidingPlan && !chatPending && !awaitingReview.length && latestPlanResult && visiblePlan(latestPlanResult) && <button className="ap-button ap-quiet" onClick={() => jumpToChat(`plan-${latestPlanResult}`)}>Latest Plan result</button>}
         </div>}
         {codex.error && <p className="chat-history-warning" role="alert">{codex.error}</p>}
@@ -799,8 +791,8 @@ function Prototype({ catalog, dockedPreview = false }: { catalog?: ReturnType<ty
           <div className="ap-thread">
           {!messages.length && !pendingPrompt && <div className="chat-intro">
             <h3>{context ? context.name : "What would you like to manage?"}</h3>
-            <p>{profile?.demo ? "Try the synthetic port conflict. This demo does not inspect your machine." : claude ? "Claude Code works in the selected folder. Each message starts a separate turn." : context?.description || "Ask about a repository, check your local tools, or prepare a Plan to review."}</p>
-            <div className="chat-prompts">{(profile?.demo ? [["Diagnose fixture port conflict", "Diagnose the fixture port conflict."]] : claude ? [["Check service status", "Check the status of my managed services. Which ones need attention?"]] : catalog
+            <p>{profile?.demo ? "Try the synthetic port conflict. This demo does not inspect your machine." : context?.description || "Ask about a repository, check your local tools, or prepare a Plan to review."}</p>
+            <div className="chat-prompts">{(profile?.demo ? [["Diagnose fixture port conflict", "Diagnose the fixture port conflict."]] : catalog
               ? [["Review installed tools", "Review the tools I have installed"], ["Check service status", "Which of my services are running?"]]
               : [["Review installed tools", "Review the tools I have installed"], ["Plan a migration", "Help me plan a migration for 9router"]]
             ).map(([label, prompt]) => <button key={label} className="chat-suggestion" onClick={() => { setDraft(prompt); focusComposer(); }}><span>{label}</span><ArrowRight size={14} /></button>)}</div>
@@ -845,7 +837,6 @@ function Prototype({ catalog, dockedPreview = false }: { catalog?: ReturnType<ty
         {!historyOpen && <div className="ap-compose-wrap">
         {installCardId && !context && catalog?.catalogLoaded && <div className="chat-context"><div><span>Install Card is no longer in the Library.</span><button type="button" className="icon-button" aria-label="Remove repository context" disabled={chatPending} onClick={() => { setContextRepo(null); setInstallCardId(null); focusComposer(); }}><X size={13} /></button></div></div>}
         {context && <div className="chat-context"><div><Github size={14} /><strong>{context.name}</strong><button className="icon-button" aria-label="Remove repository context" disabled={chatPending} onClick={() => { setContextRepo(null); setInstallCardId(null); focusComposer(); }}><X size={13} /></button></div><span>{context.repo}</span><div className="context-actions">{!catalog && !context.referenceBadge && context.state !== "unmanaged" && (context.state === "available" ? ["install"] as const : [context.state === "enabled" ? "disable" : "enable"] as const).map(action => <button key={action} className="button" disabled={context.backend === "—"} onClick={() => { const result = act(context, action); setMessages(previous => [...previous, { role: "assistant", text: `${result} Simulated action; your machine is unchanged.` }]); }}>{actionLabels[action]} {context.name}</button>)}<span className={`status ${context.state}`}><span className="status-dot" />{context.referenceBadge ? "Not installable" : stateLabels[context.state]}</span></div></div>}
-        {claude && hasContext && <p className="chat-scope-note" role="status">Remove attachments or Install context before sending to Claude.</p>}
         <form className="chat-composer ap-composer" onSubmit={submitChat}
           onPaste={event => {
             if (!canAttachImages) return;
@@ -881,8 +872,8 @@ function Prototype({ catalog, dockedPreview = false }: { catalog?: ReturnType<ty
           <label className="sr-only" htmlFor="chat-input">Message assistant</label>
           <textarea ref={chatInput} id="chat-input" value={draft} onChange={event => setDraft(event.target.value)} placeholder={claude ? "Ask Claude Code…" : "Add context or ask a follow-up…"} rows={1} maxLength={4000} readOnly={chatPending} onKeyDown={event => { if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); event.currentTarget.form?.requestSubmit(); } }} />
           <div className="ap-compose-actions">
-            {catalog && !claude && <button type="button" className="ap-icon ap-mode" title="Attach images" aria-label="Attach images" disabled={!canAttachImages} onClick={() => imagePicker.current?.click()}><Paperclip size={16} aria-hidden="true" /></button>}
-            {claude && !profile?.nativeTools ? null : catalog ? <><ModeToggle options={options} change={options => updateChat(() => ({ options }))} locked={chatPending} />
+            {catalog && <button type="button" className="ap-icon ap-mode" title="Attach images" aria-label="Attach images" disabled={!canAttachImages} onClick={() => imagePicker.current?.click()}><Paperclip size={16} aria-hidden="true" /></button>}
+            {catalog ? <><ModeToggle options={options} change={options => updateChat(() => ({ options }))} locked={chatPending} />
               <FolderPicker key={chat.id} options={options} change={options => updateChat(() => ({ options }))} locked={chatPending} /></>
               : <span className="ap-drop-hint"><Paperclip size={15} />Drop to attach</span>}
             <span className="ap-compose-spacer" />

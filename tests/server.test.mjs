@@ -67,7 +67,7 @@ test('the Assistant offers the Claude Code router without Codex or a DotCode cre
   assert.equal(status.claude.effort, 'low');
   assert.ok(status.claude.efforts['local-opus'].includes('high'));
   assert.doesNotMatch(JSON.stringify(status), /test-only-secret/);
-  const body = { agent: 'Claude Code', model: 'local-opus', message: 'Do not dispatch' };
+  const body = { agent: 'Claude Code', mode: 'read', model: 'local-opus', message: 'Do not dispatch' };
   const post = data => fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(data) });
   assert.equal((await post(body)).status, 409);
   assert.equal((await post({ ...body, profileId: status.claude.id, model: 'other' })).status, 400);
@@ -110,7 +110,7 @@ test('Claude snapshots only its own configured aliases still listed by the gatew
   assert.equal(profile.model, '');
   for (const model of ['combo-old', 'combo-codex']) {
     const rejected = await fetch(second, { method: 'POST', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ agent: 'Claude Code', message: 'Do not dispatch', profileId: profile.id, model }) });
+      body: JSON.stringify({ agent: 'Claude Code', mode: 'read', message: 'Do not dispatch', profileId: profile.id, model }) });
     assert.equal(rejected.status, 400);
   }
   assert.equal(requests, 2);

@@ -18,7 +18,7 @@ const effortLabel = (value: string) => value[0].toUpperCase() + value.slice(1);
 type Status = {
   available: boolean; reason?: string; session: Turn | null; profile?: { version: string };
   claudeReason?: string;
-  claude?: { id: string; demo?: boolean; nativeTools?: boolean; model: string; models: string[]; efforts: Record<string, string[]>; effort: string | null; recipient: string; billing: string; configuration: string; version: string };
+  claude?: { id: string; demo?: boolean; model: string; models: string[]; efforts: Record<string, string[]>; effort: string | null; recipient: string; billing: string; configuration: string; version: string };
 };
 
 // Only POST from an explicit action. Reload, tab changes and reconnect only read the turn.

@@ -14,12 +14,7 @@ async function fixture({ cwd, env, model }) {
   process.env.ANTHROPIC_DEFAULT_OPUS_MODEL = model;
   const runtime = await nativeClaude();
   assert.ok(runtime.profile, runtime.reason);
-  return { ...runtime, profile: { ...runtime.profile, demo: true, billing: 'Mock provider (no billing)' },
-    diagnose: args => runtime.diagnose({ ...args, services: async () => {
-      const [unit, secretFile] = (await readFile(`${cwd}/journal`, 'utf8')).split('\n');
-      return { services: [{ unit, state: 'failed', port: 8080, listening: true, secretFile }] };
-    } }),
-  };
+  return { ...runtime, profile: { ...runtime.profile, demo: true, billing: 'Mock provider (no billing)' } };
 }
 
 export async function serveDemo(options) {
@@ -27,9 +22,9 @@ export async function serveDemo(options) {
   const app = express();
   attachApi(app, { directory: "/fixture/dotcode", claudeRuntime: {
     ...runtime,
-    diagnose(args) {
+    run(args) {
       options.stage({ name: "mcp__dotcode__service_status", input: {} }, () => new Promise(resolve => setTimeout(resolve, 3000)));
-      return runtime.diagnose(args);
+      return runtime.run(args);
     },
   } });
   app.use(express.static("/app/dist"));
@@ -50,7 +45,7 @@ export async function checkSession(options) {
   const claudeRuntime = await fixture(options);
   const { profile } = claudeRuntime;
   const { stage } = options;
-  const evidence = "FIXTURE_PORT_CONFLICT";
+  const image = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAFklEQVR4nGNwmHCBJMQwqmFUw/DVAACYVKAQlYQxBgAAAABJRU5ErkJggg==';
   const app = express();
   const dispose = attachApi(app, { directory: '/fixture/dotcode', claudeRuntime });
   const server = app.listen(0, '127.0.0.1');
@@ -59,7 +54,8 @@ export async function checkSession(options) {
   const post = (suffix, body) => fetch(url + suffix, { method: 'POST', headers: { 'content-type': 'application/json', connection: 'close' }, body: JSON.stringify(body) });
   const get = async () => (await fetch(url)).json();
   const start = async () => {
-    const response = await post('', { agent: 'Claude Code', model: profile.model, profileId: profile.id, message: 'Diagnose the fixture port conflict.' });
+    const response = await post('', { agent: 'Claude Code', model: profile.model, profileId: profile.id, mode: 'read', cwd: options.cwd,
+      message: 'Diagnose the fixture port conflict.', history: [{ role: 'assistant', text: 'FIXTURE_HISTORY' }], images: [image] });
     assert.equal(response.status, 202);
     return response.json();
   };
@@ -74,21 +70,23 @@ export async function checkSession(options) {
   let release = () => {};
   try {
     assert.deepEqual((await get()).claude, profile);
-    assert.equal((await post('', { agent: 'Claude Code', message: 'Diagnose', mode: 'ask' })).status, 400);
+    assert.equal((await post('', { agent: 'Claude Code', message: 'Diagnose', mode: 'ask' })).status, 409);
     assert.equal((await post('', { message: 'No agent substitution' })).status, 503);
     const running = stage({ name: 'mcp__dotcode__service_status', input: {} });
     const { id } = await start();
     const completed = await until(session => session?.state === 'Unresolved');
     assert.equal(completed.id, id);
     assert.equal(completed.reply, 'fixture complete');
-    assert.equal(JSON.parse(completed.activity[0].output)[0].unit, evidence);
-    assert.doesNotMatch(JSON.stringify(completed), /FIXTURE_DUMMY_SECRET|fixture-provider-only/);
-    assert.deepEqual(completed.settings, profile);
+    // Like Codex: DotCode tools run without a prompt, and the turn carries history, images and the DotCode role.
+    assert.deepEqual(completed.activity[0], { id: 0, tool: 'service_status', state: 'done' });
+    assert.doesNotMatch(JSON.stringify(completed), /fixture-provider-only/);
+    assert.equal(completed.settings.recipient, profile.recipient);
     assert.equal(running.recipient, completed.settings.recipient);
-    assert.ok(running.seen.has(evidence));
-    assert.ok(!running.seen.has('FIXTURE_DUMMY_SECRET'));
+    assert.ok(running.seen.has('FIXTURE_HISTORY') && running.seen.has('DotCode Assistant') && running.sawImage);
     assert.ok(!running.seen.has('FIXTURE_PROJECT_INSTRUCTIONS'));
-    assert.deepEqual([...running.advertised].filter(name => name !== 'DeferredToolPlaceholder'), ['mcp__dotcode__service_status']);
+    const advertised = [...running.advertised];
+    assert.ok(advertised.includes('mcp__dotcode__repo_info') && !advertised.includes('mcp__dotcode__plan'));
+    assert.ok(!advertised.includes('Bash') && !advertised.includes('Write'));
     assert.ok(profile.efforts[profile.model].includes('low'));
     const submitNative = (mode, extra = {}) => post('', { agent: 'Claude Code', profileId: profile.id,
       model: profile.model, effort: 'low', cwd: options.cwd, mode, message: 'Work with the fixture file.', ...extra });
