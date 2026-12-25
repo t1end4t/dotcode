@@ -2,6 +2,8 @@
 
 Two tools manage the machine: `nixos-conf` (NixOS and Home Manager) and DotCode. Nix manages the base system: drivers, Docker, nix-ld, networking, fonts, the desktop, and `nodejs`. DotCode manages AI and development tools that change frequently: CLIs, skills, plugins, subagents, MCP servers, services, LLM runtimes, and Models. DotCode never modifies `nixos-conf`. If something is needed at the system level, such as the CUDA toolkit, DotCode only notifies the user.
 
+> [ADR 0006](0006-navigate-by-lifecycle-not-kind.md) supersedes this ADR where it treats `service` as a Component Kind or assigns Model management to DotCode. A Service has its own runtime identity; DotCode uses Model references only for Service diagnosis. The original decisions below are retained for history.
+
 ## New Kinds
 
 | Kind | Store | Activation |

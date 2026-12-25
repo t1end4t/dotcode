@@ -1,6 +1,6 @@
 # DotCode
 
-A local dashboard for finding, installing, and managing GitHub repositories that provide CLIs, desktop apps, skills, plugins, subagents, and MCP servers for coding agents. It also manages services and Models for local LLMs. Nix manages the base system; that is outside DotCode’s scope.
+A local dashboard for finding, installing, and managing GitHub repositories that provide CLIs, desktop apps, skills, plugins, subagents, and MCP servers for coding agents. It also manages Services, including those that run local Models. Model management is outside DotCode’s scope. Nix manages the base system; that is outside DotCode’s scope.
 
 ## Library
 
@@ -23,7 +23,7 @@ An installable part of the repository a Card points to, with exactly one Kind. A
 _Avoid_: part, module, package
 
 **Kind**:
-The classification of a Component: `cli`, `desktop-app`, `skill`, `mcp`, `plugin`, `subagent`, or `service`. Hook and library are not Kinds: DotCode recognizes them but does not install them.
+The classification of a Component: `cli`, `desktop-app`, `skill`, `mcp`, `plugin`, or `subagent`. Hook and library are not Kinds: DotCode recognizes them but does not install them.
 _Avoid_: type, category (categories are used to organize Cards)
 
 ## Installation
@@ -62,8 +62,14 @@ _Avoid_: lock, freeze
 
 ## Local Machine
 
+**Service**:
+A background workload with its own identity, even when stopped. A Service is neither a running process nor a Component Kind. DotCode can observe a Service without managing it or knowing which Component it runs.
+
+**Relation graph**:
+The set of verified relationships that identify which Components a Service runs or uses.
+
 **Model**:
-A local LLM weights file and any companion files, such as `mmproj`. A Model is registered in place, is not kept in the Store, and is not a Card.
+A local LLM weights file and any companion files, such as `mmproj`, that a tool or Service can use. A Model is not a Card or a Component.
 _Avoid_: weights, checkpoint
 
 **Unmanaged**:
