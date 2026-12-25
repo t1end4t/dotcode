@@ -8,11 +8,11 @@ import { promisify } from 'node:util';
 const exec = promisify(execFile);
 
 // Use the command the user already runs, including package-manager shims.
-export async function findInstalledCodex(searchPath = process.env.PATH ?? '') {
+export async function findInstalledAgent(name, searchPath = process.env.PATH ?? '') {
   for (const directory of searchPath.split(path.delimiter)) {
     // npm prepends dependency shims; only use the user's independently installed CLI.
     if (!path.isAbsolute(directory) || path.normalize(directory).split(path.sep).includes('node_modules')) continue;
-    const command = path.join(directory, 'codex');
+    const command = path.join(directory, name);
     try {
       if (!(await stat(command)).isFile()) continue;
       await access(command, constants.X_OK);
@@ -22,6 +22,8 @@ export async function findInstalledCodex(searchPath = process.env.PATH ?? '') {
     }
   }
 }
+
+export const findInstalledCodex = searchPath => findInstalledAgent('codex', searchPath);
 
 export async function nativeCodex(binary, env = process.env) {
   if (!path.isAbsolute(binary)) throw new Error('Use an absolute Codex executable path.');

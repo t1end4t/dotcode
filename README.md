@@ -20,7 +20,7 @@ npm install
 npm run dev
 ```
 
-The development server opens **http://127.0.0.1:3000**. To set up Codex credentials, see [Ask the Assistant](#ask-the-assistant).
+The development server opens **http://127.0.0.1:3000**. For Codex and Claude Code connections, see [Ask the Assistant](#ask-the-assistant).
 
 For production:
 
@@ -60,12 +60,18 @@ existing Card without starting from the Library. **Prepare migration** in a save
 Unmanaged draft opens an editable chat request with the current installation and
 replacement source.
 
-Open the local app and send a message. DotCode
+Open the model picker next to Send, choose the **Codex** or **Claude Code** icon on the left, then pick a model. Switching agents after a message starts a separate conversation, without sending the previous transcript.
+
+**Claude Code** uses the Claude Agent SDK with the `claude` executable on the server `PATH` (`DOTCODE_CLAUDE_BINARY` selects another). Like Orca, DotCode asks that CLI for its models, effort levels and applied settings at startup with control messages only, no model turn. It passes your existing connection (`ANTHROPIC_BASE_URL` plus `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`), model aliases (`ANTHROPIC_MODEL`, `ANTHROPIC_DEFAULT_*_MODEL`) and effort from the server environment or `~/.claude/settings.json`. No DotCode key is needed. Subscription login, cloud profiles, credential helpers, hooks, plugins, memory and project settings are not loaded. For a gateway, only aliases you configured for Claude Code are listed, and on a loopback gateway only those still in its public `/v1/models` catalog. Restart DotCode after changing aliases or the connection; a removed selection requires a new choice.
+
+Review the recipient and billing in the model picker; selecting a Claude model confirms the route. Claude works in the conversation's folder with its native Read, Glob and Grep tools, plus Edit, Write and Bash in **Ask before changes**. Each tool call pauses for **Approve** or **Reject**; approval covers that call only, and its result goes to your provider. Claude turns do not send attachments or earlier messages. Stop cancels the turn; Reconnect reads it without resending.
+
+**Codex** is the default. DotCode
 finds `codex` on the server `PATH` (including package-manager shims) and starts
 `codex app-server`; `DOTCODE_CODEX_BINARY` selects another trusted executable. DotCode
 does not sign in, read credentials, or override Codex's provider or billing route; if
 Codex is configured for a local router, the Session uses it. The composer shows the
-model and effort for the conversation; choose from the models your Codex configuration
+model and effort for the conversation (your configured defaults from `config/read`, per folder); choose from the models your Codex configuration
 lists, or type any model ID your provider accepts. Effort offers only the levels the
 selected model supports. The shield button switches between **Ask before changes** and
 **Read only**.

@@ -11,7 +11,7 @@ export type Message = { role: 'user' | 'assistant'; text: string; references?: C
   turnId?: string; steps?: Activity[]; plan?: PlanStep[]; automatic?: boolean; planIds?: string[]; choices?: Choice[]; choiceGeneration?: number; submittedContext?: SubmittedContext; installResult?: { launchers: string[] }; interrupted?: boolean };
 export type SessionOptions = { model?: string; effort?: string; mode: 'ask' | 'read'; cwd?: string };
 export type PendingTurn = { id: string; user: Message; scope: string; choiceGeneration: number; submittedContext?: SubmittedContext };
-type Chat = { options?: SessionOptions; pending?: PendingTurn; id: string; messages: Message[]; scope: ChatScope; contextRepo: string | null; draft: string; draftImages?: ChatImage[] };
+type Chat = { agent?: 'Claude Code' | 'Codex'; claudeModel?: string; options?: SessionOptions; pending?: PendingTurn; id: string; messages: Message[]; scope: ChatScope; contextRepo: string | null; draft: string; draftImages?: ChatImage[] };
 export type ChatHistory = { activeId: string; chats: Chat[] };
 export const chatHistoryKey = 'dotcode_chat_history_v1';
 
@@ -50,6 +50,7 @@ const validMessage = (item: any) => item && ['user', 'assistant'].includes(item.
 export function readChatHistory(raw: string | null): ChatHistory {
   const saved = JSON.parse(raw ?? '{"chats":[]}');
   if (!saved || !list(saved.chats, chat => chat && string(chat.id) && nullableString(chat.contextRepo) && list(chat.messages, validMessage)
+    && optional(chat.agent, agent => agent === 'Claude Code' || agent === 'Codex') && optional(chat.claudeModel, string)
     && optional(chat.options, o => o && ['read', 'ask'].includes(o.mode) && optional(o.model, string) && optional(o.effort, string) && optional(o.cwd, string))
     && optional(chat.pending, p => p && string(p.id) && validMessage(p.user) && p.user.role === 'user' && string(p.scope)
       && generation(p.choiceGeneration) && optional(p.submittedContext, validAttachments))

@@ -398,6 +398,12 @@ try {
   const picker = '#assistant .ap-picker-trigger[aria-haspopup]';
   click(picker);
   command('wait', '--text', 'router-alias');
+  assert.equal(evaluate('return !!document.querySelector(".ap-dock-header select");'), false);
+  click('.ap-picker-agents [aria-label="Claude Code"]');
+  command('wait', '--selector', '.ap-picker-list[aria-label="Claude Code models"]');
+  assert.equal(evaluate('return !!document.querySelector(".ap-picker-effort-row input");'), false);
+  click('.ap-picker-agents [aria-label="Codex"]');
+  assert.equal(evaluate('return window.__chatRequests.length;'), 0, 'Browsing agents never starts work');
   assert.match(evaluate(`return document.querySelector('${picker}').textContent;`), /Fixture default.*Low/);
   click('#assistant .ap-picker-list li:nth-child(3) button');
   assert.match(evaluate(`return document.querySelector('${picker}').textContent;`), /router-alias/);

@@ -9,13 +9,13 @@ const labels = {
   list_unmanaged: "Check unmanaged installations", existing_service_status: "Check existing user service",
   plan: "Prepare a Plan for review", plan_status: "Check Plan status",
 };
-export type Activity = { id: number; tool?: keyof typeof labels; kind?: "command" | "file"; title?: string;
+export type Activity = { id: number; tool?: keyof typeof labels; kind?: "command" | "file" | "read"; title?: string;
   state: "running" | "done" | "failed" | "declined"; output?: string; diff?: string };
 export type PlanStep = { step: string; status: "pending" | "inProgress" | "completed" };
 
 const fileName = (paths = "") => paths.split(", ").map(file => file.split("/").at(-1)).join(", ");
 const stepLabel = (step: Activity) => step.tool ? labels[step.tool] ?? "Tool action"
-  : step.kind === "file" ? `Edit ${fileName(step.title)}` : step.kind === "command" ? step.title || "Run command" : "Tool action";
+  : step.kind === "file" ? `Edit ${fileName(step.title)}` : step.kind === "read" ? `Read ${fileName(step.title)}` : step.kind === "command" ? step.title || "Run command" : "Tool action";
 const stateLabel = { running: "Running", done: "Done", failed: "Failed", declined: "Declined" };
 
 // Unified diff with added and removed lines marked; file headers stay plain.

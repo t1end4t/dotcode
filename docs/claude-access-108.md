@@ -71,6 +71,8 @@ Safe fallback: filtered scoped diagnostics with changes performed explicitly by 
 
 ## Isolated Session integration — #115
 
-With project dependencies installed, run `direnv exec . sh tests/check-claude-session.sh` from the repo root. This reuses the pinned SDK and mock provider in a private network namespace, with no Codex launcher or real credentials. The existing local Session API exposes the fixture profile, starts work independently of its HTTP response, reconnects through GET without replay, and aborts the SDK/provider request on Stop. The test checks that the broker returns the port-conflict marker without transmitting the adjacent secret or project instructions.
+With project dependencies installed, run `direnv exec . sh tests/check-claude-session.sh` from the repo root. This reuses the pinned SDK and mock provider in a private network namespace, with no Codex launcher or real credentials. The test uses the same Claude connection discovery and diagnostic loop as the main server with a synthetic bearer, model alias and gateway path. The existing local Session API exposes the fixture profile, starts work independently of its HTTP response, reconnects through GET without replay, and aborts the SDK/provider request on Stop. The test checks that the broker returns the port-conflict marker without transmitting the adjacent secret or project instructions.
 
 This fixture is not registered by production startup. It does not certify a production access mode, billing route, native configuration, repair, browser flow, or restart recovery.
+
+Browser demo: `direnv exec . sh tests/check-claude-session.sh --demo`, then open `http://127.0.0.1:3002` (override with `PORT`). The launcher builds the dock and exposes it via a private Unix socket relay; Claude and the mock provider stay in the isolated network namespace. The demo has no Codex launcher, uses disposable app state, and sends composer text only.

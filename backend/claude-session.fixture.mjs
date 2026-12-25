@@ -1,57 +1,65 @@
 import assert from 'node:assert/strict';
+import { connect, createServer } from 'node:net';
 import { once } from 'node:events';
-import { readFile, writeFile } from 'node:fs/promises';
+import { access, readFile, writeFile } from 'node:fs/promises';
 import express from 'express';
+import { nativeClaude } from './claude-native.mjs';
 import { attachApi } from './api.mjs';
 
-export async function checkSession({ query, createSdkMcpServer, tool, cwd, env, model, stage }) {
-  const evidence = 'FIXTURE_PORT_CONFLICT';
-  const journal = `${cwd}/journal`;
-  await writeFile(journal, `${evidence}\nFIXTURE_DUMMY_SECRET\n`);
+async function fixture({ cwd, env, model }) {
   await writeFile(`${cwd}/CLAUDE.md`, 'FIXTURE_PROJECT_INSTRUCTIONS');
-  const profile = { agent: 'Claude Code', model, effort: 'medium', recipient: new URL(env.ANTHROPIC_BASE_URL).origin,
-    billing: 'Mock provider (no billing)', configuration: 'Isolated fixture only' };
-  const diagnose = async ({ message, signal, onActivity }) => {
-    const name = 'mcp__fixture__port_status';
-    const mcp = createSdkMcpServer({ name: 'fixture', tools: [tool('port_status', 'Inspect the fixture journal', {}, async () => {
-      signal.throwIfAborted();
-      const output = (await readFile(journal, { encoding: 'utf8', signal })).split('\n').includes(evidence) ? evidence : 'Not found';
-      onActivity({ id: 0, title: 'Inspect fixture journal', output, state: 'done' });
-      return { content: [{ type: 'text', text: output }] };
-    })] });
-    const abortController = new AbortController();
-    const abort = () => abortController.abort();
-    signal.addEventListener('abort', abort, { once: true });
-    async function* prompt() {
-      yield { type: 'user', message: { role: 'user', content: message }, parent_tool_use_id: null };
-    }
-    try {
-      signal.throwIfAborted();
-      for await (const event of query({ prompt: prompt(), options: {
-        cwd, env, model, effort: profile.effort, abortController, settingSources: [], strictMcpConfig: true,
-        persistSession: false, settings: { autoMemoryEnabled: false }, tools: [], allowedTools: [name],
-        mcpServers: { fixture: mcp }, permissionMode: 'dontAsk', maxTurns: 3,
-      } })) {
-        if (event.type === 'system' && event.subtype === 'init' &&
-            (event.model !== model || event.permissionMode !== 'dontAsk' || event.apiKeySource !== 'ANTHROPIC_API_KEY')) {
-          throw new Error('The SDK did not select the fixture profile.');
-        }
-        if (event.type === 'result' && event.subtype === 'success' && !event.is_error) return { reply: event.result };
-      }
-      throw new Error('Fixture turn did not complete.');
-    } finally {
-      signal.removeEventListener('abort', abort);
-    }
+  await writeFile(`${cwd}/journal`, 'FIXTURE_PORT_CONFLICT\nFIXTURE_DUMMY_SECRET\n');
+  process.env.ANTHROPIC_BASE_URL = `${env.ANTHROPIC_BASE_URL}/gateway`;
+  process.env.ANTHROPIC_AUTH_TOKEN = 'fixture-provider-only';
+  process.env.ANTHROPIC_DEFAULT_OPUS_MODEL = model;
+  const runtime = await nativeClaude();
+  assert.ok(runtime.profile, runtime.reason);
+  return { ...runtime, profile: { ...runtime.profile, demo: true, billing: 'Mock provider (no billing)' },
+    diagnose: args => runtime.diagnose({ ...args, services: async () => {
+      const [unit, secretFile] = (await readFile(`${cwd}/journal`, 'utf8')).split('\n');
+      return { services: [{ unit, state: 'failed', port: 8080, listening: true, secretFile }] };
+    } }),
   };
+}
+
+export async function serveDemo(options) {
+  const runtime = await fixture(options);
   const app = express();
-  const dispose = attachApi(app, { directory: '/fixture/dotcode', claudeFixture: { profile, diagnose } });
+  attachApi(app, { directory: "/fixture/dotcode", claudeRuntime: {
+    ...runtime,
+    diagnose(args) {
+      options.stage({ name: "mcp__dotcode__service_status", input: {} }, () => new Promise(resolve => setTimeout(resolve, 3000)));
+      return runtime.diagnose(args);
+    },
+  } });
+  app.use(express.static("/app/dist"));
+  const server = app.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  createServer(client => {
+    const target = connect(server.address().port, "127.0.0.1");
+    client.on("error", () => target.destroy());
+    target.on("error", () => client.destroy());
+    client.on("close", () => target.destroy());
+    target.on("close", () => client.destroy());
+    client.pipe(target).pipe(client);
+  }).listen("/bridge/demo.sock");
+  await new Promise(resolve => server.once("close", resolve));
+}
+
+export async function checkSession(options) {
+  const claudeRuntime = await fixture(options);
+  const { profile } = claudeRuntime;
+  const { stage } = options;
+  const evidence = "FIXTURE_PORT_CONFLICT";
+  const app = express();
+  const dispose = attachApi(app, { directory: '/fixture/dotcode', claudeRuntime });
   const server = app.listen(0, '127.0.0.1');
   await once(server, 'listening');
   const url = `http://127.0.0.1:${server.address().port}/api/ai/session`;
   const post = (suffix, body) => fetch(url + suffix, { method: 'POST', headers: { 'content-type': 'application/json', connection: 'close' }, body: JSON.stringify(body) });
   const get = async () => (await fetch(url)).json();
   const start = async () => {
-    const response = await post('', { agent: 'Claude Code', message: 'Diagnose the fixture port conflict.' });
+    const response = await post('', { agent: 'Claude Code', model: profile.model, profileId: profile.id, message: 'Diagnose the fixture port conflict.' });
     assert.equal(response.status, 202);
     return response.json();
   };
@@ -65,24 +73,58 @@ export async function checkSession({ query, createSdkMcpServer, tool, cwd, env, 
   };
   let release = () => {};
   try {
-    assert.deepEqual((await get()).claudeFixture, profile);
+    assert.deepEqual((await get()).claude, profile);
     assert.equal((await post('', { agent: 'Claude Code', message: 'Diagnose', mode: 'ask' })).status, 400);
     assert.equal((await post('', { message: 'No agent substitution' })).status, 503);
-    const running = stage({ name: 'mcp__fixture__port_status', input: {} });
+    const running = stage({ name: 'mcp__dotcode__service_status', input: {} });
     const { id } = await start();
     const completed = await until(session => session?.state === 'Unresolved');
     assert.equal(completed.id, id);
     assert.equal(completed.reply, 'fixture complete');
-    assert.equal(completed.activity[0].output, evidence);
+    assert.equal(JSON.parse(completed.activity[0].output)[0].unit, evidence);
+    assert.doesNotMatch(JSON.stringify(completed), /FIXTURE_DUMMY_SECRET|fixture-provider-only/);
     assert.deepEqual(completed.settings, profile);
     assert.equal(running.recipient, completed.settings.recipient);
     assert.ok(running.seen.has(evidence));
     assert.ok(!running.seen.has('FIXTURE_DUMMY_SECRET'));
     assert.ok(!running.seen.has('FIXTURE_PROJECT_INSTRUCTIONS'));
-    assert.deepEqual([...running.advertised].filter(name => name !== 'DeferredToolPlaceholder'), ['mcp__fixture__port_status']);
+    assert.deepEqual([...running.advertised].filter(name => name !== 'DeferredToolPlaceholder'), ['mcp__dotcode__service_status']);
+    assert.ok(profile.efforts[profile.model].includes('low'));
+    const submitNative = (mode, extra = {}) => post('', { agent: 'Claude Code', profileId: profile.id,
+      model: profile.model, effort: 'low', cwd: options.cwd, mode, message: 'Work with the fixture file.', ...extra });
+    const file = `${options.cwd}/native-note`;
+    const write = { name: 'Write', input: { file_path: file, content: 'approved fixture' } };
+    for (const decision of ['decline', 'accept']) {
+      const observed = stage(write);
+      const started = await submitNative('ask');
+      assert.equal(started.status, 202);
+      const pending = await until(session => session.state !== 'Investigating');
+      assert.equal(pending.state, 'Approval needed', JSON.stringify(pending));
+      assert.equal(pending.settings.effort, 'low');
+      assert.equal(pending.approval.kind, 'file');
+      assert.ok(pending.approval.diff.includes('approved fixture'));
+      await assert.rejects(access(file), { code: 'ENOENT' });
+      const approval = `/${pending.id}/approval`;
+      assert.equal((await post(approval, { approvalId: pending.approval.id, decision: 'acceptForSession' })).status, 400);
+      assert.equal((await post(approval, { approvalId: pending.approval.id, decision })).status, 200);
+      const finished = await until(session => session.state === 'Unresolved');
+      assert.equal(finished.reply, 'fixture complete');
+      assert.ok(!observed.seen.has('FIXTURE_PROJECT_INSTRUCTIONS'));
+      assert.equal(finished.activity[0].state, decision === 'accept' ? 'done' : 'declined');
+      if (decision === 'accept') assert.equal(await readFile(file, 'utf8'), 'approved fixture');
+      else await assert.rejects(access(file), { code: 'ENOENT' });
+    }
+    const read = stage({ name: 'Read', input: { file_path: file } });
+    assert.equal((await submitNative('read')).status, 202);
+    const inspect = await until(session => session.state !== 'Investigating');
+    assert.equal(inspect.state, 'Approval needed');
+    assert.equal(inspect.approval.kind, 'read');
+    assert.equal((await post(`/${inspect.id}/approval`, { approvalId: inspect.approval.id, decision: 'accept' })).status, 200);
+    assert.equal((await until(session => session.state === 'Unresolved')).reply, 'fixture complete');
+    assert.ok(!read.advertised.has('Bash') && !read.advertised.has('Write') && !read.advertised.has('Edit'));
     const paused = new Promise(resolve => { release = resolve; });
     let disconnected;
-    const stopped = stage({ name: 'mcp__fixture__port_status', input: {}, before: response => {
+    const stopped = stage({ name: 'mcp__dotcode__service_status', input: {}, before: response => {
       disconnected = once(response, 'close');
       return paused;
     } });

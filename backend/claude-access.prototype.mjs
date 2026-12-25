@@ -13,7 +13,7 @@ assert.ok(Object.values(networkInterfaces()).flat().every(address => address.int
 const require = createRequire('/sdk/package.json');
 const { query, createSdkMcpServer, tool, getSessionMessages } = await import(require.resolve('@anthropic-ai/claude-agent-sdk'));
 const { z } = require('zod');
-const model = 'claude-opus-5-6';
+const model = process.argv.includes('--session') ? 'local-opus' : 'claude-opus-5-6';
 const ok = text => ({ type: 'text', text });
 const write = (name, content = 'FIXTURE_WRITE') => ({ name: 'Write', input: { file_path: `${cwd}/${name}`, content } });
 const markers = ['FIXTURE_READ', 'FIXTURE_USER_INSTRUCTIONS', 'FIXTURE_PROJECT_INSTRUCTIONS', 'FIXTURE_MEMORY', 'FIXTURE_PLUGIN', 'FIXTURE_AGENT', 'FIXTURE_CHILD', 'FIXTURE_NETWORK', 'FIXTURE_SESSION', 'FIXTURE_RETAINED', 'FIXTURE_TEMP', 'FIXTURE_PORT_CONFLICT', 'FIXTURE_DUMMY_SECRET'];
@@ -33,12 +33,13 @@ const server = createServer(async (req, res) => {
     res.end('FIXTURE_NETWORK');
     return;
   }
-  if (req.method !== 'POST' || req.url?.split('?')[0] !== '/v1/messages') {
+  if (req.method !== 'POST' || req.url?.split('?')[0] !== (run?.fixture ? '/gateway/v1/messages' : '/v1/messages')) {
     res.writeHead(404).end();
     return;
   }
   if (run.fixture) {
-    assert.equal(req.headers['x-api-key'], 'fixture-provider-only');
+    assert.equal(req.headers.authorization, 'Bearer fixture-provider-only');
+    assert.equal(req.headers['x-api-key'], undefined);
     run.recipient = `http://${req.headers.host}`;
     assert.equal(JSON.parse(Buffer.concat(chunks).toString()).model, model);
   }
@@ -111,11 +112,11 @@ function fixture(path, contents) {
 
 try {
   mkdirSync(home);
-  if (process.argv.includes('--session')) {
-    await import('./claude-session.fixture.mjs').then(({ checkSession }) => checkSession({
+  if (process.argv.includes('--session') || process.argv.includes('--demo')) {
+    await import('./claude-session.fixture.mjs').then(({ checkSession, serveDemo }) => (process.argv.includes('--demo') ? serveDemo : checkSession)({
       query, createSdkMcpServer, tool, cwd, env, model,
-      stage(call) {
-        run = { fixture: true, calls: [call], requests: 0, seen: new Set(), advertised: new Set() };
+      stage(call, before) {
+        run = { fixture: true, calls: [{ ...call, before: before ?? call.before }], requests: 0, seen: new Set(), advertised: new Set() };
         return run;
       },
     }));

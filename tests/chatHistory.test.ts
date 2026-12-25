@@ -30,3 +30,13 @@ test('image-only turns persist names without saving image bytes or draft attachm
   assert.deepEqual(restored.messages[0].images, [{ name: image.name }]);
   assert.deepEqual(restored.pending?.user.images, [{ name: image.name }]);
 });
+
+test('reload keeps a Claude turn on its chosen agent and model', () => {
+  const chat = newChat();
+  chat.agent = 'Claude Code';
+  chat.claudeModel = 'local-opus';
+  chat.pending = { id: 'pending', user: { role: 'user', text: 'Check services' }, scope: 'claude', choiceGeneration: 0 };
+  const saved = writeChatHistory({ activeId: chat.id, chats: [chat] });
+  assert.deepEqual(readChatHistory(saved).chats[0], chat);
+  assert.throws(() => readChatHistory(saved.replace('Claude Code', 'unknown')), /Invalid chat history/);
+});

@@ -15,7 +15,6 @@ import { validBinary } from './mise.mjs';
 import { attachMcp, fileBearer, newBearer } from './mcp.mjs';
 import { answerChat } from './chat.mjs';
 import { listAppServerModels } from './codex-app-server.mjs';
-import { tmpdir } from 'node:os';
 
 const maxImageBytes = 5 * 1024 ** 2;
 const maxTurnImageBytes = 2 * maxImageBytes;
@@ -179,8 +178,7 @@ export function attachApi(app, {
   fetchRelease = globalThis.fetch,
   installerOptions = {},
   launchAppServer = /** @type {Awaited<ReturnType<typeof import('./codex-native.mjs').nativeCodex>>} */ (undefined),
-  // Test harness injection only; server startup never configures this mock route.
-  claudeFixture = undefined,
+  claudeRuntime = /** @type {Awaited<ReturnType<typeof import('./claude-native.mjs').nativeClaude>>} */ (undefined),
   sessionUnavailable = 'No verified Codex app-server launcher is configured.',
 } = {}) {
   directory = path.resolve(directory);
@@ -453,48 +451,77 @@ export function attachApi(app, {
   const sessionApi = '/api/ai/session';
   const modelId = value => typeof value === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$/.test(value);
   const effortId = value => typeof value === 'string' && /^[a-z][a-z0-9_-]{0,31}$/.test(value);
-  // ponytail: one-minute cache of Codex's catalog; refresh sooner only if users edit config often.
+  const sessionFolder = async cwd => {
+    if (cwd !== undefined && (typeof cwd !== 'string' || cwd.length > 4096)) throw new Error();
+    const requested = !cwd || cwd === '~' ? homedir() : cwd.startsWith('~/') ? path.join(homedir(), cwd.slice(2)) : cwd;
+    if (!path.isAbsolute(requested)) throw new Error();
+    const folder = await realpath(requested);
+    if (!(await stat(folder)).isDirectory()) throw new Error();
+    return folder;
+  };
+  // One snapshot for the selected folder. Switching folders can change the native configuration.
   let modelCatalog;
-  const codexModels = () => {
-    if (modelCatalog && Date.now() - modelCatalog.at < 60_000) return modelCatalog.list;
-    const list = listAppServerModels({ launch: launchAppServer, cwd: tmpdir(), signal: AbortSignal.timeout(15000) })
-      .then(models => models.filter(entry => entry && entry.hidden !== true && modelId(entry.model)).slice(0, 200).map(entry => ({
-        model: entry.model,
-        name: typeof entry.displayName === 'string' && entry.displayName.trim() ? entry.displayName.trim().slice(0, 100) : entry.model,
-        isDefault: entry.isDefault === true,
-        defaultEffort: effortId(entry.defaultReasoningEffort) ? entry.defaultReasoningEffort : null,
-        efforts: [...new Set((Array.isArray(entry.supportedReasoningEfforts) ? entry.supportedReasoningEfforts : [])
-          .map(option => option?.reasoningEffort).filter(effortId))].slice(0, 12),
-      })));
-    modelCatalog = { at: Date.now(), list };
+  const codexModels = cwd => {
+    if (modelCatalog?.cwd === cwd) return modelCatalog.list;
+    const list = listAppServerModels({ launch: launchAppServer, cwd, signal: AbortSignal.timeout(15000) })
+      .then(({ models, model, effort }) => {
+        const configured = modelId(model) ? model : null;
+        const rows = [];
+        for (const entry of models) {
+          const id = entry?.model ?? entry?.id;
+          if (!modelId(id) || entry.hidden === true) continue;
+          const isDefault = configured ? id === configured : entry.isDefault === true;
+          const efforts = [...new Set((Array.isArray(entry.supportedReasoningEfforts) ? entry.supportedReasoningEfforts : [])
+            .map(option => option?.reasoningEffort).filter(effortId))].slice(0, 12);
+          const defaultEffort = isDefault && effortId(effort) ? effort : entry.defaultReasoningEffort;
+          rows.push({ model: id, name: typeof entry.displayName === 'string' && entry.displayName.trim() ? entry.displayName.trim().slice(0, 100) : id,
+            isDefault, defaultEffort: effortId(defaultEffort) ? defaultEffort : null, efforts });
+        }
+        if (configured && !rows.some(row => row.isDefault) && !models.some(row => (row?.model ?? row?.id) === configured)) {
+          rows.unshift({ model: configured, name: configured, isDefault: true, defaultEffort: effortId(effort) ? effort : null, efforts: [] });
+        }
+        return rows;
+      });
+    modelCatalog = { cwd, list };
     list.catch(() => { if (modelCatalog?.list === list) modelCatalog = undefined; });
     return list;
   };
-  app.get('/api/ai/models', localUi, async (_req, res) => {
+  app.get('/api/ai/models', localUi, async (req, res) => {
     if (!launchAppServer) return res.status(503).json({ error: sessionUnavailable });
-    try { res.json({ models: await codexModels() }); }
+    let folder;
+    try { folder = await sessionFolder(req.query.cwd); }
+    catch { return res.status(400).json({ error: 'Choose an existing folder for this session.' }); }
+    try { res.json({ models: await codexModels(folder) }); }
     catch { res.status(502).json({ error: 'Codex could not list models. Check your Codex configuration.' }); }
   });
   const publicSession = ({ id, state, goal, cwd, activity, plan, approval, settings, reply, error, choices, plans, turnId }) =>
     ({ id, state, goal, cwd, activity: activity.filter(Boolean), plan, approval, settings, reply, error, choices, plans, turnId });
-  app.get(sessionApi, localUi, (_req, res) => res.json({ available: Boolean(launchAppServer || claudeFixture),
-    ...(claudeFixture && { claudeFixture: claudeFixture.profile }),
+  app.get(sessionApi, localUi, (_req, res) => res.json({ available: Boolean(launchAppServer || claudeRuntime?.profile),
+    claude: claudeRuntime?.profile, claudeReason: claudeRuntime?.reason,
     ...(launchAppServer?.profile && { profile: launchAppServer.profile }),
-    ...(!launchAppServer && !claudeFixture && { reason: sessionUnavailable }),
+    ...(!launchAppServer && { reason: sessionUnavailable }),
     session: diagnostic ? publicSession(diagnostic) : null }));
   app.post(sessionApi, localUi, express.json({ limit: Math.ceil(maxTurnImageBytes / 3) * 4 + 128 * 1024 }), async (req, res) => {
     const agent = req.body?.agent;
     if (agent !== undefined && agent !== 'Claude Code') return res.status(400).json({ error: 'Unknown Session agent.' });
-    const claude = agent === 'Claude Code' ? claudeFixture : undefined;
+    const claude = agent && claudeRuntime?.profile ? claudeRuntime : undefined;
     if (agent && !claude) return res.status(503).json({ error: 'No verified Claude Code profile is configured.' });
     if (!agent && !launchAppServer) return res.status(503).json({ error: sessionUnavailable });
     if (!localOrigin(req)) return res.status(403).json({ error: 'The Assistant requires a loopback connection.' });
     const { message, mode, model, effort, turnId, cwd, githubUrls = [], history = [], workspace = [], installCardId, images = [] } = req.body ?? {};
     // Plain diagnostic requests still have no workspace access. Only the dock opts into tools.
-    const allowed = claude ? ['message', 'agent'] : mode === undefined ? ['message'] : ['message', 'mode', 'model', 'effort', 'turnId', 'cwd', 'githubUrls', 'history', 'workspace', 'installCardId', 'images'];
+    const allowed = claude ? ['message', 'agent', 'turnId', 'model', 'profileId', 'effort', 'cwd', 'mode'] : mode === undefined ? ['message'] : ['message', 'mode', 'model', 'effort', 'turnId', 'cwd', 'githubUrls', 'history', 'workspace', 'installCardId', 'images'];
     if (![undefined, 'read', 'ask'].includes(mode) || Object.keys(req.body ?? {}).some(key => !allowed.includes(key)) ||
         (model !== undefined && !modelId(model)) || (effort !== undefined && !effortId(effort)) || (turnId !== undefined && (typeof turnId !== 'string' || !/^[\w-]{1,100}$/.test(turnId)))) {
       return res.status(400).json({ error: 'Invalid Session settings.' });
+    }
+    if (claude) {
+      if (mode ? (!claude.profile.nativeTools || !cwd) : cwd !== undefined) return res.status(400).json({ error: 'Native Claude tools require a supported CLI and an explicit folder.' });
+      if (req.body.profileId !== claude.profile.id || !await claude.current()) {
+        return res.status(409).json({ error: 'Claude Code connection changed. Restart DotCode and review the profile before sending.' });
+      }
+      if (!claude.profile.models.includes(model)) return res.status(400).json({ error: 'Choose a configured Claude Code model.' });
+      if (effort && !claude.profile.efforts[model].includes(effort)) return res.status(400).json({ error: 'Claude Code does not offer this effort for this model.' });
     }
     if (!validChatImages(images)) {
       return res.status(400).json({ error: 'Attach up to 4 PNG, JPEG or WebP images (5 MiB each, 10 MiB total).' });
@@ -518,17 +545,12 @@ export function attachApi(app, {
     // The dock always runs Codex in a real folder; default to home until the user picks one.
     let folder;
     if (mode) {
-      try {
-        if (cwd !== undefined && (typeof cwd !== 'string' || cwd.length > 4096)) throw new Error();
-        const requested = !cwd || cwd === '~' ? homedir() : cwd.startsWith('~/') ? path.join(homedir(), cwd.slice(2)) : cwd;
-        if (!path.isAbsolute(requested)) throw new Error();
-        folder = await realpath(requested);
-        if (!(await stat(folder)).isDirectory()) throw new Error();
-      } catch { return res.status(400).json({ error: 'Choose an existing folder for this session.' }); }
+      try { folder = await sessionFolder(cwd); }
+      catch { return res.status(400).json({ error: 'Choose an existing folder for this session.' }); }
     }
     // Unlisted models stay allowed: providers and routers may accept aliases Codex does not advertise.
-    if (effort) {
-      const models = await codexModels().catch(() => null);
+    if (effort && !claude) {
+      const models = await codexModels(folder).catch(() => null);
       const listed = models?.find(entry => model ? entry.model === model : entry.isDefault);
       const efforts = listed ? listed.efforts : models?.flatMap(entry => entry.efforts);
       if (efforts?.length && !efforts.includes(effort)) return res.status(400).json({ error: `Codex does not offer ${effort} effort for this model.` });
@@ -537,9 +559,10 @@ export function attachApi(app, {
     const controller = new AbortController();
     // ponytail: 30-minute ceiling per turn, including time spent waiting for approval.
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(mode ? 30 * 60_000 : 120000)]);
-    const names = mode === 'ask' ? [...readTools, 'plan', 'plan_status'] : mode === 'read' ? readTools : [];
+    const names = claude ? [] : mode === 'ask' ? [...readTools, 'plan', 'plan_status'] : mode === 'read' ? readTools : [];
     const scope = { token: newBearer(), tools: names, detectedCards: new Map(), planIds: new Set(), signal };
-    const run = diagnostic = { id: randomUUID(), turnId, controller, scope: claude ? undefined : scope, state: 'Investigating', goal, cwd: folder, activity: [], plan: [], settings: claude?.profile ?? { agent: 'Codex', model: null, effort: null } };
+    const claudeEffort = claude && (effort ?? (claude.profile.efforts[model].includes(claude.profile.effort) ? claude.profile.effort : undefined));
+    const run = diagnostic = { id: randomUUID(), turnId, controller, scope: claude ? undefined : scope, state: 'Investigating', goal, cwd: folder, activity: [], plan: [], settings: claude ? { ...claude.profile, model, effort: claudeEffort } : { agent: 'Codex', model: null, effort: null } };
     const revoke = () => { run.scope = undefined; };
     const listener = addAbortListener(signal, revoke);
     run.work = (async () => {
@@ -576,7 +599,7 @@ export function attachApi(app, {
         }));
         // Each approval request pauses the turn until the UI answers through /approval.
         const onApproval = request => new Promise(resolve => {
-          if (signal.aborted) return resolve('decline');
+          if (signal.aborted || run.approval) return resolve('decline');
           const approvalId = randomUUID();
           run.approval = { id: approvalId, ...request };
           run.state = 'Approval needed';
@@ -592,7 +615,7 @@ export function attachApi(app, {
         });
         const onActivity = step => { if (!signal.aborted && step.id < 100) run.activity[step.id] = step; };
         const { reply, choices } = claude
-          ? await claude.diagnose({ message: goal, signal, onActivity })
+          ? await claude.diagnose({ message: goal, model, effort: claudeEffort, mode, folder, onApproval, signal, onActivity, services: whenIdle(() => installer.serviceStatus()) })
           : await answerChat({ message: goal, images, context, model, effort, token: scope.token, tools: names,
             cwd: folder, approvalPolicy: mode === 'ask' ? 'on-request' : 'never', onApproval,
             onPlan: plan => { if (!signal.aborted) run.plan = plan; },
@@ -619,8 +642,8 @@ export function attachApi(app, {
   });
   app.post(`${sessionApi}/:id/approval`, localUi, express.json({ limit: '2kb' }), (req, res) => {
     const { approvalId, decision } = req.body ?? {};
-    if (!diagnostic || diagnostic.id !== req.params.id || diagnostic.approval?.id !== approvalId) return res.status(404).json({ error: 'This approval is no longer pending.' });
-    if (!['accept', 'acceptForSession', 'decline'].includes(decision)) return res.status(400).json({ error: 'Choose accept or decline.' });
+    if (!diagnostic?.approval || diagnostic.id !== req.params.id || diagnostic.approval.id !== approvalId) return res.status(404).json({ error: 'This approval is no longer pending.' });
+    if (!['accept', 'acceptForSession', 'decline'].includes(decision) || (diagnostic.approval?.once && decision === 'acceptForSession')) return res.status(400).json({ error: 'Choose accept or decline.' });
     diagnostic.decide(decision);
     return res.json(publicSession(diagnostic));
   });
