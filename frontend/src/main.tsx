@@ -644,7 +644,7 @@ function Prototype({ catalog, dockedPreview = false }: { catalog?: ReturnType<ty
     return <section key={id} id={`plan-${id}`} className="chat-plan ap-review" data-pending={Boolean(reviewable && !busy)} tabIndex={-1} aria-label="Plan review">
       <header className="chat-plan-header">
         <span className="ap-section-label"><FileText size={15} aria-hidden="true" />{reviewable && !busy ? 'Proposed change' : 'Plan review'}</span>
-        {plan && <h3>{plan.action === 'terminal' ? 'Run terminal command' : plan.action === 'adopt-service' ? 'Adopt existing service' : plan.action === 'add-to-library' ? 'Add to Library' : 'components' in plan ? `Install ${plan.components.length} Components` : 'Review the requested change'}</h3>}
+        {plan && <h3>{plan.action === 'terminal' ? 'Run terminal command' : plan.action === 'adopt-service' ? 'Adopt existing service' : plan.action === 'repair-service' ? 'Repair service configuration' : plan.action === 'add-to-library' ? 'Add to Library' : 'components' in plan ? `Install ${plan.components.length} Components` : 'Review the requested change'}</h3>}
       </header>
       {plan && ('components' in plan
         ? <ul>{plan.components.map(component => <li key={component.componentId}>{component.description} Version <code>{displayVersion(component.version)}</code></li>)}</ul>

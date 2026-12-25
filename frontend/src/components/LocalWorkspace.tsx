@@ -1,4 +1,5 @@
 import React, { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 import { GitHubSearch, type RepositoryPicker } from './GitHubSearch';
 import { ArrowDownToLine, ArrowRight, Box, Check, ChevronDown, Cpu, FileCode2, HardDrive, Monitor, Paperclip, Play, Plus, RefreshCw, Search, Server, Square, Terminal, TriangleAlert, X } from 'lucide-react';
 import { workspaceDrag, type WorkspaceAttachment } from '../workspaceAttachment';
@@ -8,11 +9,13 @@ export function AttachReference({ item, onAttach, iconOnly = false }: { item: Wo
   return <button type="button" className={iconOnly ? 'icon-button' : 'text-button reference-attach'} aria-label={`Attach ${item.label} to chat`} title={iconOnly ? 'Attach to chat' : undefined} onClick={() => onAttach(item)}><Paperclip size={14} aria-hidden="true" />{!iconOnly && 'Attach to chat'}</button>;
 }
 
-export function WorkspaceDialog({ title, children, dialogRef, onClose }: { title: string; children: ReactNode; dialogRef: React.RefObject<HTMLDialogElement | null>; onClose?: () => void }) {
-  return <dialog ref={dialogRef} className="dialog workspace-dialog" aria-label={title} onClose={onClose}>
+export function WorkspaceDialog({ title, children, dialogRef, onClose, wide }: { title: string; children: ReactNode; dialogRef: React.RefObject<HTMLDialogElement | null>; onClose?: () => void; wide?: boolean }) {
+  // Portal out of draggable cards so text inside stays selectable.
+  const node = <dialog ref={dialogRef} className={`dialog workspace-dialog${wide ? ' wide' : ''}`} aria-label={title} onClose={onClose}>
     <header><h2>{title}</h2><button type="button" className="icon-button" aria-label={`Close ${title}`} onClick={() => dialogRef.current?.close()}><X size={18} /></button></header>
     {children}
   </dialog>;
+  return typeof document === 'undefined' ? node : createPortal(node, document.body);
 }
 
 function SearchField({ label, query, setQuery }: { label: string; query: string; setQuery: (value: string) => void }) {

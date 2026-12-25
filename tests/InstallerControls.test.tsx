@@ -26,6 +26,26 @@ test('adopted services link from the Library and expose only runtime and registr
   assert.doesNotMatch(html, /aria-label="(?:Enable|Remove|Start).*example\.service/);
 });
 
+test('a running service with configuration drift offers stop tracking instead of removal', () => {
+  const receipt: ServiceReceipt = { id: 'managed-unit', kind: 'service', name: 'dotcode-example.service', version: '1', status: 'conflict',
+    recipe: { backend: 'systemd', cliId: 'example', args: [], source: { githubUrl: INITIAL_ITEMS[0].githubUrl, subpath: '', ref: 'HEAD' } },
+    activations: { unit: { path: '/home/.config/systemd/user/dotcode-example.service', enabled: false } },
+    service: { state: 'active', management: 'conflict', error: 'Unit changed outside DotCode.' } };
+  const html = renderToStaticMarkup(<Services receipts={[receipt]} loaded onChanged={async () => {}} onAttach={() => {}} />);
+  assert.match(html, />Running<\/span>/);
+  assert.match(html, /1 running · 1 configured/);
+  assert.match(html, />Stop tracking<\/button>/);
+  assert.match(html, /Unit changed outside DotCode/);
+  assert.match(html, /aria-label="Stop dotcode-example.service" disabled=""/);
+  assert.doesNotMatch(html, /aria-label="Remove dotcode-example.service"/);
+  assert.doesNotMatch(html, /Repair configuration/);
+  const repairable: ServiceReceipt = { ...receipt, service: { state: 'inactive', management: 'ready', repair: '9router-non-tty' } };
+  const repairHtml = renderToStaticMarkup(<Services receipts={[repairable]} loaded onChanged={async () => {}} onAttach={() => {}} />);
+  assert.match(repairHtml, /DotCode configured 9router without <code>--tray<\/code>/);
+  assert.doesNotMatch(repairHtml, /Repair configuration/);
+  assert.doesNotMatch(repairHtml, /Stop tracking/);
+});
+
 test('AppImage Receipts show an unverified badge and a menu launcher switch', () => {
   const original = { ...INITIAL_ITEMS[0], installed: false };
   const saved = {

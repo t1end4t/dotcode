@@ -402,6 +402,7 @@ aside.assistant { --chat-ground: #1d1d1d; --chat-raised: #292929; --chat-edge: #
 .workspace-banner > div { flex: 1; min-width: 120px; }
 .workspace-banner p { color: #a6a6a6; font-size: 12px; }
 .workspace-dialog { width: min(520px, calc(100vw - 28px)); max-height: calc(100dvh - 32px); border-radius: 14px; }
+.workspace-dialog.wide { width: min(1100px, calc(100vw - 28px)); }
 .workspace-dialog > header { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding-bottom: 14px; border-bottom: 1px solid var(--line); }
 .workspace-dialog > header h2 { font-size: 19px; font-weight: 620; overflow-wrap: anywhere; }
 .workspace-form { display: grid; gap: 14px; padding-top: 16px; }
@@ -460,9 +461,11 @@ aside.assistant { --chat-ground: #1d1d1d; --chat-raised: #292929; --chat-edge: #
 .managed-service-grid .service-preview-card > footer { padding-top: 7px; }
 .managed-service-grid .workspace-disclosure[open] > :not(summary) { margin-block: 6px; }
 .service-port { margin: 0; color: #bbb; font-size: 12px; }
+.service-command { margin: 0; padding: 8px 10px; border: 1px solid rgb(255 255 255 / 8%); border-radius: 6px; background: rgb(0 0 0 / 30%); color: #ddd; font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; word-break: break-all; }
+.service-command::before { content: '$ '; color: #777; user-select: none; }
 .service-log-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
 .service-log-toolbar p { margin: 0; color: #bbb; font-size: 12px; }
-.service-journal { margin: 0; padding: 10px; max-height: 50dvh; max-width: 100%; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; border: 1px solid var(--line); border-radius: 8px; background: #171717; color: #ddd; font: 12px/1.6 'IBM Plex Mono', monospace; }
+.service-journal { margin: 0; padding: 10px; max-height: 65dvh; max-width: 100%; overflow: auto; user-select: text; cursor: text; white-space: pre-wrap; overflow-wrap: anywhere; border: 1px solid var(--line); border-radius: 8px; background: #171717; color: #ddd; font: 12px/1.6 'IBM Plex Mono', monospace; }
 
 .service-preview-card > header, .running-model > header { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
 .service-preview-card h2 { flex: 1; font-size: 17px; line-height: 1.3; }

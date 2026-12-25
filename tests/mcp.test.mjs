@@ -87,6 +87,14 @@ test('MCP answers read-only questions only with the owner-only bearer token', as
   const tools = (await call(2, 'tools/list')).tools;
   assert.deepEqual(tools.map(tool => tool.name), ['search', 'repo_info', 'detect', 'list_components', 'list_models', 'list_unmanaged', 'service_status', 'existing_service_status', 'plan', 'plan_status']);
   assert.ok(tools.every(tool => tool.annotations.readOnlyHint === (tool.name !== 'plan')));
+  assert.ok(tools.find(tool => tool.name === 'plan').inputSchema.properties.action.enum.includes('repair-service'));
+  const repair = { action: 'repair-service', componentId: 'not-installed' };
+  const unknownService = await call(3, 'tools/call', { name: 'plan', arguments: repair });
+  assert.ok(unknownService.isError);
+  assert.match(unknownService.content[0].text, /Choose a service or a CLI/);
+  const manualRepair = await post(`http://127.0.0.1:${port}/api/installer/plan`, {}, repair);
+  assert.equal(manualRepair.status, 400);
+  assert.match(manualRepair.body.error, /Propose this service change in Assistant/);
 
   const tool = async (name, args) => {
     const result = await call(3, 'tools/call', { name, arguments: args });
