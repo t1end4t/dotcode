@@ -323,7 +323,7 @@ export function attachApi(app, {
   // Opt in by name on both sides of MCP so the Assistant bearer cannot reach other tools.
   let diagnostic;
   const readTools = ['search', 'repo_info', 'detect', 'list_components', 'list_models', 'list_unmanaged', 'service_status', 'existing_service_status'];
-  const serviceActions = ['create-service', 'start', 'stop', 'enable', 'disable', 'autostart', 'uninstall', 'attach-model'];
+  const serviceActions = ['create-service', 'start', 'stop', 'enable', 'disable', 'autostart', 'uninstall', 'attach-model', 'repair-service'];
   const operations = [
     { name: 'search', description: 'Search GitHub repositories (or inspect one URL / owner/repo) with Detector badges, like DotCode Search.',
       inputSchema: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] },
@@ -358,13 +358,13 @@ export function attachApi(app, {
     { name: 'list_unmanaged', description: 'List Unmanaged CLIs, skills, subagents, plugins, user units and older apps with name and port conflict warnings. Display only.',
       inputSchema: { type: 'object', properties: {} },
       call: whenIdle(() => installer.unmanaged()) },
-    { name: 'service_status', description: 'Read user service state, declared TCP port, listener, login autostart and missing secret key names. Omit componentId to list services. Does not read logs or return secret values.',
+    { name: 'service_status', description: 'Read observed user service state, management conflicts, known repair eligibility, declared TCP port, listener, login autostart and missing secret key names. Omit componentId to list services. Does not read logs or return secret values.',
       inputSchema: { type: 'object', properties: { componentId: { type: 'string' } } },
       call: whenIdle(({ componentId }) => installer.serviceStatus(componentId)) },
     { name: 'existing_service_status', description: 'Check the actual systemd state and adoption eligibility of a named user .service unit. Does not expose arguments, environment or logs.',
       inputSchema: { type: 'object', additionalProperties: false, properties: { unit: { type: 'string' } }, required: ['unit'] },
       call: whenIdle(({ unit }) => installer.existingServiceStatus(unit)) },
-    { name: 'plan', readOnlyHint: false, description: 'Propose adding a repository, installing Components, repairing a launcher, or managing a service. Adoption registers an existing active user unit without restarting or editing it. The user approves the Plan; this tool never executes it.',
+    { name: 'plan', readOnlyHint: false, description: 'Propose adding a repository, installing Components, repairing a launcher, or managing a service. Use repair-service with the service Receipt ID when service_status reports a known repair. Adoption registers an existing active user unit without restarting or editing it. The user approves the Plan; this tool never executes it.',
       inputSchema: { type: 'object', additionalProperties: false, properties: {
         action: { type: 'string', enum: ['add-to-library', 'install', 'repair', 'adopt-service', 'unregister-service', ...serviceActions] }, githubUrl: githubUrlSchema,
         unit: { type: 'string', description: 'Exact existing user service name for adopt-service. Also provide the existing Library Card GitHub URL.' },
@@ -701,7 +701,7 @@ export function attachApi(app, {
     try {
       let body = req.body;
       let detection;
-      if (req.body?.action === 'adopt-service') throw new InstallerError('INVALID_INPUT', 'Propose adoption in Assistant and approve the Plan in DotCode.');
+      if (['adopt-service', 'repair-service'].includes(req.body?.action)) throw new InstallerError('INVALID_INPUT', 'Propose this service change in Assistant and approve the Plan in DotCode.');
       if (req.body?.action === 'install') {
         const cards = await loadCatalog() ?? [];
         const card = cards.find(card => typeof req.body.githubUrl === 'string' && catalogKey(card.githubUrl) === catalogKey(req.body.githubUrl));

@@ -167,10 +167,14 @@ export function createService({ home, run, optionalStat, checkParents, conflict,
     } finally { await handle.close(); }
   }
 
-  async function existingStatus(unit) {
-    if (!validExistingUnit(unit)) fail('INVALID_INPUT', 'Choose an existing systemd user service by its exact unit name.');
+  async function observe(unit) {
+    if (!validExistingUnit(unit)) fail('INVALID_INPUT', 'Choose a systemd user service by its exact unit name.');
     const stdout = await ctl('show', '--property=LoadState,FragmentPath,DropInPaths,ActiveState,UnitFileState,NeedDaemonReload', '--', unit);
-    const { LoadState, FragmentPath, DropInPaths, ActiveState, UnitFileState, NeedDaemonReload } = Object.fromEntries(stdout.split('\n').map(line => line.split(/=(.*)/s, 2)));
+    return Object.fromEntries(stdout.split('\n').map(line => line.split(/=(.*)/s, 2)));
+  }
+
+  async function existingStatus(unit, observed) {
+    const { LoadState, FragmentPath, DropInPaths, ActiveState, UnitFileState, NeedDaemonReload } = observed ?? await observe(unit);
     const file = existingPath(unit);
     // ponytail: one user-owned fragment; drop-ins, templates and aliases need their own verification.
     const fingerprint = LoadState === 'loaded' && FragmentPath === file && DropInPaths === '' && NeedDaemonReload === 'no'
@@ -191,24 +195,35 @@ export function createService({ home, run, optionalStat, checkParents, conflict,
     return { enabled: Boolean(info), autostart: Boolean(linkInfo) };
   }
 
-  async function inspect(receipt, installing) {
+  async function verifyActivation(receipt, observed, installing) {
     if (receipt.recipe.backend === 'systemd-existing') {
-      const { state, unitFileState, fingerprint } = await existingStatus(receipt.name);
+      const { unitFileState, fingerprint } = await existingStatus(receipt.name, observed);
       if (fingerprint !== receipt.recipe.fingerprint) fail('CONFLICT', `Existing unit ${receipt.name} changed or is unavailable. Unregister it before adopting it again.`);
-      return { state, enabled: true, autostart: unitFileState === 'enabled' };
+      return { enabled: true, autostart: unitFileState === 'enabled' };
     }
     const current = await activation(receipt, installing);
-    const stdout = await ctl('show', '--property=LoadState,FragmentPath,DropInPaths,ActiveState', '--', receipt.name);
-    const { LoadState, FragmentPath, DropInPaths, ActiveState } = Object.fromEntries(stdout.trimEnd().split('\n').map(line => line.split(/=(.*)/s, 2)));
-    if (current.enabled ? LoadState !== 'loaded' || FragmentPath !== target(receipt) || DropInPaths :
+    const { LoadState, FragmentPath, DropInPaths, ActiveState, NeedDaemonReload } = observed;
+    if (current.enabled ? LoadState !== 'loaded' || FragmentPath !== target(receipt) || DropInPaths !== '' || NeedDaemonReload !== 'no' :
       LoadState !== 'not-found' || ActiveState !== 'inactive') {
-      fail('CONFLICT', `Unit ${receipt.name} conflicts with ${FragmentPath || DropInPaths || LoadState || 'an unavailable user unit'}. DotCode will not change it.`);
+      fail('CONFLICT', `Unit ${receipt.name} has unexpected or pending systemd configuration. DotCode will not change it.`);
     }
-    return { ...current, state: ActiveState };
+    return current;
+  }
+
+  async function inspect(receipt, installing) {
+    const observed = await observe(receipt.name);
+    return { ...await verifyActivation(receipt, observed, installing), state: observed.ActiveState || 'unknown' };
+  }
+
+  async function checkUnregister(receipt) {
+    if (receipt.recipe.backend === 'systemd-existing') return;
+    try { await inspect(receipt); }
+    catch (error) { if (error.code === 'CONFLICT') return; throw error; }
+    fail('CONFLICT', 'This service is still managed by DotCode. Use Remove to uninstall it.');
   }
 
   async function setAutostart(receipt, enabled) {
-    const current = await activation(receipt);
+    const current = await inspect(receipt);
     if (!current.enabled) fail('CONFLICT', 'Enable the service unit first.');
     if (current.autostart === enabled) return;
     const link = loginLink(receipt);
@@ -261,26 +276,38 @@ export function createService({ home, run, optionalStat, checkParents, conflict,
 
   async function disable(receipt, current) {
     await stop(receipt);
+    let removed = false, changedAutostart = false;
     try {
-      if (current.autostart) await setAutostart(receipt, false);
-      await activation(receipt);
+      if (current.autostart) {
+        await setAutostart(receipt, false);
+        changedAutostart = true;
+      }
+      if (!(await inspect(receipt)).enabled) fail('CONFLICT', 'The unit disappeared during removal. DotCode will not recreate it.');
       await unlink(target(receipt));
+      removed = true;
       await reload();
     } catch (error) {
-      if (!(await optionalStat(target(receipt)))) {
+      if (error.code === 'CONFLICT') throw error;
+      if (removed && !(await optionalStat(target(receipt)))) {
         await writeFile(target(receipt), unitText(receipt), { flag: 'wx' });
         await reload();
       }
-      if (current.autostart) await setAutostart(receipt, true);
+      if (changedAutostart) await setAutostart(receipt, true);
       if (current.state === 'active' || current.state === 'activating') await start(receipt);
       throw error;
     }
   }
 
   async function status(receipt, logs, before) {
-    const result = { componentId: receipt.id, unit: receipt.name, port: receipt.recipe.port };
-    try { Object.assign(result, await inspect(receipt)); }
-    catch (error) { return { ...result, state: 'unknown', error: error.message }; }
+    const result = { componentId: receipt.id, unit: receipt.name, port: receipt.recipe.port, state: 'unknown', management: 'unavailable' };
+    try {
+      const observed = await observe(receipt.name);
+      result.state = observed.ActiveState || 'unknown';
+      Object.assign(result, await verifyActivation(receipt, observed), { management: 'ready' });
+    } catch (error) {
+      result.management = error.code === 'CONFLICT' ? 'conflict' : 'unavailable';
+      result.error = error.message;
+    }
     if (result.port !== undefined) result.listening = (await listeningTcpPorts()).has(result.port);
     result.secretFile = secretFile(receipt);
     if (result.secretFile) {
@@ -301,5 +328,5 @@ export function createService({ home, run, optionalStat, checkParents, conflict,
     return result;
   }
 
-  return { unitName, unitPath, existingPath, existingStatus, secretFile, secretInfo, ownsActivation, activation, inspect, enable, disable, setAutostart, start, stop, status };
+  return { unitName, unitPath, existingPath, existingStatus, secretFile, secretInfo, ownsActivation, inspect, checkUnregister, enable, disable, setAutostart, start, stop, status };
 }

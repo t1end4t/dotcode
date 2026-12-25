@@ -15,6 +15,7 @@ const commit = 'a'.repeat(40);
 const nixpkgsRevision = 'b'.repeat(40);
 
 async function fixture(t, options = {}) {
+  const repository = options.githubUrl ?? githubUrl;
   const root = await mkdtemp(path.join(tmpdir(), "dotcode-nix-'"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const home = path.join(root, 'home');
@@ -39,7 +40,7 @@ async function fixture(t, options = {}) {
     const output = outputFor(args);
     if (args[0] === 'eval') {
       if (options.metadataError && args.some(arg => arg.startsWith('nixpkgs#'))) throw new Error('package evaluation failed');
-      return { stdout: JSON.stringify({ homepage: githubUrl, mainProgram: 'hello', pname: 'hello', outputName: options.outputName ?? 'out', outputPath: output, ...options.metadata, ...options.metadataFor?.(args) }) };
+      return { stdout: JSON.stringify({ homepage: repository, mainProgram: 'hello', pname: 'hello', outputName: options.outputName ?? 'out', outputPath: output, ...options.metadata, ...options.metadataFor?.(args) }) };
     }
     if (args[0] === 'build') {
       await mkdir(path.join(output, 'bin'), { recursive: true });
@@ -61,9 +62,9 @@ async function fixture(t, options = {}) {
   const { pathEntries = () => [path.join(home, '.local/bin')], ...installerOptions } = options;
   const installer = createInstaller({ directory, home, run, fetchRemote, searchPath: pathEntries(home).join(path.delimiter), ...installerOptions });
   const install = async (type = 'flake') => {
-    const { candidates } = await installer.detect({ githubUrl });
+    const { candidates } = await installer.detect({ githubUrl: repository });
     const recipe = candidates.find(candidate => candidate.recipe.source.type === type).recipe;
-    return installer.execute((await installer.plan({ action: 'install', githubUrl, recipe })).id);
+    return installer.execute((await installer.plan({ action: 'install', githubUrl: repository, recipe })).id);
   };
   return { root, home, directory, output: initialOutput, calls, installer, install };
 }
@@ -82,7 +83,7 @@ function userManager({ onStart, onStop } = {}) {
     const target = path.join(home, '.config/systemd/user', unit);
     const contents = await readFile(target, 'utf8').catch(error => { if (error.code !== 'ENOENT') throw error; });
     switch (args[1]) {
-      case 'show': return { stdout: `LoadState=${contents ? 'loaded' : 'not-found'}\nFragmentPath=${contents ? target : ''}\nDropInPaths=\nActiveState=${active ? 'active' : 'inactive'}\n` };
+      case 'show': return { stdout: `LoadState=${contents ? 'loaded' : 'not-found'}\nFragmentPath=${contents ? target : ''}\nDropInPaths=\nNeedDaemonReload=no\nActiveState=${active ? 'active' : 'inactive'}\n` };
       case 'daemon-reload': break;
       case 'start': {
         assert.match(contents, /# managed-by: dotcode/);
@@ -112,6 +113,7 @@ test('a service of a Nix CLI autostarts by default, starts and stops separately,
   await act(installer, { action: 'create-service', componentId: cli.id, args: ['serve'] });
   const service = (await installer.snapshot()).receipts.find(receipt => receipt.kind === 'service');
   assert.equal(service.status, 'enabled');
+  assert.doesNotMatch(await readFile(service.activations.unit.path, 'utf8'), /--tray/);
   const status = () => installer.serviceStatus(service.id, { logs: true });
   assert.equal((await status()).autostart, true);
   assert.equal((await status()).state, 'inactive');
@@ -142,6 +144,124 @@ test('a service of a Nix CLI autostarts by default, starts and stops separately,
   assert.deepEqual((await installer.snapshot()).receipts.map(receipt => receipt.id), [cli.id]);
   await assert.rejects(readFile(service.activations.unit.path), { code: 'ENOENT' });
   assert.equal((await promisify(execFile)(cli.activations.cli.path, ['still installed'])).stdout, 'still installed\n');
+});
+
+test('new 9router service Recipes persist non-TTY mode without duplicating explicit tray flags', async t => {
+  const { installer, install } = await fixture(t, {
+    githubUrl: 'https://github.com/decolua/9router', metadata: { version: '0.6.5' }, serviceCommand: userManager(),
+  });
+  await install();
+  const [cli] = (await installer.snapshot()).receipts;
+  for (const [args, expected] of [[['--port', '20128'], ['--tray', '--port', '20128']], [['-t'], ['-t']], [['--tray'], ['--tray']]]) {
+    await act(installer, { action: 'create-service', componentId: cli.id, args });
+    const created = (await installer.snapshot()).receipts.find(receipt => receipt.kind === 'service');
+    assert.deepEqual(created.recipe.args, expected);
+    const text = await readFile(created.activations.unit.path, 'utf8');
+    assert.deepEqual(unitArgv(/^ExecStart=:(.+)$/m.exec(text)[1]).slice(-expected.length), expected);
+    await act(installer, { action: 'uninstall', componentId: created.id });
+  }
+});
+
+test('a reviewed 9router repair updates only a matching managed unit and preserves login and runtime state', async t => {
+  const { installer, install, home, directory, calls } = await fixture(t, {
+    githubUrl: 'https://github.com/decolua/9router', serviceCommand: userManager(),
+    executable: '#!/bin/sh\nfor last do :; done\nprintf "%s\\n" "$last"\n',
+  });
+  await install();
+  const [cli] = (await installer.snapshot()).receipts;
+  await act(installer, { action: 'create-service', componentId: cli.id, args: ['--port', '20128'], secretKeys: ['API_KEY'] });
+  const created = (await installer.snapshot()).receipts.find(receipt => receipt.kind === 'service');
+  const { id: componentId, name } = created;
+  const unit = created.activations.unit.path;
+  const original = await readFile(unit, 'utf8');
+  const legacy = original.replace(' "--tray"', '');
+  const receiptPath = path.join(directory, 'receipts.json');
+  const saved = JSON.parse(await readFile(receiptPath, 'utf8'));
+  const legacyService = saved.receipts.find(item => item.id === componentId);
+  legacyService.recipe.args.shift();
+  legacyService.command.splice(1, 1);
+  await writeFile(receiptPath, JSON.stringify(saved));
+  await writeFile(unit, legacy);
+  await act(installer, { action: 'autostart', componentId, autostart: false });
+  const secret = path.join(home, '.config/dotcode/secrets', name.replace('.service', '.env'));
+  await writeFile(secret, 'API_KEY=configured\n');
+  await act(installer, { action: 'start', componentId });
+  const request = { action: 'repair-service', componentId };
+  assert.equal((await installer.serviceStatus(componentId)).repair, '9router-non-tty');
+  await assert.rejects(installer.plan(request), { code: 'INVALID_INPUT' });
+  const propose = () => installer.plan(request, undefined, 'mcp');
+  const plan = await propose();
+  assert.match(plan.description, /--tray.*Restart it if running/);
+  assert.equal(installer.listPlans()[0].id, plan.id);
+  await assert.rejects(installer.execute(plan.id), { code: 'INVALID_PLAN' });
+  assert.equal(await readFile(unit, 'utf8'), legacy);
+  const external = legacy + '# external edit\n';
+  await writeFile(unit, external);
+  calls.length = 0;
+  await assert.rejects(installer.execute(plan.id, 'mcp'), { code: 'CONFLICT' });
+  assert.equal((await installer.serviceStatus(componentId)).repair, undefined);
+  assert.equal(await readFile(unit, 'utf8'), external);
+  assert.ok(calls.every(([program, args]) => program !== 'systemctl' || args[1] === 'show'));
+  await writeFile(unit, legacy);
+  calls.length = 0;
+  await installer.execute((await propose()).id, 'mcp');
+  assert.deepEqual(calls.filter(([program, args]) => program === 'systemctl' && ['start', 'stop'].includes(args[1])).map(([, args]) => args[1]), ['stop', 'start']);
+  assert.equal(await readFile(unit, 'utf8'), original);
+  assert.equal(await readFile(secret, 'utf8'), 'API_KEY=configured\n');
+  const status = await installer.serviceStatus(componentId);
+  assert.equal(status.state, 'active');
+  assert.equal(status.autostart, false);
+  assert.equal(status.repair, undefined);
+  assert.deepEqual((await installer.snapshot()).receipts.find(receipt => receipt.id === componentId).recipe.args, ['--tray', '--port', '20128']);
+});
+
+test('an active service remains observable through configuration drift and can be unregistered without mutations', async t => {
+  const manager = userManager();
+  let reloadPending = false;
+  const { installer, install, calls, home } = await fixture(t, {
+    serviceCommand: async (...args) => {
+      const result = await manager(...args);
+      if (reloadPending) result.stdout = result.stdout.replace('NeedDaemonReload=no', 'NeedDaemonReload=yes');
+      return result;
+    },
+  });
+  await install();
+  const [cli] = (await installer.snapshot()).receipts;
+  await act(installer, { action: 'create-service', componentId: cli.id, args: ['serve'], secretKeys: ['API_KEY'] });
+  const created = (await installer.snapshot()).receipts.find(receipt => receipt.kind === 'service');
+  const componentId = created.id;
+  const unit = created.activations.unit.path;
+  const secret = path.join(home, '.config/dotcode/secrets/dotcode-hello.env');
+  const loginLink = path.join(path.dirname(unit), 'default.target.wants', created.name);
+  await writeFile(secret, 'API_KEY=configured\n');
+  await act(installer, { action: 'start', componentId });
+  await assert.rejects(installer.plan({ action: 'unregister-service', componentId }), { code: 'CONFLICT' });
+  const stop = await installer.plan({ action: 'stop', componentId });
+  reloadPending = true;
+  assert.equal((await installer.serviceStatus(componentId)).management, 'conflict');
+  await assert.rejects(installer.execute(stop.id), { code: 'CONFLICT' });
+  const unregister = await installer.plan({ action: 'unregister-service', componentId });
+  reloadPending = false;
+  await assert.rejects(installer.execute(unregister.id), { code: 'CONFLICT' });
+  const external = (await readFile(unit, 'utf8')) + '# edited outside DotCode\n';
+  await writeFile(unit, external);
+  calls.length = 0;
+  const status = await installer.serviceStatus(componentId, { logs: true });
+  assert.equal(status.state, 'active');
+  assert.equal(status.management, 'conflict');
+  assert.equal(status.logs, 'Server ready');
+  const current = (await installer.snapshot()).receipts.find(receipt => receipt.id === componentId);
+  assert.equal(current.status, 'conflict');
+  assert.equal(current.service.state, 'active');
+  for (const action of ['start', 'stop', 'disable', 'autostart', 'uninstall']) {
+    await assert.rejects(installer.plan({ action, componentId, autostart: false }), { code: 'CONFLICT' });
+  }
+  await act(installer, { action: 'unregister-service', componentId });
+  assert.deepEqual((await installer.snapshot()).receipts.map(receipt => receipt.id), [cli.id]);
+  assert.equal(await readFile(unit, 'utf8'), external);
+  assert.equal(await readlink(loginLink), `../${created.name}`);
+  assert.equal(await readFile(secret, 'utf8'), 'API_KEY=configured\n');
+  assert.ok(calls.filter(([program]) => program === 'systemctl').every(([, args]) => args[1] === 'show'));
 });
 
 test('service secrets are private, gate start, and survive reinstall unchanged', async t => {

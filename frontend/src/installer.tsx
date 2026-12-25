@@ -61,7 +61,7 @@ type PluginReceipt = ReceiptFields & {
   recipe: { backend: 'plugin'; source: Source; marketplacePath?: string; agent?: 'codex' };
   activations: { plugin: Activation };
 };
-type ServiceStatus = { state: string; enabled?: boolean; autostart?: boolean; port?: number; listening?: boolean; error?: string;
+type ServiceStatus = { state: string; management?: 'ready' | 'conflict' | 'unavailable'; repair?: '9router-non-tty'; enabled?: boolean; autostart?: boolean; port?: number; listening?: boolean; error?: string;
   secretFile?: string; missingKeys?: string[]; secretError?: string };
 export const serviceRunning = (state: string) => ['active', 'activating', 'reloading', 'refreshing'].includes(state);
 export type ServiceReceipt = Omit<ReceiptFields, 'storePath'> & {
@@ -236,7 +236,8 @@ function ServiceControls({ receipt, cli, onChanged, onAttach }: { receipt: Servi
   const { working, error: actionError, run } = useInstallerRequest('Service action failed.');
   const [notice, setNotice] = useState('');
   const [approval, setApproval] = useState<UninstallPlan>();
-  const locked = working || Boolean(approval);
+  const [confirmUnregister, setConfirmUnregister] = useState(false);
+  const locked = working || Boolean(approval) || confirmUnregister;
   const dialog = useRef<HTMLDialogElement>(null);
   const [log, setLog] = useState<{ text?: string; next?: string; error?: string; loading?: boolean }>({});
   const logRequest = useRef<AbortController | null>(null);
@@ -263,6 +264,7 @@ function ServiceControls({ receipt, cli, onChanged, onAttach }: { receipt: Servi
   const running = serviceRunning(info.state);
   const failed = info.state === 'failed';
   const blocked = locked || Boolean(info.error);
+  const canUnregister = adopted || info.management === 'conflict';
   const attachment: WorkspaceAttachment = { kind: 'service', id: receipt.id, label: receipt.name };
   const apply = (operation: () => Promise<InstallerResult>) => run(async () => {
     setNotice(''); setApproval(undefined);
@@ -277,29 +279,36 @@ function ServiceControls({ receipt, cli, onChanged, onAttach }: { receipt: Servi
     return { approval: { ...plan, dataPaths: plan.dataPaths ?? [] } };
   });
   return <article className="tool-card service-preview-card" aria-label={receipt.name} {...workspaceDrag(attachment)}>
-    <header><span className="row-icon"><Server size={18} aria-hidden="true" /></span><h2>{receipt.name}</h2><span className={`status ${failed || info.error ? 'conflict' : running ? 'enabled' : 'available'}`}><span className="status-dot" />{info.error ? 'Unavailable' : failed ? 'Failed' : running ? 'Running' : info.state === 'inactive' ? 'Stopped' : info.state}</span></header>
+    <header><span className="row-icon"><Server size={18} aria-hidden="true" /></span><h2>{receipt.name}</h2><span className={`status ${failed ? 'conflict' : running ? 'enabled' : 'available'}`}><span className="status-dot" />{failed ? 'Failed' : running ? 'Running' : info.state === 'inactive' ? 'Stopped' : info.state === 'unknown' ? 'Unknown' : info.state}</span></header>
     {info.port !== undefined && <p className="service-port">TCP {info.port}{info.listening !== undefined && (info.listening ? ' · listening' : ' · not listening')}</p>}
+    {adopted ? <p className="section-meta">Existing user unit</p> : <pre className="service-command"><code>{[cli?.name ?? 'Unavailable', ...(receipt.recipe.args ?? [])].join(' ')}</code></pre>}
+    {adopted ? <p className="section-meta">Login behavior is managed outside DotCode.</p> : !info.error && <div className="service-login"><span>Start at login</span><button type="button" role="switch" aria-label={`Start ${receipt.name} at login`} aria-checked={Boolean(info.autostart)} disabled={blocked || !enabled} className="enable-switch" onClick={() => change('autostart', { autostart: !info.autostart })}><span className="switch-track"><span /></span></button></div>}
     <details className="workspace-disclosure"><summary>Configuration</summary>
-      <dl className="workspace-facts"><dt>{adopted ? 'Registration' : 'CLI'}</dt><dd>{adopted ? 'Existing user unit' : <code>{cli?.name ?? 'Unavailable'}</code>}</dd>
+      <dl className="workspace-facts">
         {info.port === undefined && <><dt>Monitored port</dt><dd>None</dd></>}
         {receipt.recipe.modelPath && <><dt>Model</dt><dd title={receipt.recipe.modelPath}>{receipt.recipe.modelPath.split('/').at(-1)}</dd></>}
       </dl>
-      {Boolean(receipt.recipe.args?.length) && <p><code>{receipt.recipe.args?.join(' · ')}</code></p>}
       {info.secretFile && <p className="break-all text-xs">Secrets file: <code>{info.secretFile}</code></p>}
-      {adopted ? <p>Configuration stays in <code>{receipt.activations.unit.path}</code>.</p> : <button type="button" role="switch" aria-label={`Enable ${receipt.name}`} aria-checked={enabled} disabled={blocked} className="button" onClick={() => change(enabled ? 'disable' : 'enable')}>Unit: {enabled ? 'On' : 'Off'}</button>}
-      {adopted ? <p className="section-meta">Login behavior is managed outside DotCode.</p> : <div className="service-login"><span>Start at login</span><button type="button" role="switch" aria-label={`Start ${receipt.name} at login`} aria-checked={Boolean(info.autostart)} disabled={blocked || !enabled} className="enable-switch" onClick={() => change('autostart', { autostart: !info.autostart })}><span className="switch-track"><span /></span></button></div>}
+      {adopted ? <p>Configuration stays in <code>{receipt.activations.unit.path}</code>.</p> : info.error ? <p className="section-meta">DotCode could not verify the unit or its login configuration.</p> : <button type="button" role="switch" aria-label={`Enable ${receipt.name}`} aria-checked={enabled} disabled={blocked} className="button" onClick={() => change(enabled ? 'disable' : 'enable')}>Unit: {enabled ? 'On' : 'Off'}</button>}
     </details>
     {Boolean(info.missingKeys?.length) && <p role="status" className="text-xs">Fill in before starting: <code>{info.missingKeys?.join(', ')}</code></p>}
-    {(actionError || info.error || info.secretError) && <p role="alert" className="library-error">{actionError || info.error || info.secretError}</p>}
+    {info.error && <p role="alert" className="library-error">{info.management === 'conflict' ? 'Configuration conflict: ' : 'Management unavailable: '}{info.error}</p>}
+    {(actionError || info.secretError) && <p role="alert" className="library-error">{actionError || info.secretError}</p>}
     {notice && <p role="status" className="text-xs">{notice}</p>}
+    {info.repair === '9router-non-tty' && <p role="status" className="library-error">DotCode configured 9router without <code>--tray</code>. 9router 0.6.5 exits in this configuration when systemd starts it without a terminal.</p>}
+    {confirmUnregister && <section className="update-approval" aria-label={`Stop tracking ${receipt.name}`}>
+      <p>Forget this service in DotCode. Its process, unit, login autostart, CLI and data will stay unchanged.</p>
+      <div className="row-actions"><button type="button" className="button" disabled={working || !canUnregister} onClick={() => change('unregister-service')}>Confirm</button>
+        <button type="button" className="button" disabled={working} onClick={() => setConfirmUnregister(false)}>Cancel</button></div>
+    </section>}
     {approval && <UninstallApproval plan={approval} disabled={working} onCancel={() => setApproval(undefined)} onApprove={paths => void apply(() => postInstaller('execute', { planId: approval.id, approvedRemovals: paths }))} />}
     <footer><AttachReference item={attachment} onAttach={onAttach} /><div className="row-actions">
-      {adopted ? <button type="button" className="text-button" disabled={locked} onClick={() => change('unregister-service')}>Unregister</button>
+      {canUnregister ? <button type="button" className="text-button" disabled={locked} onClick={() => setConfirmUnregister(true)}>{adopted ? 'Unregister' : 'Stop tracking'}</button>
         : <button type="button" className="icon-button" aria-label={`Remove ${receipt.name}`} title="Remove service" disabled={blocked} onClick={planRemoval}><Trash2 size={15} aria-hidden="true" /></button>}
       <button className="button" aria-label={`Logs for ${receipt.name}`} onClick={() => { dialog.current?.showModal(); void loadLogs(); }}><Terminal size={14} aria-hidden="true" />Logs</button>
       <button type="button" aria-label={`${running ? 'Stop' : 'Start'} ${receipt.name}`} disabled={blocked || !enabled || info.state === 'deactivating' || !running && Boolean(info.secretError || info.missingKeys?.length)} className={`button${running ? '' : ' primary'}`} onClick={() => change(running ? 'stop' : 'start')}>{running ? 'Stop' : 'Start'}</button>
     </div></footer>
-    <WorkspaceDialog title={`Logs · ${receipt.name}`} dialogRef={dialog} onClose={() => { logRequest.current?.abort(); setLog({}); }}>
+    <WorkspaceDialog wide title={`Logs · ${receipt.name}`} dialogRef={dialog} onClose={() => { logRequest.current?.abort(); setLog({}); }}>
       <div className="workspace-form">
         <div className="service-log-toolbar"><p>Newest first</p><button type="button" className="button" disabled={log.loading} onClick={() => void loadLogs()}><RefreshCw size={14} aria-hidden="true" />Refresh</button></div>
         {log.text ? <pre className="service-journal" tabIndex={0} aria-label="Journal output">{log.text}</pre>
@@ -351,7 +360,7 @@ export function ModelList({ models, services, locked, onAction, onAttach, onTry 
         {attached.length > 0 && <p>Attached to {attached.map(service => service.name).join(', ')}. Replace the Model or remove the service before deleting.</p>}
         {model.mmprojConflict && <p>Multiple mmproj files match. Keep one match or use an exact filename match before attaching.</p>}
         <div className="row-actions">
-          {services.filter(service => service.recipe.backend === 'systemd' && !attached.includes(service) && service.status !== 'conflict').map(service => <button key={service.id} type="button" className="button" disabled={locked || model.mmprojConflict} onClick={() => onAction({ action: 'attach-model', componentId: service.id, modelPath: model.path })}>{service.recipe.modelPath ? 'Replace Model for' : 'Attach to'} {service.name}</button>)}
+          {services.filter(service => service.recipe.backend === 'systemd' && !attached.includes(service) && !service.service.error).map(service => <button key={service.id} type="button" className="button" disabled={locked || model.mmprojConflict} onClick={() => onAction({ action: 'attach-model', componentId: service.id, modelPath: model.path })}>{service.recipe.modelPath ? 'Replace Model for' : 'Attach to'} {service.name}</button>)}
           <button type="button" className="button" disabled={locked || attached.length > 0} onClick={() => onAction({ action: 'delete-model', modelPath: model.path })}>Delete {model.name}</button>
         </div>
       </details>

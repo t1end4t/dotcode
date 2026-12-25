@@ -189,7 +189,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     return { receipts: await Promise.all(saved.receipts.map(async receipt => {
       const kind = kinds.get(receipt.kind);
       if (receipt.kind === 'service') {
-        const status = await service.status(receipt, false);
+        const status = await readServiceStatus(receipt);
         const { fingerprint: _fingerprint, ...recipe } = receipt.recipe;
         return { ...receipt, recipe, service: status, activations: { unit: { path: receipt.activations.unit.path, enabled: Boolean(status.enabled) } },
           status: status.error ? 'conflict' : status.enabled ? 'enabled' : 'disabled', error: status.error };
@@ -656,6 +656,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
       return { ok: true };
     }
     if (action === 'unregister-service') {
+      await service.checkUnregister(receipt);
       await save(saved.receipts.filter(item => item.id !== receipt.id));
       return { ok: true };
     }
@@ -2227,7 +2228,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     return { ok: true };
   }
 
-  const serviceActions = ['create-service', 'start', 'stop', 'autostart', 'attach-model'];
+  const serviceActions = ['create-service', 'start', 'stop', 'autostart', 'attach-model', 'repair-service'];
   const fail = (code, message) => { throw new InstallerError(code, message); };
   const service = createService({ home, run, optionalStat, checkParents, conflict, fail });
   const serviceDependents = (cli, receipts) => receipts.filter(item => item.kind === 'service' && item.recipe.cliId === cli.id);
@@ -2235,6 +2236,16 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     if (receipt.kind !== 'cli' || !['disable', 'uninstall'].includes(action)) return;
     const dependents = serviceDependents(receipt, receipts);
     if (dependents.length) fail('CONFLICT', `Remove ${dependents.map(item => item.name).join(', ')} before you ${action} CLI ${receipt.name}.`);
+  }
+
+  const is9router = recipe => recipe.source.githubUrl === 'https://github.com/decolua/9router';
+  const hasTrayFlag = args => args.includes('--tray') || args.includes('-t');
+  const needsServiceRepair = receipt => receipt.recipe.backend === 'systemd' && is9router(receipt.recipe) &&
+    !hasTrayFlag(receipt.recipe.args) && !receipt.recipe.args.includes('--skip-update') && validServiceArgs(['--tray', ...receipt.recipe.args]);
+
+  async function readServiceStatus(receipt, logs = false, before) {
+    const status = await service.status(receipt, logs, before);
+    return status.management === 'ready' && needsServiceRepair(receipt) ? { ...status, repair: '9router-non-tty' } : status;
   }
 
   function serviceReceipt(cli, { args, port, secretKeys, modelPath, mmprojPath }, installedAt = new Date(now()).toISOString()) {
@@ -2276,7 +2287,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     let receipt = receipts.find(item => item.id === componentId);
     const existing = receipt?.recipe.backend === 'systemd-existing';
     if (action === 'unregister-service') {
-      if (!existing) fail('INVALID_INPUT', 'Choose an adopted service.');
+      await service.checkUnregister(receipt);
       return { receipt };
     }
     if (existing) {
@@ -2290,18 +2301,28 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
         fail('INVALID_INPUT', 'Use literal CLI arguments and an optional TCP port from 1 to 65535.');
       }
       if (!validSecretKeys(secretKeys)) fail('INVALID_INPUT', 'Supply distinct environment variable names only, not secret values.');
+      // 9router 0.6.5 exits from its interactive menu without a TTY. Persist the
+      // flag only in new Recipes, so old Receipts still verify against disk.
+      if (is9router(receipt.recipe) && !hasTrayFlag(args)) {
+        args = ['--tray', ...args];
+        if (!validServiceArgs(args)) fail('INVALID_INPUT', 'Leave room for the required 9router --tray argument.');
+      }
       receipt = serviceReceipt(receipt, { args, port, secretKeys: secretKeys ?? [] });
       availableId(receipts, receipt.id);
       if (receipts.some(item => item.kind === 'service' && item.name === receipt.name)) conflict(receipt.activations.unit.path);
       const samePort = port !== undefined && receipts.find(item => item.kind === 'service' && item.recipe.port === port);
       if (samePort) fail('CONFLICT', `TCP ${port} is already configured for ${samePort.name}.`);
-    } else if (!['enable', 'disable', 'uninstall', 'start', 'stop', 'autostart', 'attach-model'].includes(action) ||
+    } else if (!['enable', 'disable', 'uninstall', 'start', 'stop', 'autostart', 'attach-model', 'repair-service'].includes(action) ||
         action === 'autostart' && typeof autostart !== 'boolean') fail('INVALID_INPUT', 'Choose a valid service operation.');
     if (creating || ['enable', 'start', 'autostart'].includes(action)) await checkServiceCli(receipt, receipts);
     const current = await service.inspect(receipt, creating);
     if (['start', 'autostart'].includes(action) && !current.enabled) fail('CONFLICT', 'Enable the service unit first.');
     let updated, modelFiles;
-    if (action === 'attach-model') {
+    if (action === 'repair-service') {
+      if (origin !== 'mcp' || !needsServiceRepair(receipt)) fail('INVALID_INPUT', 'Propose a supported DotCode service repair in Assistant.');
+      const cli = receipts.find(item => item.id === receipt.recipe.cliId);
+      updated = serviceReceipt(cli, { ...receipt.recipe, args: ['--tray', ...receipt.recipe.args] }, receipt.installedAt);
+    } else if (action === 'attach-model') {
       const identity = await modelFile(modelPath);
       const model = (await listModels()).models.find(item => item.path === modelPath);
       if (!model) fail('INVALID_INPUT', 'Choose a model from the inventory.');
@@ -2319,11 +2340,12 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
   }
 
   function describeService(action, receipt, autostart, updated) {
+    if (action === 'repair-service') return `Add --tray to ${receipt.name} so 9router can run without a terminal. Restart it if running; otherwise leave it stopped. Keep login autostart and data unchanged.`;
     if (action === 'attach-model') return `Attach Model ${updated.recipe.modelPath} to ${receipt.name}. The CLI must support llama.cpp-style Model flags. Command: ${JSON.stringify(updated.command)}. The service is stopped and restarted if running.`;
     if (action === 'create-service') return `Create ${receipt.name} with login autostart. Command: ${JSON.stringify(receipt.command)}.${receipt.recipe.port ? ` Declared TCP port: ${receipt.recipe.port}.` : ''}`;
     if (action === 'autostart') return `Turn login autostart ${autostart ? 'on' : 'off'} for ${receipt.name}.`;
     if (action === 'uninstall') return `Stop and remove ${receipt.name}. Keep its CLI installed and preserve data by default.`;
-    if (action === 'unregister-service') return `Unregister ${receipt.name} from DotCode. Leave its unit and runtime state unchanged.`;
+    if (action === 'unregister-service') return `Unregister ${receipt.name} from DotCode. Forget only its Receipt. Leave its process, unit, autostart, CLI and data unchanged.`;
     if (action === 'enable') return `Create the unit for ${receipt.name} with login autostart.`;
     if (action === 'disable') return `Stop ${receipt.name} and remove its unit and login autostart.`;
     return `${action === 'start' ? 'Start' : 'Stop'} ${receipt.name}.`;
@@ -2341,9 +2363,9 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
       return { ok: true };
     }
     if (creating || ['enable', 'start', 'autostart'].includes(action)) await checkServiceCli(receipt, receipts);
-    if (action === 'attach-model') {
+    if (updated) {
       if (latest.state !== current.state) fail('CONFLICT', 'Service state changed. Create a new plan.');
-      for (const file of modelFiles) {
+      for (const file of modelFiles ?? []) {
         if (!isDeepStrictEqual(await modelFile(file.path), file.identity)) fail('CONFLICT', 'Model changed. Create a new plan.');
       }
       if (latest.enabled) await checkServiceCli(receipt, receipts);
@@ -2394,10 +2416,10 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     }
     const { receipts } = await state();
     const matches = receipts.filter(item => item.kind === 'service');
-    if (id === undefined) return { services: await Promise.all(matches.map(item => service.status(item, false))) };
+    if (id === undefined) return { services: await Promise.all(matches.map(item => readServiceStatus(item))) };
     const receipt = matches.find(item => item.id === id);
     if (!receipt) fail('NOT_FOUND', 'Installed service not found.');
-    return service.status(receipt, logs, before);
+    return readServiceStatus(receipt, logs, before);
   }
 
   const kinds = new Map([['skill', skill], ['subagent', subagent], ['plugin', plugin], ['cli', cli], ['desktop-app', appImage], ['mcp', mcp], ['service', {
