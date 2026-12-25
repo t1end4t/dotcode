@@ -104,6 +104,12 @@ type UpdatePlan = { id: string; action?: 'update' | 'rollback'; componentName: s
 type UninstallPlan = { id: string; action: 'uninstall'; description: string; dataPaths: string[] };
 type ModelPlan = { id: string; action: 'attach-model' | 'delete-model'; description?: string; modelPath?: string; componentId?: string };
 type InstallerResult = { approval?: UpdatePlan | UninstallPlan | ModelPlan; message?: string; warnings?: string[] };
+const updateStages = {
+  checking: 'Checking for updates…', preparing: 'Preparing the new version…', downloading: 'Downloading AppImage…',
+  requirements: 'Preparing the AppImage runtime…', verifying: 'Verifying the stored version…',
+  switching: 'Switching to the new version…', finishing: 'Finishing the update…', refreshing: 'Refreshing the Card…',
+};
+type UpdateProgress = { stage: keyof typeof updateStages; bytes?: number; total?: number };
 
 async function postInstaller(route: string, value: Record<string, unknown>) {
   const response = await fetch(`/api/installer/${route}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(value) });
@@ -428,6 +434,30 @@ export function InstallerControls({ item, onChanged, onInstall, installDisabled 
   const { working, error, run } = useInstallerRequest();
   const [notice, setNotice] = useState('');
   const [approval, setApproval] = useState<UpdatePlan | UninstallPlan>();
+  const [progress, setProgress] = useState<UpdateProgress>();
+  const [updatePlanId, setUpdatePlanId] = useState<string>();
+  useEffect(() => {
+    if (!updatePlanId) return;
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    const poll = async () => {
+      try {
+        const response = await fetch(`/api/installer/plans/${encodeURIComponent(updatePlanId)}`, {
+          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]),
+        });
+        if (response.ok) {
+          const { status, progress: next } = await response.json();
+          if (status !== 'pending' && status !== 'running') return;
+          if (!controller.signal.aborted && next && Object.hasOwn(updateStages, next.stage)) {
+            setProgress(current => current && current.stage !== 'refreshing' ? next : current);
+          }
+        }
+      } catch { /* Execution returns the definitive result; polling can recover on the next tick. */ }
+      if (!controller.signal.aborted) timer = setTimeout(poll, 500);
+    };
+    void poll();
+    return () => { controller.abort(); clearTimeout(timer); };
+  }, [updatePlanId]);
   const receipts = item.installedComponents ?? [];
   const hasCli = receipts.some(receipt => receipt.kind === 'cli');
   const hasDesktopApp = receipts.some(receipt => receipt.kind === 'desktop-app');
@@ -449,18 +479,30 @@ export function InstallerControls({ item, onChanged, onInstall, installDisabled 
     return <button key={kind} type="button" disabled={working || Boolean(approval) || installDisabled} className={`rt-button${kind ? ' component-install' : ' rt-primary'}`}
       aria-label={kind ? `Install ${label}` : undefined} onClick={() => onInstall?.(kind)}>{Icon && <Icon size={15} aria-hidden="true" />}{label}</button>;
   };
-  const apply = (operation: () => Promise<InstallerResult>) => {
+  const apply = (operation: () => Promise<InstallerResult>, update?: UpdatePlan | 'check') => {
     if (working) return;
     return run(async () => {
       setNotice('');
       setApproval(undefined);
-      const result = await operation();
-      if (result.approval && ('componentName' in result.approval || 'dataPaths' in result.approval)) setApproval(result.approval);
-      else if (!result.message) await onChanged();
-      setNotice([result.message, ...result.warnings ?? []].filter(Boolean).join(' '));
+      if (update) setProgress({ stage: update === 'check' ? 'checking' : 'preparing' });
+      try {
+        if (update && update !== 'check') setUpdatePlanId(update.id);
+        const result = await operation();
+        setUpdatePlanId(undefined);
+        if (result.approval && ('componentName' in result.approval || 'dataPaths' in result.approval)) setApproval(result.approval);
+        else if (!result.message) {
+          if (update) setProgress({ stage: 'refreshing' });
+          await onChanged();
+        }
+        const message = result.message ?? (update && update !== 'check' ? `Updated ${update.componentName} to ${displayVersion(update.version)}.` : '');
+        setNotice([message, ...result.warnings ?? []].filter(Boolean).join(' '));
+      } finally {
+        setUpdatePlanId(undefined);
+        setProgress(undefined);
+      }
     });
   };
-  const act = (body: Record<string, unknown>) => apply(() => executeInstallerAction(body));
+  const act = (body: Record<string, unknown>) => apply(() => executeInstallerAction(body), body.action === 'update' ? 'check' : undefined);
   const locked = working || Boolean(approval);
   const receiptActions = (receipt: Exclude<Receipt, ServiceReceipt>, uninstallDisabled: boolean) => {
     const disabled = locked || receipt.status === 'conflict';
@@ -496,7 +538,12 @@ export function InstallerControls({ item, onChanged, onInstall, installDisabled 
     hasRemainingPlugin && installButton('plugin', 'plugin'),
     hasRemainingSkill && installButton('skill', 'skill'),
   ].filter(Boolean);
-  return <div className="skill-controls" onClick={event => event.stopPropagation()} aria-busy={working}>
+  return <div className="skill-controls" onClick={event => event.stopPropagation()} aria-busy={working && !progress}>
+    <div className="receipt-update-status" role="status">
+      {progress ? <><p>{updateStages[progress.stage]}</p><progress aria-label={updateStages[progress.stage]}
+        value={progress.bytes} max={progress.total} />{progress.total && progress.bytes !== undefined && <small aria-hidden="true">{Math.floor(progress.bytes / progress.total * 100)}%</small>}</> : notice}
+    </div>
+    {error && <p role="alert" className="text-xs text-(--ctp-red)">{error}</p>}
     {receipts.map(receipt => {
       if (receipt.kind === 'service') return receipt.recipe.backend === 'systemd-existing' ? <p key={receipt.id} className="receipt-controls"><code>{receipt.name}</code> <a className="workspace-link" href="#services">Manage in Services</a></p> : null;
       const hasService = receipt.kind === 'cli' && receipts.some(item => item.kind === 'service' && item.recipe.cliId === receipt.id);
@@ -559,9 +606,7 @@ export function InstallerControls({ item, onChanged, onInstall, installDisabled 
       ? <UninstallApproval plan={approval} disabled={working} onCancel={() => setApproval(undefined)}
           onApprove={paths => void apply(() => postInstaller('execute', { planId: approval.id, approvedRemovals: paths }))} />
       : <UpdateApproval plan={approval} disabled={working} onCancel={() => setApproval(undefined)}
-          onApprove={() => void apply(() => postInstaller('execute', { planId: approval.id, approvedRemovals: approval.removedFiles }))} />)}
-    {notice && <p role="status" className="text-xs">{notice}</p>}
-    {error && <p role="alert" className="text-xs text-(--ctp-red)">{error}</p>}
+          onApprove={() => void apply(() => postInstaller('execute', { planId: approval.id, approvedRemovals: approval.removedFiles }), approval.action !== 'rollback' ? approval : undefined)} />)}
     {receipts.length > 0 && additionalInstalls.length > 0 && <div className="component-installs">
       <p>Add components</p>
       <div className="component-install-grid" role="group" aria-label="Add components">{additionalInstalls}</div>

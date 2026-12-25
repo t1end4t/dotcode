@@ -5,6 +5,8 @@ import { mkdir, mkdtemp, readFile, readlink, rm, stat, symlink, writeFile } from
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import express from 'express';
+import { attachApi } from '../backend/api.mjs';
 import { createInstaller } from '../backend/installer.mjs';
 
 const githubUrl = 'https://github.com/example/viewer';
@@ -364,6 +366,44 @@ test('Check updates reports a public release tag without planning an unverified 
   assert.equal(attempts, 2);
   assert.equal(downloads.length, before);
   assert.equal((await installer.snapshot()).receipts[0].version, original.version);
+});
+
+test('AppImage update reports downloaded bytes while the Installer is locked', { timeout: 5000 }, async t => {
+  const { installer, options, publish } = await fixture(t);
+  const { candidates: [{ recipe }] } = await installer.detect({ githubUrl });
+  await installer.execute((await installer.plan({ action: 'install', githubUrl, recipe })).id);
+  const [receipt] = (await installer.snapshot()).receipts;
+  publish('v2.0.0', digest);
+
+  let stream;
+  const app = express();
+  const stop = attachApi(app, { directory: options.directory, installerOptions: { ...options, fetchRemote: (url, init) => url !== cdn
+    ? options.fetchRemote(url, init) : new Response(new ReadableStream({ start(controller) { stream = controller; controller.enqueue(Buffer.from('a')); } })),
+  } });
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise(resolve => server.once('listening', resolve));
+  t.after(async () => { await stop(); server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); });
+  const base = `http://127.0.0.1:${server.address().port}/api/installer`;
+  const post = (route, body) => fetch(`${base}/${route}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  const plan = await post('plan', { action: 'update', componentId: receipt.id });
+  assert.equal(plan.status, 200);
+  const { id } = await plan.json();
+  const progressUrl = `${base}/plans/${id}`;
+  const execution = post('execute', { planId: id });
+  try {
+    let status;
+    for (let i = 0; i < 50; i++) {
+      status = await (await fetch(progressUrl)).json();
+      if (status.progress?.bytes === 1) break;
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.deepEqual(status, { status: 'running', progress: { stage: 'downloading', bytes: 1, total: 3 } });
+    assert.equal((await fetch(base)).status, 409, 'Only progress bypasses the running Installer lock');
+  } finally {
+    if (stream) { stream.enqueue(Buffer.from('bc')); stream.close(); }
+  }
+  assert.equal((await execution).status, 200);
+  assert.equal((await (await fetch(progressUrl)).json()).status, 'done');
 });
 
 test('AppImage updates verify before switching, retain one rollback, and carry its Pin', async t => {

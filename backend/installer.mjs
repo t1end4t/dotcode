@@ -634,7 +634,8 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     approved.public.status = 'running';
     executing = true;
     try {
-      const result = await (approved.terminal ? runTerminal(approved) : approved.saveCard ? approved.saveCard() : applyPlan(approved, removeData));
+      const progress = action === 'update' ? value => { approved.public.progress = value; } : undefined;
+      const result = await (approved.terminal ? runTerminal(approved) : approved.saveCard ? approved.saveCard() : applyPlan(approved, removeData, progress));
       approved.public.status = result.ok === false ? 'failed' : 'done';
       return result;
     } catch (error) {
@@ -643,7 +644,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     } finally { executing = false; }
   }
 
-  async function applyPlan(approved, removeData) {
+  async function applyPlan(approved, removeData, progress) {
     const { entries, public: { action } } = approved;
     const saved = await state();
     if (saved.raw !== approved.raw) throw new InstallerError('CONFLICT', 'Receipts changed. Create a new plan.');
@@ -672,7 +673,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
         return { name, version, ...(cli && { cli }) };
       }) };
     }
-    if (action === 'update' || action === 'rollback') return changeVersion(entries[0], saved);
+    if (action === 'update' || action === 'rollback') return changeVersion(entries[0], saved, progress);
     await manageComponent(entries[0], action, saved);
     return { ok: true };
   }
@@ -852,16 +853,18 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     }
   }
 
-  async function changeVersion({ receipt, candidate, current, removedFiles }, saved) {
+  async function changeVersion({ receipt, candidate, current, removedFiles }, saved, progress) {
     if (!candidate) return { ok: true, message: 'Already up to date.' };
     const kind = kinds.get(receipt.kind);
     const stored = [receipt.previous, ...(receipt.retired ?? [])].filter(Boolean);
     const existing = stored.some(old => old.version === candidate.version);
+    progress?.({ stage: existing ? 'verifying' : 'preparing' });
     if (existing) await verifyVersion(candidate, kind);
     else {
       await checkStore(candidate, kind, true);
-      await kind.installStore(candidate);
+      await kind.installStore(candidate, progress);
     }
+    progress?.({ stage: 'switching' });
     const retired = stored.filter(old => old.version !== candidate.version);
     const previous = versionRecord(receipt);
     const next = { ...candidate, previous, ...(retired.length && { retired }),
@@ -891,6 +894,7 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
       }
       throw error;
     }
+    progress?.({ stage: 'finishing' });
     const warnings = await restart();
     if (retired.length) warnings.push(...await collectRetired(receipt.id).catch(error => [`Version switched, but cleanup could not finish: ${error.message}`]));
     return { ok: true, warnings };
@@ -1923,7 +1927,9 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
     }
   }
 
-  async function downloadAppImage(recipe, target) {
+  async function downloadAppImage(recipe, target, progress) {
+    const total = recipe.source.size;
+    progress?.({ stage: 'downloading', bytes: 0, total });
     const signal = AbortSignal.timeout(10 * 60_000);
     let url = releaseAssetUrl(recipe);
     for (let redirects = 0; redirects <= 3; redirects++) {
@@ -1949,7 +1955,8 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
         await pipeline(response.body, async function* (chunks) {
           for await (const chunk of chunks) {
             size += chunk.byteLength;
-            if (size > recipe.source.size) throw new InstallerError('INVALID_SOURCE', 'AppImage download size does not match the release asset.');
+            if (size > total) throw new InstallerError('INVALID_SOURCE', 'AppImage download size does not match the release asset.');
+            progress?.({ stage: 'downloading', bytes: size, total });
             hash.update(chunk);
             yield chunk;
           }
@@ -2009,13 +2016,14 @@ export function createInstaller({ directory, home = homedir(), run = runCommand,
       return { id, name, kind: 'desktop-app', recipe: selected, version, storePath, installedAt: new Date(now()).toISOString(),
         activations: { launcher: { path: launcherPath(name, id) } } };
     },
-    async installStore(receipt) {
+    async installStore(receipt, progress) {
       const { storePath, recipe } = receipt;
       await mkdir(path.dirname(storePath), { recursive: true, mode: 0o700 });
       await mkdir(storePath, { mode: 0o700 });
       try {
-        const digest = await downloadAppImage(recipe, imagePath(receipt));
+        const digest = await downloadAppImage(recipe, imagePath(receipt), progress);
         if (recipe.source.digest && digest !== recipe.source.digest) throw new InstallerError('INVALID_SOURCE', 'AppImage digest does not match the release asset.');
+        progress?.({ stage: 'requirements' });
         await mkdir(requirementsDir(receipt));
         await run('nix', ['build', `${nixpkgs}#appimage-run`, '--out-link', appImageRequirement(receipt)], { timeout: 10 * 60_000, maxBuffer: 4 * 1024 * 1024 });
         if (!fromNix(await resolved(appImageRequirement(receipt))) || !isExecutable(await stat(runtimePath(receipt)).catch(() => null))) {

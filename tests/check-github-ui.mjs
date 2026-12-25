@@ -187,6 +187,17 @@ evaluate(`
       return Response.json({ item }, { status: 201 });
     }
     if (url.pathname === '/api/installer/plans') return Response.json({ plans: window.__pendingPlans });
+    if (url.pathname === '/api/installer/plans/update-mise-fixture') return Response.json({ status: 'running', progress: window.__updateProgress });
+    if (url.pathname === '/api/installer/plan' && JSON.parse(options.body).action === 'update') {
+      await new Promise(resolve => { window.__finishUpdateCheck = resolve; });
+      return Response.json({ id: 'update-mise-fixture', action: 'update', componentName: 'review-library', currentVersion: miseReceipt.version, version: '12.34.57' });
+    }
+    if (url.pathname === '/api/installer/execute' && JSON.parse(options.body).planId === 'update-mise-fixture') {
+      window.__updateProgress = { stage: 'preparing' };
+      await new Promise(resolve => { window.__finishUpdate = resolve; });
+      miseReceipt.version = '12.34.57';
+      return Response.json({ ok: true });
+    }
     if (['plan', 'execute', 'approve', 'reject'].some(route => url.pathname === '/api/installer/' + route)) {
       const body = JSON.parse(options.body);
       if (url.pathname.endsWith('/plan') && body.action === 'create-service') {
@@ -518,8 +529,8 @@ try {
   assert.match(evaluate('return document.querySelector(\'[aria-label="Attached repositories"]\').textContent;'), /example\/review/);
   assert.equal(evaluate('return window.__chatRequests.length;'), chatCount, 'Prepare opens an editable request without sending');
   capture('migration-assistant', ['Existing installation and repo attached', 'Editable prompt without automatic send']);
-  click('[aria-label="Clear chat"]');
-  command('wait', '--selector', 'dialog:modal[aria-label="Clear chat?"]');
+  click('[aria-label="Delete current session"]');
+  command('wait', '--selector', 'dialog:modal[aria-label="Delete session?"]');
   click('dialog:modal footer button:last-child');
   click('[aria-label="Chat history"]');
   command('wait', '--selector', '#chat-history li:last-child button');
@@ -681,10 +692,29 @@ try {
     ['/api/installer/approve', { planId: approvedMise }],
   ]);
   capture('mixed-cli', ['Skill and CLI receipts matched a saved .GIT URL', 'CLI revision and disabled status', 'Skill remains enabled']);
+  const updateStatus = `${miseCard} .receipt-update-status`;
+  if (evaluate('return matchMedia("(max-width: 800px)").matches;')) click('[aria-label="Close assistant"]');
+  click(`${miseCard} [aria-label="Check for updates for review-library"]`);
+  assert.match(evaluate(`return document.querySelector('${updateStatus}')?.textContent ?? '';`), /Checking for updates/);
+  evaluate('window.__finishUpdateCheck(); return true;');
+  command('wait', '--selector', `${miseCard} [aria-label="Review update for review-library"]`);
+  assert.equal(evaluate('return window.__finishUpdate ?? null;'), null, 'Checking never applies a Plan');
+  click(`${miseCard} .update-approval .rt-primary`);
+  command('wait', '--text', 'Preparing the new version');
+  evaluate(`window.__updateProgress = { stage: 'downloading', bytes: 3, total: 8 }; return true;`);
+  command('wait', '--text', 'Downloading AppImage');
+  assert.deepEqual(evaluate(`const bar = document.querySelector('${updateStatus} progress'); return [bar.value, bar.max];`), [3, 8]);
+  evaluate(`document.querySelector('${updateStatus}').scrollIntoView({ block: 'center' }); return true;`);
+  capture('update-progress', ['Download bar reflects bytes reported by the Installer']);
+  evaluate(`window.__updateProgress = { stage: 'switching' }; return true;`);
+  command('wait', '--text', 'Switching to the new version');
+  evaluate('window.__finishUpdate(); return true;');
+  command('wait', '--text', 'Updated review-library to 12.34.57.');
+  assert.equal(evaluate(`return Boolean(document.querySelector('${updateStatus} progress'));`), false);
   evaluate(`window.__service = { id: 'review-service', name: 'review.service', kind: 'service', status: 'enabled', version: '1',
     recipe: { backend: 'systemd', cliId: 'review-cli', source: { githubUrl: 'https://github.com/example/review' } },
     activations: { unit: { enabled: true } }, service: { state: 'active', port: 20128, listening: true, autostart: true } }; return true;`);
-  click('[aria-label="Close assistant"]');
+  if (evaluate('return !document.querySelector("#assistant").hidden;')) click('[aria-label="Close assistant"]');
   open(); input('verified'); submit(); command('wait', '--selector', refreshReview);
   click(refreshReview); command('wait', '--selector', '[aria-label="example/review is in Library"]'); close();
   navigate('services', 'Services');
@@ -834,16 +864,22 @@ try {
   click('#chat-history li:last-child button');
   command('wait', '--selector', '.chat-code pre');
   assert.deepEqual(attachedRepos(), [], 'Reopening a chat does not restore sent attachments to the composer');
-  click('[aria-label="Clear chat"]');
-  command('wait', '--selector', 'dialog:modal[aria-label="Clear chat?"]');
-  click('dialog:modal footer button:first-child');
-  assert.ok(evaluate('return !!document.querySelector(".chat-code pre");'), 'Cancel must keep the conversation');
-  click('[aria-label="Clear chat"]');
-  click('dialog:modal footer button:last-child');
   click(history);
-  assert.deepEqual(evaluate('return [...document.querySelectorAll("#chat-history li button span")].map(title => title.textContent);'),
-    ['Describe the remaining repository.'], 'Clear removes only the selected chat');
-  click('#chat-history li button');
+  const deleteOther = '[aria-label="Delete session: Describe the remaining repository."]';
+  const deleteDialog = 'dialog:modal[aria-label="Delete session?"]';
+  click(deleteOther);
+  command('wait', '--selector', deleteDialog);
+  assert.match(evaluate(`return document.querySelector('${deleteDialog} strong').textContent;`), /Describe the remaining repository/);
+  click(`${deleteDialog} footer button:first-child`);
+  assert.equal(evaluate('return document.querySelectorAll("#chat-history li").length;'), 2, 'Cancel keeps both sessions');
+  click('#chat-history .chat-history-session');
+  click(history);
+  click('[aria-label="Delete session: Compare these repositories."]');
+  click(`${deleteDialog} footer button:last-child`);
+  assert.deepEqual(evaluate('return [...document.querySelectorAll("#chat-history .chat-history-session[aria-current] span")].map(title => title.textContent);'),
+    ['Describe the remaining repository.'], 'Deleting another session keeps the current conversation');
+  assert.equal(evaluate('return document.querySelectorAll("#chat-history li").length;'), 1);
+  click('#chat-history li [aria-current="true"]');
   command('wait', '--text', 'This repository contains a review skill.');
   command('reload');
   command('wait', '--selector', '.assistant-toggle');
