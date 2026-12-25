@@ -6,11 +6,18 @@ export type WorkspaceAttachment = { kind: keyof typeof attachmentKinds; id: stri
 export const attachmentKey = ({ kind, id }: Pick<WorkspaceAttachment, 'kind' | 'id'>) => `${kind}:${id}`;
 export const workspaceAttachmentLimit = 8;
 
-export function workspaceDrag(item: WorkspaceAttachment) {
+export function attachmentDrag(type: string, data: string) {
   return { draggable: true, onDragStart(event: DragEvent) {
+    const source = event.currentTarget;
+    const { left, top } = source.getBoundingClientRect();
     event.dataTransfer.effectAllowed = 'copy';
-    event.dataTransfer.setData(mime, JSON.stringify(item));
+    event.dataTransfer.setData(type, data);
+    event.dataTransfer.setDragImage(source, event.clientX - left, event.clientY - top);
   } };
+}
+
+export function workspaceDrag(item: WorkspaceAttachment) {
+  return attachmentDrag(mime, JSON.stringify(item));
 }
 
 export function workspaceDrop(onAttach: (item: WorkspaceAttachment) => void, fallback: { onDragOver: (event: DragEvent) => void; onDrop: (event: DragEvent) => void }) {

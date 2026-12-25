@@ -1,16 +1,19 @@
-// Throwaway #104: three Assistant workspaces on /?variant=A|B|C, Vite prototype mode only.
-import { useEffect, useRef, useState, type Dispatch, type FormEvent, type ReactNode, type SetStateAction } from 'react';
+// #104 fixture workspaces and the #112 dock preview.
+import { useEffect, useImperativeHandle, useRef, useState, type Dispatch, type FormEvent, type ReactNode, type Ref, type RefObject, type SetStateAction } from 'react';
 import { ArrowLeft, ArrowRight, ArrowUp, Bot, Check, Cpu, Eye, Lock, LockOpen, ShieldCheck, Sparkles, Zap, ChevronDown, ChevronRight, CircleAlert, CircleCheck, Clock3, FileText, FlaskConical, Link2, MessageSquare, Paperclip, Plus, Radio, Settings2, Square, Terminal, Wrench, X } from 'lucide-react';
 import { ChatReply, CopyText } from './ChatReply';
 import { incidents, runtimes, type Agent, type Evidence, type Incident } from './assistantPrototypeFixtures';
+import { workspaceAttachmentLimit, type WorkspaceAttachment } from '../workspaceAttachment';
 import './assistantPrototype.css';
 
 type Variant = 'A' | 'B' | 'C';
 const variants = { A: 'Conversation', B: 'Run log', C: 'Case file' } as const;
 const keys = Object.keys(variants) as Variant[];
 const variantFromUrl = () => keys.find(key => key === new URLSearchParams(location.search).get('variant')) ?? 'A';
-type Session = { id: number; incident: Incident; step: number; agent: Agent; model: string; effort: string; execution: string; disconnectedAt?: number; stopped?: boolean; decision?: 'approved' | 'rejected'; scope?: string; draft: string; attached: boolean; notes: { text: string; attached: boolean; reply: string }[]; notice?: string };
-const makeSession = (id: number, incident: Incident, step = -1): Session => ({ id, incident, step, agent: incident === 'orca' ? 'Codex' : 'Claude Code', model: incident === 'orca' ? 'GPT-5.4' : 'Sonnet 5.6', effort: 'Medium', execution: 'Ask before changes', draft: '', attached: false, notes: [] });
+export type DockAttachment = Omit<WorkspaceAttachment, 'kind'> & { kind: WorkspaceAttachment['kind'] | 'repository' };
+const dockAttachmentKey = ({kind, id}: DockAttachment) => `${kind}:${id}`;
+type Session = { id: number; incident: Incident; step: number; agent: Agent; model: string; effort: string; execution: string; disconnectedAt?: number; stopped?: boolean; decision?: 'approved' | 'rejected'; scope?: string; draft: string; attachments: DockAttachment[]; notes: { text: string; attachments: DockAttachment[]; reply: string }[]; notice?: string };
+const makeSession = (id: number, incident: Incident, step = -1): Session => ({ id, incident, step, agent: incident === 'orca' ? 'Codex' : 'Claude Code', model: incident === 'orca' ? 'GPT-5.4' : 'Sonnet 5.6', effort: 'Medium', execution: 'Ask before changes', draft: '', attachments: [], notes: [] });
 const isRunning = (s: Session) => !s.stopped && ((s.step >= 0 && s.step < 3) || (s.step >= 4 && s.step < 7));
 const status = (s: Session) => s.disconnectedAt !== undefined ? ['Disconnected', 'wait'] : s.stopped ? ['Stopped', 'muted'] : s.step < 0 ? ['Ready', 'muted'] : s.step < 3 ? ['Investigating', 'live'] : s.step === 3 ? s.decision === 'rejected' ? ['Unresolved', 'wait'] : ['Approval needed', 'wait'] : s.step === 4 ? ['Applying change', 'live'] : s.step < 7 ? ['Verifying', 'live'] : ['Verified', 'success'];
 const currentAction = (s: Session, step: number) => {
@@ -78,21 +81,25 @@ function Outcome({ s }: { s: Session }) {
 }
 
 function ConversationNotes({ s }: { s: Session }) {
-  return s.notes.map((note, index) => <div key={index} className="ap-exchange"><div className="ap-message ap-user"><div className="ap-message-meta">You</div>{note.attached && <small className="ap-attachment"><Paperclip size={12} />{incidents[s.incident].target}</small>}<p>{note.text}</p></div><div className="ap-message"><div className="ap-message-meta">Assistant · fixture</div><p>{note.reply}</p></div></div>);
+  return s.notes.map((note, index) => <div key={index} className="ap-exchange"><div className="ap-message ap-user"><div className="ap-message-meta">You</div>{note.attachments.length > 0 && <ul className="ap-attachments" aria-label="Message attachments">{note.attachments.map(item => <li className="ap-attachment" key={dockAttachmentKey(item)}><Paperclip size={12} aria-hidden="true" />{item.label}</li>)}</ul>}<p>{note.text}</p></div><div className="ap-message"><div className="ap-message-meta">Assistant · fixture</div><p>{note.reply}</p></div></div>);
 }
 
-function Composer({ s, update, onStop, runtime }: { s: Session; update: (p: Partial<Session>) => void; onStop?: () => void; runtime?: ReactNode }) {
+function Composer({ s, update, onStop, runtime, message, docked }: { s: Session; update: (p: Partial<Session>) => void; onStop?: () => void; runtime?: ReactNode; message: RefObject<HTMLTextAreaElement | null>; docked: boolean }) {
   const submit = (e?: FormEvent) => {
     e?.preventDefault();
     const text = s.draft.trim();
     if (!text || s.disconnectedAt !== undefined) return;
     const reply = s.step >= 7 ? 'The recorded checks support the outcome shown above. This fixture cannot run new commands.' : s.decision === 'rejected' || s.stopped ? 'This goal will not continue automatically. Start a new fixture session to explore another run.' : 'Context noted. This fixture follows the selected incident; a message does not authorize changes or replace the current goal.';
-    update({notes: [...s.notes, {text, attached: s.attached, reply}], draft: '', attached: false});
+    update({notes: [...s.notes, {text, attachments: s.attachments, reply}], draft: '', attachments: []});
   };
+  const target = incidents[s.incident].target;
   return <form className="ap-composer" onSubmit={submit}>
-    {s.attached && <span className="ap-attachment"><Paperclip size={13} />{incidents[s.incident].target}<button type="button" title="Remove attachment" aria-label="Remove attachment" onClick={() => update({attached: false})}><X size={13} /></button></span>}
-    <textarea aria-label="Message" placeholder={s.disconnectedAt !== undefined ? 'Reconnect to send a message…' : 'Add context or ask a follow-up…'} value={s.draft} onChange={e => update({draft: e.target.value})} onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); submit(); } }} />
-    <div className="ap-compose-actions"><button type="button" className="ap-button ap-quiet" onClick={() => update({attached: !s.attached})} aria-pressed={s.attached}><Paperclip size={15} />Attach to chat</button>{runtime}{onStop && !s.draft.trim() ? <button className="ap-button ap-send ap-stop" type="button" aria-label="Stop" title="Stop this goal" onClick={onStop}><Square size={12} fill="currentColor" /></button> : <button className="ap-button ap-send" type="submit" aria-label="Send message" disabled={!s.draft.trim() || s.disconnectedAt !== undefined}><ArrowUp size={17} /></button>}</div>
+    {s.attachments.length > 0 && <ul className="ap-attachments" aria-label="Draft attachments">{s.attachments.map(item => <li key={dockAttachmentKey(item)} className="ap-attachment"><Paperclip size={13} aria-hidden="true" />{item.label}<button type="button" aria-label={`Remove ${item.label}`} onClick={() => { update({attachments: s.attachments.filter(entry => entry !== item)}); message.current?.focus(); }}><X size={13} /></button></li>)}</ul>}
+    <textarea ref={message} aria-label="Message" aria-describedby={docked ? 'ap-drop-hint' : undefined} placeholder={s.disconnectedAt !== undefined ? 'Reconnect to send a message…' : 'Add context or ask a follow-up…'} value={s.draft} onChange={e => update({draft: e.target.value})} onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); submit(); } }} />
+    <div className="ap-compose-actions">
+      {docked ? <span id="ap-drop-hint" className="ap-drop-hint"><Paperclip size={15} aria-hidden="true" />Drop to attach</span> : <button type="button" className="ap-button ap-quiet" aria-pressed={s.attachments.length > 0} onClick={() => update({attachments: s.attachments.length ? [] : [{kind: 'unmanaged', id: target, label: target}]})}><Paperclip size={15} aria-hidden="true" />Attach to chat</button>}
+      {runtime}{onStop && !s.draft.trim() ? <button className="ap-button ap-send ap-stop" type="button" aria-label="Stop" title="Stop this goal" onClick={onStop}><Square size={12} fill="currentColor" /></button> : <button className="ap-button ap-send" type="submit" aria-label="Send message" disabled={!s.draft.trim() || s.disconnectedAt !== undefined}><ArrowUp size={17} /></button>}
+    </div>
   </form>;
 }
 
@@ -167,7 +174,8 @@ function PrototypeSwitcher({ variant, change }: { variant: Variant; change: (var
   return <nav className="ap-switcher" aria-label="Prototype variants"><button aria-label="Previous variant" onClick={() => cycle(-1)}><ArrowLeft size={16} /></button><span aria-live="polite">{variant} · {variants[variant]}</span><button aria-label="Next variant" onClick={() => cycle(1)}><ArrowRight size={16} /></button></nav>;
 }
 
-export function AssistantPrototype({ docked = false, onClose }: { docked?: boolean; onClose?: () => void } = {}) {
+export function AssistantPrototype({ docked = false, onClose, attachmentRef, inputRef }: { docked?: boolean; onClose?: () => void; attachmentRef?: Ref<(item: DockAttachment) => void>; inputRef?: RefObject<HTMLTextAreaElement | null> } = {}) {
+  const standaloneInput = useRef<HTMLTextAreaElement>(null);
   const [variant, setVariant] = useState(() => docked ? 'A' : variantFromUrl());
   const [list, setList] = useState(() => [makeSession(1, 'orca', 3), makeSession(2, 'router', 0)]);
   const [selected, setSelected] = useState(1);
@@ -178,6 +186,13 @@ export function AssistantPrototype({ docked = false, onClose }: { docked?: boole
   const settings = useRef<HTMLDialogElement>(null);
   const create = useRef<HTMLDialogElement>(null);
   const s = list.find(session => session.id === selected)!;
+  // ponytail: keep dropped references in the fixture draft until real Sessions own attachments.
+  useImperativeHandle(attachmentRef, () => item => {
+    setList(prev => prev.map(session => {
+      if (session.id !== selected || session.attachments.length >= workspaceAttachmentLimit || session.attachments.some(entry => dockAttachmentKey(entry) === dockAttachmentKey(item))) return session;
+      return {...session, attachments: [...session.attachments, item]};
+    }));
+  }, [selected]);
   const d = incidents[s.incident];
   const step = s.disconnectedAt ?? s.step;
   const items = [...d.evidence.slice(0, Math.min(step, 3)), ...(step >= 5 ? [d.apply] : []), ...d.checks.slice(0, Math.max(0, step - 5))];
@@ -204,7 +219,7 @@ export function AssistantPrototype({ docked = false, onClose }: { docked?: boole
   const select = (id: number) => { setSelected(id); setPicked(undefined); };
   const add = (incident: Incident) => { const id = list.length + 1; setList([...list, makeSession(id, incident)]); select(id); create.current?.close(); };
   const runtime = <button type="button" className="ap-button ap-runtime" onClick={() => settings.current?.showModal()} aria-label={`Session settings: ${s.agent}, ${s.model}, ${s.effort}, Protected, ${s.execution}`} title="Session settings"><Settings2 size={15} />{s.agent}<span>{s.model} · {s.effort}</span></button>;
-  const view: View = {docked, s, step, items, picked, setPicked, sessionList: <SessionList list={list} selected={selected} select={select} newSession={() => create.current?.showModal()} />, review: step >= 3 ? <div ref={reviewRegion} tabIndex={-1}><Review s={{...s, step}} update={p => { update(p); if (p.step === 4) setPicked(undefined); }} /></div> : null, outcome: step >= 7 || s.stopped || s.decision === 'rejected' ? <div ref={outcomeRegion} tabIndex={-1}><Outcome s={{...s, step}} /></div> : null, composer: <Composer s={s} update={update} onStop={docked && canStop ? stop : undefined} runtime={docked ? runtime : undefined} />, start: step < 0 && !s.stopped ? <div className="ap-start"><p>Run a synthetic diagnosis. No commands leave this page.</p><button className="ap-button ap-primary" onClick={() => update({step: 0})}>Start diagnosis <ArrowRight size={15} /></button></div> : null};
+  const view: View = {docked, s, step, items, picked, setPicked, sessionList: <SessionList list={list} selected={selected} select={select} newSession={() => create.current?.showModal()} />, review: step >= 3 ? <div ref={reviewRegion} tabIndex={-1}><Review s={{...s, step}} update={p => { update(p); if (p.step === 4) setPicked(undefined); }} /></div> : null, outcome: step >= 7 || s.stopped || s.decision === 'rejected' ? <div ref={outcomeRegion} tabIndex={-1}><Outcome s={{...s, step}} /></div> : null, composer: <Composer s={s} update={update} message={inputRef ?? standaloneInput} docked={docked} onStop={docked && canStop ? stop : undefined} runtime={docked ? runtime : undefined} />, start: step < 0 && !s.stopped ? <div className="ap-start"><p>Run a synthetic diagnosis. No commands leave this page.</p><button className="ap-button ap-primary" onClick={() => update({step: 0})}>Start diagnosis <ArrowRight size={15} /></button></div> : null};
   const dockStatus = <div className="ap-context ap-dock-status"><Status s={s} />{step === 3 && !s.decision && !s.stopped && s.disconnectedAt === undefined ? <button className="ap-button ap-quiet ap-review-jump" onClick={() => jumpTo('review')}>Review change <ArrowRight size={14} /></button> : view.outcome ? <button className="ap-button ap-quiet ap-review-jump" onClick={() => jumpTo('outcome')}>View outcome <ArrowRight size={14} /></button> : <span className="ap-current" role="status">{currentAction(s, step)}</span>}{s.disconnectedAt !== undefined && <button className="ap-button ap-primary" onClick={() => update({disconnectedAt: undefined, notice: `Reconnected. ${s.step === step ? 'No missed activity.' : `${s.step - step} fixture updates reconciled.`} No commands replayed.`})}><Link2 size={14} />Reconnect</button>}{s.notice && <span className="ap-notice" role="status">{s.notice}</span>}{s.notice && <button className="ap-icon" aria-label="Dismiss notice" onClick={() => update({notice: undefined})}><X size={15} /></button>}</div>;
   const controls = docked ? dockStatus : <>{/* Same session controls; A anchors them to the chat pane. */}
     <header className="ap-session-header"><div className="ap-session-name"><h1>{d.title}</h1><Status s={s} /></div><div className="ap-session-controls">{!docked && runtime}{s.disconnectedAt !== undefined ? <button className="ap-button ap-primary" onClick={() => update({disconnectedAt: undefined, notice: `Reconnected. ${s.step === step ? 'No missed activity.' : `${s.step - step} fixture updates reconciled.`} No commands replayed.`})}><Link2 size={14} />Reconnect</button> : !docked && <button className="ap-button" disabled={!canStop} onClick={stop}><Square size={12} />Stop</button>}</div></header>

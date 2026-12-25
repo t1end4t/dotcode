@@ -2,15 +2,13 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Github, Loader2, Paperclip, Search, Star } from 'lucide-react';
 import type { ManageableItem } from '../data/items';
 import { readApiJson } from '../useCatalog';
+import { attachmentDrag } from '../workspaceAttachment';
 
 export const repoKey = (url: string) => url.toLowerCase().replace(/\/$/, '').replace(/\.git$/, '');
 const repoDragType = 'application/x-dotcode-repository';
 
 export function repoDrag(githubUrl: string) {
-  return { draggable: true, onDragStart: (event: React.DragEvent) => {
-    event.dataTransfer.effectAllowed = 'copy';
-    event.dataTransfer.setData(repoDragType, githubUrl);
-  } };
+  return attachmentDrag(repoDragType, githubUrl);
 }
 
 export function AttachRepoButton({ repo, onClick }: { repo: string; onClick: () => void }) {

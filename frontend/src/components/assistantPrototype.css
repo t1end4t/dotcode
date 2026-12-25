@@ -120,8 +120,13 @@
 .ap-composer textarea::placeholder { color: var(--dim); }
 .ap-compose-actions { display: flex; align-items: center; justify-content: space-between; }
 .ap-compose-actions > * { min-height: 27px; }
-.ap-attachment { display: inline-flex; align-items: center; gap: 5px; padding: 2px 5px; width: fit-content; color: var(--blue); overflow-wrap: anywhere; }
-.ap-attachment button { padding: 2px; display: grid; place-items: center; border: 0; background: none; }
+.ap-attachments { display: flex; flex-wrap: wrap; gap: 4px; list-style: none; padding: 0; margin: 0; }
+.ap-attachment { display: inline-flex; align-items: center; gap: 5px; padding: 2px 5px; max-width: 100%; color: var(--blue); font-size: 12px; overflow-wrap: anywhere; }
+.ap-attachment svg { flex: none; }
+.ap-attachment button { min-width: 24px; min-height: 24px; display: grid; place-items: center; border: 0; border-radius: 5px; color: inherit; background: none; }
+.ap-attachment button:hover { background: var(--hover); }
+.ap-drop-hint { display: inline-flex; align-items: center; gap: 7px; padding-inline: 6px; color: var(--sub); }
+.ap-drop-hint svg { flex: none; }
 .ap-button.ap-send { padding: 4px 6px; color: var(--blue); }
 .ap-start { padding: 12px 0; display: flex; gap: 10px 18px; align-items: center; flex-wrap: wrap; color: var(--sub); }
 .ap-runlog { display: flex; flex-direction: column; flex: 1; min-height: 0; }
