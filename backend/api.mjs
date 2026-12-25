@@ -632,7 +632,8 @@ export function attachApi(app, {
           const abort = addAbortListener(signal, () => settle('decline'));
           run.decide = settle;
         });
-        const onActivity = step => { if (!signal.aborted && step.id < 100) run.activity[step.id] = step; };
+        // DotCode tool steps use IDs 0–99, Claude native steps 100–199.
+        const onActivity = step => { if (!signal.aborted && step.id < 200) run.activity[step.id] = step; };
         const { reply, choices } = claude
           ? await claude.run({ input: JSON.stringify(context), images, model, effort: claudeEffort, mode, folder, onApproval, signal, onActivity,
             operations: operationsForTurn, next })
@@ -676,7 +677,8 @@ export function attachApi(app, {
     if (typeof text !== 'string' || !text.trim() || text.length > 4000 || Object.keys(req.body).length !== 1) {
       return res.status(400).json({ error: 'Enter a message of up to 4,000 characters.' });
     }
-    if (!diagnostic.accepting || diagnostic.followUps.length >= 8) return res.status(409).json({ error: 'This goal no longer takes messages. Send it as a new message.' });
+    if (!diagnostic.accepting) return res.status(409).json({ error: 'This goal no longer takes messages. Send it as a new message.' });
+    if (diagnostic.followUps.length >= 8) return res.status(409).json({ error: 'Up to 8 messages can wait in one goal. Send this after the reply.' });
     diagnostic.followUps.push({ text: text.trim(), state: 'queued' });
     return res.json(publicSession(diagnostic));
   });

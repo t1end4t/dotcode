@@ -139,7 +139,7 @@ const fileDiff = (name, input) => `${name === 'Write' ? 'write' : 'update'} ${in
 // Filtered output: the tail a person needs, never the provider credential that approved commands inherit.
 const filtered = (response, secrets) => {
   const text = typeof response === 'string' ? response : [response?.stdout, response?.stderr].filter(Boolean).join('\n') ||
-    (Array.isArray(response?.filenames) ? response.filenames.join('\n') : typeof response?.content === 'string' ? response.content : '');
+    (Array.isArray(response?.filenames) ? response.filenames.join('\n') : response?.file?.content ?? (typeof response?.content === 'string' ? response.content : ''));
   return secrets.reduce((output, secret) => output.replaceAll(secret, '[redacted]'), text).slice(-4000);
 };
 
@@ -148,7 +148,7 @@ function gatedTools(mode, signal, onApproval, onActivity, secrets) {
   const tools = ['Read', 'Glob', 'Grep'];
   if (mode === 'ask') tools.push('Edit', 'Write', 'Bash');
   const steps = new Map();
-  let nextStep = 50;
+  let nextStep = 100;
   const before = async ({ tool_name: name, tool_input: input, tool_use_id: id, cwd }) => {
     const deny = { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: 'Not approved.' } };
     // DotCode tools need no prompt (changes go through Plans); every native tool asks once per call.
@@ -175,9 +175,9 @@ function gatedTools(mode, signal, onApproval, onActivity, secrets) {
   };
   const after = async ({ tool_use_id: id, hook_event_name: event, tool_response: response, error }) => {
     const step = steps.get(id);
-    // File contents and diffs already show elsewhere; commands, searches and failures show their output.
+    // Edits already show their diff; every other step shows its output.
     const failed = event !== 'PostToolUse';
-    const output = step && (failed || ['command', 'search'].includes(step.kind)) && filtered(failed ? error : response, secrets);
+    const output = step && (failed || step.kind !== 'file') && filtered(failed ? error : response, secrets);
     if (step) onActivity({ ...step, state: event === 'PostToolUse' ? 'done' : 'failed', ...(output && { output }) });
     return {};
   };
@@ -194,6 +194,8 @@ async function runClaude({ query, createSdkMcpServer, tool }, z, binary, env, ve
   const abortController = new AbortController();
   const abort = () => abortController.abort();
   signal.addEventListener('abort', abort, { once: true });
+  const inputs = [];
+  let wake = () => {};
   try {
     signal.throwIfAborted();
     let nextId = 0;
@@ -216,8 +218,6 @@ async function runClaude({ query, createSdkMcpServer, tool }, z, binary, env, ve
       return { type: 'image', source: { type: 'base64', media_type, data } };
     })];
     // Follow-ups wait for the current reply; `next` hands over one queued message at a time, then ends input.
-    const inputs = [];
-    let wake = () => {};
     async function* prompt() {
       yield { type: 'user', message: { role: 'user', content }, parent_tool_use_id: null };
       while (true) {
@@ -254,6 +254,8 @@ async function runClaude({ query, createSdkMcpServer, tool }, z, binary, env, ve
     }
     throw new Error('Claude did not complete the turn.');
   } finally {
+    inputs.push(undefined); // End input on every exit so the prompt generator never waits forever.
+    wake();
     signal.removeEventListener('abort', abort);
     await rm(scratch, { recursive: true, force: true });
   }

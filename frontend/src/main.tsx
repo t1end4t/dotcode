@@ -186,6 +186,7 @@ function Prototype({ catalog, dockedPreview = false }: { catalog?: ReturnType<ty
   const codex = useCodexSession(!!catalog, owner?.pending, turn => {
     if (!owner?.pending || turn.turnId !== owner.pending.id) return;
     const { id, user, scope, choiceGeneration, submittedContext } = owner.pending;
+    setFollowUpError('');
     const stopped = turn.state === 'Stopped' ? 'Response stopped.' : turn.error;
     // A reply already received stays; a later stop or failure (during a queued follow-up) is noted after it.
     const error = turn.reply ? '' : stopped || 'The answer was interrupted. Try again.';
@@ -859,9 +860,9 @@ function Prototype({ catalog, dockedPreview = false }: { catalog?: ReturnType<ty
             {approval && <ApprovalCard approval={approval} decide={decision => void codex.decide(decision)} busy={!codex.canStop} />}
             {codex.current?.reply && <ChatReply text={codex.current.reply} />}
           </div>}
-          {chatPending && codex.current?.followUps?.map((entry, index) => <div key={index} className="chat-follow-up">
+          {chatPending && codex.current?.followUps?.map((entry, index) => <div key={index}>
             <article className="ap-message chat-message user ap-user" aria-label="You"><p>{entry.text}</p>
-              <small className="chat-follow-up-state">{entry.state === 'queued' ? 'Queued · Claude reads it after the current reply' : 'Sent to Claude'}</small></article>
+              <small>{entry.state === 'queued' ? 'Queued · Claude reads it after the current reply' : 'Sent to Claude'}</small></article>
             {entry.reply && <article className="ap-message chat-message assistant" aria-label="Assistant"><ChatReply text={entry.reply} /></article>}
           </div>)}
         </div></div>
