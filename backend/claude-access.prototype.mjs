@@ -37,7 +37,11 @@ const server = createServer(async (req, res) => {
     res.writeHead(404).end();
     return;
   }
-  if (run.fixture) assert.equal(req.headers['x-api-key'], 'fixture-provider-only');
+  if (run.fixture) {
+    assert.equal(req.headers['x-api-key'], 'fixture-provider-only');
+    run.recipient = `http://${req.headers.host}`;
+    assert.equal(JSON.parse(Buffer.concat(chunks).toString()).model, model);
+  }
   const body = Buffer.concat(chunks).toString();
   for (const marker of markers) if (body.includes(marker)) run.seen.add(marker);
   const { tools = [], messages: inputMessages = [] } = JSON.parse(body);

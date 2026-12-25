@@ -32,6 +32,10 @@ export async function checkSession({ query, createSdkMcpServer, tool, cwd, env, 
         persistSession: false, settings: { autoMemoryEnabled: false }, tools: [], allowedTools: [name],
         mcpServers: { fixture: mcp }, permissionMode: 'dontAsk', maxTurns: 3,
       } })) {
+        if (event.type === 'system' && event.subtype === 'init' &&
+            (event.model !== model || event.permissionMode !== 'dontAsk' || event.apiKeySource !== 'ANTHROPIC_API_KEY')) {
+          throw new Error('The SDK did not select the fixture profile.');
+        }
         if (event.type === 'result' && event.subtype === 'success' && !event.is_error) return { reply: event.result };
       }
       throw new Error('Fixture turn did not complete.');
@@ -44,7 +48,7 @@ export async function checkSession({ query, createSdkMcpServer, tool, cwd, env, 
   const server = app.listen(0, '127.0.0.1');
   await once(server, 'listening');
   const url = `http://127.0.0.1:${server.address().port}/api/ai/session`;
-  const post = (suffix, body) => fetch(url + suffix, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  const post = (suffix, body) => fetch(url + suffix, { method: 'POST', headers: { 'content-type': 'application/json', connection: 'close' }, body: JSON.stringify(body) });
   const get = async () => (await fetch(url)).json();
   const start = async () => {
     const response = await post('', { agent: 'Claude Code', message: 'Diagnose the fixture port conflict.' });
@@ -63,6 +67,7 @@ export async function checkSession({ query, createSdkMcpServer, tool, cwd, env, 
   try {
     assert.deepEqual((await get()).claudeFixture, profile);
     assert.equal((await post('', { agent: 'Claude Code', message: 'Diagnose', mode: 'ask' })).status, 400);
+    assert.equal((await post('', { message: 'No agent substitution' })).status, 503);
     const running = stage({ name: 'mcp__fixture__port_status', input: {} });
     const { id } = await start();
     const completed = await until(session => session?.state === 'Unresolved');
@@ -70,6 +75,7 @@ export async function checkSession({ query, createSdkMcpServer, tool, cwd, env, 
     assert.equal(completed.reply, 'fixture complete');
     assert.equal(completed.activity[0].output, evidence);
     assert.deepEqual(completed.settings, profile);
+    assert.equal(running.recipient, completed.settings.recipient);
     assert.ok(running.seen.has(evidence));
     assert.ok(!running.seen.has('FIXTURE_DUMMY_SECRET'));
     assert.ok(!running.seen.has('FIXTURE_PROJECT_INSTRUCTIONS'));
@@ -80,7 +86,7 @@ export async function checkSession({ query, createSdkMcpServer, tool, cwd, env, 
       disconnected = once(response, 'close');
       return paused;
     } });
-    const second = await start();
+    const second = await start(); // The start connection closes; GET attaches through a new connection.
     const reconnected = await until(session => session?.id === second.id && stopped.requests === 1);
     assert.equal(reconnected.state, 'Investigating');
     assert.equal((await post(`/${second.id}/stop`)).status, 200);
