@@ -18,7 +18,7 @@ import { attachMcp } from '../backend/mcp.mjs';
 
 const githubUrl = 'https://github.com/example/tool';
 
-async function serve(t, createCodex, host = '127.0.0.1', installerOptions = {}) {
+async function serve(t, createCodex, host = '127.0.0.1', installerOptions = {}, apiOptions = {}) {
   const directory = await mkdtemp(path.join(tmpdir(), 'dotcode-chat-'));
   const app = express();
   attachApi(app, { directory, createCodex, installerOptions: { env: {}, fetchRemote: async url => {
@@ -26,7 +26,7 @@ async function serve(t, createCodex, host = '127.0.0.1', installerOptions = {}) 
     if (pathname === '/repos/example/tool') return Response.json({ full_name: 'example/tool' });
     if (pathname === '/repos/example/tool/readme') return Response.json({ content: Buffer.from('# Tool\nChecks YAML syntax.').toString('base64') });
     return new Response('{}', { status: 404 });
-  }, ...installerOptions } });
+  }, ...installerOptions }, ...apiOptions });
   const server = app.listen(0, host);
   t.after(async () => {
     await new Promise(resolve => server.close(resolve));
@@ -45,6 +45,58 @@ async function serve(t, createCodex, host = '127.0.0.1', installerOptions = {}) 
   });
   return { origin, post, directory, externalToken };
 }
+
+test('Assistant streams the app-server reply and scoped tool activity over the chat route', async t => {
+  const fixture = await mkdtemp(path.join(tmpdir(), 'dotcode-app-server-'));
+  t.after(() => rm(fixture, { recursive: true, force: true }));
+  const script = path.join(fixture, 'codex.mjs');
+  await writeFile(script, `
+    import assert from 'node:assert/strict';
+    import { createInterface } from 'node:readline';
+    const send = data => console.log(JSON.stringify(data));
+    let initialized = false;
+    for await (const line of createInterface({ input: process.stdin })) {
+      const { id, method, params } = JSON.parse(line);
+      if (method === 'initialize') send({ id, result: { userAgent: 'codex/0.180.0' } });
+      else if (method === 'initialized') initialized = true;
+      else if (method === 'thread/start') {
+        assert.ok(initialized);
+        assert.equal(params.sandbox, 'read-only');
+        assert.equal(params.ephemeral, true);
+        assert.equal(params.approvalPolicy, 'never');
+        send({ id, result: { thread: { id: 'thread' }, sandbox: { type: 'readOnly', networkAccess: process.argv.includes('policy-drift') }, approvalPolicy: 'never' } });
+      } else if (method === 'turn/start') {
+        assert.equal(params.threadId, 'thread');
+        const input = JSON.parse(params.input[0].text);
+        assert.equal(input.message, process.argv.includes('policy-drift') ? 'Do not send this turn' : 'Check the fixture');
+        assert.ok(!JSON.stringify(input).includes('legacy secret'));
+        const threadId = 'thread', turnId = 'turn';
+        send({ id, result: { turn: { id: turnId, status: 'inProgress' } } });
+        const item = { id: 'tool', type: 'mcpToolCall', server: 'dotcode', tool: 'list_components', arguments: { private: 'never show' } };
+        send({ method: 'item/started', params: { threadId, turnId, item: { ...item, status: 'inProgress' } } });
+        send({ method: 'item/completed', params: { threadId, turnId, item: { ...item, status: 'completed' } } });
+        send({ method: 'item/completed', params: { threadId, turnId, item: { id: 'reply', type: 'agentMessage', text: '{"reply":"Fixture reply.","choices":[]}' } } });
+        send({ method: 'turn/completed', params: { threadId, turn: { id: turnId, status: 'completed' } } });
+      }
+    }
+  `);
+  let policyDrift = false;
+  const { post } = await serve(t, () => assert.fail('SDK fallback'), '127.0.0.1', {}, {
+    launchAppServer: ({ mcpToken }) => {
+      assert.ok(mcpToken);
+      return spawn(process.execPath, [script, ...(policyDrift ? ['policy-drift'] : [])], { env: {}, stdio: ['pipe', 'pipe', 'ignore'] });
+    },
+  });
+  const response = await post({ message: 'Check the fixture', history: [{ role: 'user', text: 'legacy secret' }] }, { accept: 'application/x-ndjson' });
+  assert.deepEqual((await response.text()).trim().split('\n').map(line => JSON.parse(line)), [
+    { type: 'ready' },
+    { type: 'activity', id: 0, tool: 'list_components', state: 'running' },
+    { type: 'activity', id: 0, tool: 'list_components', state: 'done' },
+    { type: 'answer', reply: 'Fixture reply.' },
+  ]);
+  policyDrift = true;
+  assert.equal((await post({ message: 'Do not send this turn' })).status, 502);
+});
 
 test('local chat needs no pairing but rejects foreign origins and keeps MCP credentials scoped', async t => {
   let starts = 0;

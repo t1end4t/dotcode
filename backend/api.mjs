@@ -155,6 +155,7 @@ export function attachApi(app, {
   fetchRelease = globalThis.fetch,
   installerOptions = {},
   createCodex = undefined,
+  launchAppServer = undefined,
 } = {}) {
   directory = path.resolve(directory);
   const appDirectory = fileURLToPath(new URL('..', import.meta.url));
@@ -505,7 +506,7 @@ export function attachApi(app, {
       const { reply, choices } = await answerChat({ message: message.trim(), githubUrls: card ? [card.githubUrl] : repos, card,
         ...(resolvedWorkspace.length && { workspace: resolvedWorkspace }),
         history: history.map(({ role, text }) => ({ role, text })), mcpUrl: `${origin}/mcp`,
-        token: scope.token, tools, signal, createCodex, onActivity: stream ? step => emit({ type: 'activity', ...step }) : undefined });
+        token: scope.token, tools, signal, createCodex, launchAppServer, onActivity: stream ? step => emit({ type: 'activity', ...step }) : undefined });
       signal.throwIfAborted();
       const plans = installer.listPlans().filter(plan => scope.planIds.has(plan.id));
       const result = { reply, ...(choices.length && { choices }), ...((card || plans.length) && { plans }) };

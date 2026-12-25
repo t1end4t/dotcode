@@ -53,4 +53,26 @@ timeout 45s "${bwrap[0]}" --unshare-all --die-with-parent --clearenv \
   -- "$(command -v node)" /probe/check.mjs'
 ```
 
-The four cases passed. Matching this evidence on another version still does not certify any mode. For follow-up review, prioritize ordinary allow/deny effects on benign scratch files and mock services, separated MCP and human approval authorization, and lifecycle/grant checks. No bypass reproduction is needed to establish these positive guarantees.
+The four cases passed. Matching this evidence on another version still does not certify any mode.
+
+## Assistant transport check
+
+`/api/ai/chat` can use the app-server transport when its host supplies an isolated launcher. With that launcher selected, the route neither falls back to the SDK nor replays browser history. Normal startup still uses the existing runtime during rollout; no production app-server launcher or access-mode opt-in is provided. The route test uses a fake stdio child; this separate fixture uses the installed CLI for a complete turn, with no network route outside the mock container.
+
+```bash
+direnv exec . bash -c 'set -eu
+pkg=$(dirname "$(readlink -f "$(command -v codex)")")/..
+binary=$(find -L "$pkg" -type f -name codex -print -quit)
+bwrap=(/nix/store/*-bubblewrap-0.12.0/bin/bwrap)
+timeout 45s "${bwrap[0]}" --unshare-all --die-with-parent --clearenv \
+  --ro-bind /nix/store /nix/store --proc /proc --dev /dev --tmpfs /tmp --tmpfs /fixture \
+  --ro-bind "$binary" /probe/codex \
+  --ro-bind "$PWD/backend/codex-app-server.mjs" /probe/codex-app-server.mjs \
+  --ro-bind "$PWD/backend/codex-app-server.fixture.mjs" /probe/check.mjs \
+  --chdir /tmp --setenv HOME /fixture --setenv CODEX_HOME /fixture \
+  --setenv FIXTURE_KEY dotcode-test-only \
+  --setenv PATH "${bwrap[0]%/*}:$(dirname "$(command -v node)")" \
+  -- "$(command -v node)" /probe/check.mjs'
+```
+
+The fixture checks that the turn completes, selected tools are not advertised, and an unrelated sentinel file remains unchanged. No tool is sent by the mock, so the sentinel check is not evidence of denied writes. For follow-up review, prioritize ordinary allow/deny effects on benign scratch files and mock services, separated MCP and human approval authorization, and lifecycle/grant checks. No bypass reproduction is needed to establish these positive guarantees.
