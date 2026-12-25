@@ -226,6 +226,7 @@ aside.assistant { --chat-ground: #1d1d1d; --chat-raised: #292929; --chat-edge: #
 .chat-scope-note { padding: 6px 16px 0; color: #b7b7b7; font-size: 12px; }
 .chat-context { margin: 12px 16px 0; padding: 10px 12px; border: 1px solid #3d3d3d; border-radius: 10px; background: #222;  border-color: #ffffff14; }
 .chat-context > div:first-child { display: flex; align-items: center; gap: 7px; }
+.assistant .ap-dock-header h2 { margin-inline-end: auto; }
 .chat-context strong { font-size: 13px; font-weight: 500; }
 .chat-context .icon-button { margin-left: auto; width: 24px; height: 24px; }
 .chat-context > span { display: block; font-size: 12px; color: #999; overflow-wrap: anywhere; }
@@ -596,19 +597,29 @@ aside.assistant { --chat-ground: #1d1d1d; --chat-raised: #292929; --chat-edge: #
 .ap-picker-trigger:hover:not(:disabled), .ap-picker-trigger[aria-expanded="true"] { background: var(--hover); color: var(--ink); }
 .ap-picker-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink); font-weight: 550; }
 .ap-picker-effort { color: var(--dim); white-space: nowrap; }
-.ap-codex-mark { flex: none; }
+.ap-agent-mark { flex: none; width: 16px; height: 16px; background: currentColor; mask: var(--agent-icon) center / contain no-repeat; }
+.ap-agent-mark.codex { --agent-icon: url('/codex.svg'); }
+.ap-agent-mark.claude { --agent-icon: url('/claude.svg'); color: #e48b68; }
 .ap-picker-panel { position: absolute; right: -44px; bottom: calc(100% + 8px); z-index: 20; display: flex; flex-direction: column; width: min(380px, calc(100vw - 32px)); max-height: min(440px, 70dvh); border: 1px solid var(--edge); border-radius: 12px; background: #161616; box-shadow: 0 12px 32px #0009; overflow: hidden; }
 .ap-picker-search { display: flex; align-items: center; gap: 8px; padding: 10px 12px; border-bottom: 1px solid var(--edge); color: var(--dim); }
 .ap-picker-search input:focus-visible { outline: 0; }
 .ap-picker-search input { flex: 1; min-width: 0; border: 0; outline: 0; background: transparent; color: var(--ink); font-size: 13px; }
 .ap-picker-body { display: flex; flex: 1; min-height: 0; }
 .ap-picker-agents { flex: none; padding: 6px; border-right: 1px solid var(--edge); }
-.ap-picker-agents span { display: grid; place-items: center; width: 30px; height: 30px; border-radius: 7px; background: var(--hover); color: var(--ink); }
+.ap-picker-agents button { display: grid; place-items: center; width: 30px; height: 30px; border: 0; padding: 0; border-radius: 7px; background: transparent; color: var(--sub); }
+.ap-picker-agents button + button { margin-top: 4px; }
+.ap-picker-agents button:hover, .ap-picker-agents button[aria-pressed="true"] { background: var(--hover); color: var(--ink); }
+.ap-picker-agents .ap-agent-mark { width: 18px; height: 18px; }
 .ap-picker-list { flex: 1; min-width: 0; margin: 0; padding: 4px; list-style: none; overflow: auto; overscroll-behavior: contain; }
 .ap-picker-list button { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; padding: 7px 10px; border: 0; border-radius: 7px; background: transparent; color: var(--ink); text-align: left; font-size: 13px; }
 .ap-picker-list button:hover, .ap-picker-list button:focus-visible, .ap-picker-list [aria-selected="true"] button { background: var(--hover); }
+.ap-picker-list button > span { overflow-wrap: anywhere; }
 .ap-picker-list small { display: block; color: var(--dim); font-size: 11px; overflow-wrap: anywhere; }
 .ap-picker-note { padding: 8px 10px; color: var(--dim); font-size: 12px; }
+.ap-picker-connection { padding: 9px 12px; border-top: 1px solid var(--edge); color: var(--sub); font-size: 12px; overflow-wrap: anywhere; max-height: 40%; overflow: auto; }
+.ap-picker-connection summary { display: flex; align-items: center; justify-content: space-between; color: var(--ink); }
+.ap-picker-connection details[open] svg { transform: rotate(180deg); }
+.ap-picker-connection details p { margin-block: 4px; }
 .ap-picker-effort-row { display: flex; align-items: center; gap: 12px; padding: 9px 12px; border-top: 1px solid var(--edge); font-size: 12px; color: var(--sub); }
 .ap-picker-effort-row > span { min-width: 52px; font-weight: 550; color: var(--ink); }
 .ap-picker-effort-row input { flex: 1; accent-color: var(--ink); }

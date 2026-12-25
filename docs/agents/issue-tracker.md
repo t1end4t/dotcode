@@ -21,6 +21,13 @@ at the top of the issue body.
 When a skill says "publish to the issue tracker", create a GitHub issue.
 When it says "fetch the relevant ticket", read the GitHub issue.
 
+## Work order
+
+The open `wayfinder:map` issue's Implementation sequence orders the work:
+numbered steps plus parallel tracks. Report all of them.
+Blocking links can be stricter than the spec; an issue's
+"Conditional prerequisites" section decides when it can start.
+
 ## Pull requests as a triage surface
 
 **PRs as a request surface: no.**

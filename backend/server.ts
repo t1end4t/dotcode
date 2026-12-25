@@ -2,6 +2,7 @@ import express from "express";
 import { createServer as createHttpServer } from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { nativeClaude } from "./claude-native.mjs";
 import { attachApi } from "./api.mjs";
 import { findInstalledCodex, nativeCodex } from "./codex-native.mjs";
 
@@ -20,7 +21,8 @@ async function discoverSession() {
     return { sessionUnavailable: 'The installed Codex executable could not start app-server. Check your Codex installation, then restart DotCode.' };
   }
 }
-const stopAgent = attachApi(app, await discoverSession());
+const claudeRuntime = ['127.0.0.1', '::1'].includes(host) ? await nativeClaude() : { reason: 'Claude Code requires a loopback server.' };
+const stopAgent = attachApi(app, { ...await discoverSession(), claudeRuntime });
 app.get("/api/health", (_req, res) => res.json({ ok: true }));
 app.use("/api", (_req, res) => res.status(404).json({ error: "Unknown API endpoint. Restart DotCode if the frontend was updated." }));
 

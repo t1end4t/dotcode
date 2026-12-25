@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
-import { request } from 'node:http';
+import { createServer, request } from 'node:http';
 import { networkInterfaces, tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -11,7 +11,8 @@ import { setTimeout } from 'node:timers/promises';
 function startServer(t, directory, env) {
   const child = spawn(process.execPath, ['--import', 'tsx', 'backend/server.ts'], {
     cwd: new URL('..', import.meta.url),
-    env: { ...process.env, PORT: '0', HOST: undefined, DOTCODE_HOME: directory, ...env },
+    env: { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(ANTHROPIC_|CLAUDE_)/.test(key))),
+      CLAUDE_CONFIG_DIR: directory, DOTCODE_CLAUDE_BINARY: path.resolve('node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/claude'), PORT: '0', HOST: undefined, DOTCODE_HOME: directory, ...env },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   const closed = once(child, 'close');
@@ -49,6 +50,70 @@ test('development serves the connected UI and Assistant API on the same loopback
   assert.match((await chat.json()).error, /Unknown API endpoint/);
   assert.equal((await (await fetch(`${url}/api/ai/session`)).json()).available, false);
   await assert.rejects(fetch(url.replace('127.0.0.1', '127.0.0.2')), error => error.cause?.code === 'ECONNREFUSED');
+});
+
+test('the Assistant offers the Claude Code router without Codex or a DotCode credential', { timeout: 15000 }, async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'dotcode-claude-'));
+  const config = path.join(directory, 'settings.json');
+  await writeFile(config, JSON.stringify({ effortLevel: 'low', env: { ANTHROPIC_BASE_URL: 'http://127.0.0.1:12345/gateway',
+    ANTHROPIC_AUTH_TOKEN: 'test-only-secret', ANTHROPIC_DEFAULT_OPUS_MODEL: 'local-opus' } }));
+  const waitFor = startServer(t, directory, { NODE_ENV: 'production', DOTCODE_CODEX_BINARY: '/nonexistent' });
+  const pattern = /DotCode: (http:\/\/127\.0\.0\.1:[1-9]\d*)/;
+  const url = (await waitFor(pattern)).match(pattern)[1] + '/api/ai/session';
+  const status = await (await fetch(url)).json();
+  assert.equal(status.claude?.recipient, 'http://127.0.0.1:12345');
+  assert.equal(status.claude.model, 'local-opus');
+  assert.match(status.claude.version, /^\d+\.\d+\.\d+$/);
+  assert.equal(status.claude.effort, 'low');
+  assert.ok(status.claude.efforts['local-opus'].includes('high'));
+  assert.doesNotMatch(JSON.stringify(status), /test-only-secret/);
+  const body = { agent: 'Claude Code', mode: 'read', model: 'local-opus', message: 'Do not dispatch' };
+  const post = data => fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(data) });
+  assert.equal((await post(body)).status, 409);
+  assert.equal((await post({ ...body, profileId: status.claude.id, model: 'other' })).status, 400);
+  assert.equal((await post({ ...body, profileId: status.claude.id, effort: 'unsupported' })).status, 400);
+  await writeFile(config, '{}');
+  assert.equal((await post({ ...body, profileId: status.claude.id })).status, 409);
+  assert.equal((await (await fetch(url)).json()).session, null);
+});
+
+test('Claude snapshots only its own configured aliases still listed by the gateway at startup', async t => {
+  let combos = ['combo-old', 'combo-kept'];
+  let requests = 0;
+  const gateway = createServer((req, res) => {
+    requests++;
+    assert.equal(req.url, '/v1/models');
+    assert.equal(req.headers.authorization, undefined);
+    assert.equal(req.headers['x-api-key'], undefined);
+    res.end(JSON.stringify({ data: [...combos.map(id => ({ id, owned_by: 'combo' })), { id: 'combo-codex', owned_by: 'combo' }, { id: 'unrelated', owned_by: 'other' }] }));
+  });
+  gateway.listen(0, '127.0.0.1');
+  await once(gateway, 'listening');
+  t.after(() => gateway.close());
+  const boot = async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), 'dotcode-combos-'));
+    const waitFor = startServer(t, directory, { NODE_ENV: 'production', DOTCODE_CODEX_BINARY: '/nonexistent',
+      ANTHROPIC_BASE_URL: `http://127.0.0.1:${gateway.address().port}/v1`, ANTHROPIC_AUTH_TOKEN: 'fixture-only',
+      ANTHROPIC_DEFAULT_OPUS_MODEL: 'combo-old', ANTHROPIC_DEFAULT_SONNET_MODEL: 'combo-kept',
+      ANTHROPIC_DEFAULT_HAIKU_MODEL: 'my-new-combo' });
+    const pattern = /DotCode: (http:\/\/127\.0\.0\.1:[1-9]\d*)/;
+    return (await waitFor(pattern)).match(pattern)[1] + '/api/ai/session';
+  };
+  const status = async url => (await (await fetch(url)).json()).claude;
+  const first = await boot();
+  assert.deepEqual((await status(first)).models, combos);
+  combos = ['combo-kept', 'my-new-combo'];
+  assert.deepEqual((await status(first)).models, ['combo-old', 'combo-kept']);
+  const second = await boot();
+  const profile = await status(second);
+  assert.deepEqual(profile.models, combos);
+  assert.equal(profile.model, '');
+  for (const model of ['combo-old', 'combo-codex']) {
+    const rejected = await fetch(second, { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ agent: 'Claude Code', mode: 'read', message: 'Do not dispatch', profileId: profile.id, model }) });
+    assert.equal(rejected.status, 400);
+  }
+  assert.equal(requests, 2);
 });
 
 test('the development browser opens the local app without a pairing URL', { timeout: 15000 }, async t => {

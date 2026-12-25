@@ -120,8 +120,9 @@ test('Conversation A scopes context, settings and tools to the submitted turn', 
         send({ id, result: { thread: { id: 'thread' }, model: params.model, reasoningEffort: 'low',
           approvalPolicy: params.approvalPolicy, sandbox: { type: 'readOnly', networkAccess: false } } });
       }
+      if (method === 'config/read') send({ id, result: { config: { model: 'local/model', model_reasoning_effort: 'high', private: 'not-for-the-dock' } } });
       if (method === 'model/list') send({ id, result: { nextCursor: null, data: [
-        { model: 'local/model', displayName: 'Local', isDefault: true, hidden: false, defaultReasoningEffort: 'low',
+        { model: 'local/model', displayName: 'Local', isDefault: false, hidden: false, defaultReasoningEffort: 'low',
           supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'high' }, { reasoningEffort: 'ultra' }] },
         { model: 'hidden-model', hidden: true, supportedReasoningEfforts: [] }] } });
       if (method === 'turn/start') {
@@ -145,7 +146,7 @@ test('Conversation A scopes context, settings and tools to the submitted turn', 
     assert.equal((await post(invalid)).status, 400);
   }
   const { models } = await (await fetch(origin + '/api/ai/models')).json();
-  assert.deepEqual(models, [{ model: 'local/model', name: 'Local', isDefault: true, defaultEffort: 'low', efforts: ['low', 'high', 'ultra'] }]);
+  assert.deepEqual(models, [{ model: 'local/model', name: 'Local', isDefault: true, defaultEffort: 'high', efforts: ['low', 'high', 'ultra'] }]);
   for (const images of [null, [null], ['https://example.com/image.png'], ['data:image/svg+xml;base64,PHN2Zz4='], ['data:image/png;base64,PHN2Zz4='], Array(5).fill(image)]) {
     assert.equal((await post({ images })).status, 400);
   }
@@ -183,6 +184,8 @@ test('diagnostic Sessions fail closed without a host-supplied launcher', async t
   assert.equal((await post({ message: 'Never fall back' })).status, 404);
   assert.equal((await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ message: 'Do not send' }) })).status, 503);
+  assert.equal((await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ message: 'Do not send', agent: 'Claude Code' }) })).status, 503);
 });
 
 test('installed Codex respects its configured loopback provider without DotCode authentication', {

@@ -95,12 +95,17 @@ export async function runAppServer({ launch, cwd, mcpToken, config, input, image
     if (listModels) {
       const models = [];
       let cursor = null;
+      const pages = new Set();
       do {
-        const page = await rpc('model/list', { cursor, limit: 100 });
+        if (pages.has(cursor) || pages.size >= 20) throw new Error('Invalid Codex model pagination.');
+        pages.add(cursor);
+        const page = await rpc('model/list', { cursor, limit: 100, includeHidden: false });
         models.push(...(Array.isArray(page?.data) ? page.data : []));
         cursor = typeof page?.nextCursor === 'string' ? page.nextCursor : null;
       } while (cursor && models.length < 500);
-      return models;
+      // model/list marks Codex's recommendation; config/read reports the user's actual defaults.
+      const defaults = (await rpc('config/read', { cwd }).catch(() => null))?.config;
+      return { models, model: defaults?.model, effort: defaults?.model_reasoning_effort };
     }
     const dynamicTools = operations.map(({ name, description, inputSchema }) => ({ type: 'function', name, description, inputSchema, deferLoading: false }));
     const start = await rpc('thread/start', { cwd, config, model, developerInstructions, sandbox: 'read-only', approvalPolicy, ephemeral: true,

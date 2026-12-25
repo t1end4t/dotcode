@@ -13,6 +13,7 @@ Run `lint` and `test` before committing; CI runs both on every push and PR.
 
 Track issues and specs in GitHub Issues for `t1end4t/dotcode`.
 See `docs/agents/issue-tracker.md`.
+For the next step, read the Implementation sequence in the open `wayfinder:map` issue.
 
 ### Domain docs
 

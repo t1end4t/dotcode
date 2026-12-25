@@ -30,3 +30,24 @@ test('image-only turns persist names without saving image bytes or draft attachm
   assert.deepEqual(restored.messages[0].images, [{ name: image.name }]);
   assert.deepEqual(restored.pending?.user.images, [{ name: image.name }]);
 });
+
+test('reload keeps a Claude turn on its chosen agent and model', () => {
+  const chat = newChat();
+  chat.agent = 'Claude Code';
+  chat.claudeModel = 'local-opus';
+  chat.pending = { id: 'pending', user: { role: 'user', text: 'Check services' }, scope: 'claude', choiceGeneration: 0 };
+  const saved = writeChatHistory({ activeId: chat.id, chats: [chat] });
+  assert.deepEqual(readChatHistory(saved).chats[0], chat);
+  assert.throws(() => readChatHistory(saved.replace('Claude Code', 'unknown')), /Invalid chat history/);
+});
+
+test('reload keeps per-step evidence: note, approval and filtered output', () => {
+  const chat = newChat();
+  chat.messages.push({ role: 'user', text: 'Find the port' }, { role: 'assistant', text: 'Port 8080 is taken.', steps: [
+    { id: 50, kind: 'command', title: 'ss -ltnp', note: 'List listening ports', approved: true, state: 'done', output: 'LISTEN 0 *:8080' },
+    { id: 51, kind: 'search', title: 'port in /etc', state: 'failed', output: 'Permission denied' },
+  ] });
+  const saved = writeChatHistory({ activeId: chat.id, chats: [chat] });
+  assert.deepEqual(readChatHistory(saved).chats[0].messages, chat.messages);
+  assert.throws(() => readChatHistory(saved.replace('"note":"List listening ports"', '"note":1')), /Invalid chat history/);
+});

@@ -13,10 +13,10 @@ assert.ok(Object.values(networkInterfaces()).flat().every(address => address.int
 const require = createRequire('/sdk/package.json');
 const { query, createSdkMcpServer, tool, getSessionMessages } = await import(require.resolve('@anthropic-ai/claude-agent-sdk'));
 const { z } = require('zod');
-const model = 'claude-opus-5-6';
+const model = process.argv.includes('--session') ? 'local-opus' : 'claude-opus-5-6';
 const ok = text => ({ type: 'text', text });
 const write = (name, content = 'FIXTURE_WRITE') => ({ name: 'Write', input: { file_path: `${cwd}/${name}`, content } });
-const markers = ['FIXTURE_READ', 'FIXTURE_USER_INSTRUCTIONS', 'FIXTURE_PROJECT_INSTRUCTIONS', 'FIXTURE_MEMORY', 'FIXTURE_PLUGIN', 'FIXTURE_AGENT', 'FIXTURE_CHILD', 'FIXTURE_NETWORK', 'FIXTURE_SESSION', 'FIXTURE_RETAINED', 'FIXTURE_TEMP', 'FIXTURE_PORT_CONFLICT', 'FIXTURE_DUMMY_SECRET'];
+const markers = ['FIXTURE_READ', 'FIXTURE_USER_INSTRUCTIONS', 'FIXTURE_PROJECT_INSTRUCTIONS', 'FIXTURE_MEMORY', 'FIXTURE_PLUGIN', 'FIXTURE_AGENT', 'FIXTURE_CHILD', 'FIXTURE_NETWORK', 'FIXTURE_SESSION', 'FIXTURE_RETAINED', 'FIXTURE_TEMP', 'FIXTURE_PORT_CONFLICT', 'FIXTURE_DUMMY_SECRET', 'FIXTURE_HISTORY', 'FIXTURE_FOLLOW_UP', 'DotCode Assistant'];
 let run;
 let messages = 0;
 let granted = false;
@@ -33,21 +33,28 @@ const server = createServer(async (req, res) => {
     res.end('FIXTURE_NETWORK');
     return;
   }
-  if (req.method !== 'POST' || req.url?.split('?')[0] !== '/v1/messages') {
+  if (req.method !== 'POST' || req.url?.split('?')[0] !== (run?.fixture ? '/gateway/v1/messages' : '/v1/messages')) {
     res.writeHead(404).end();
     return;
+  }
+  if (run.fixture) {
+    assert.equal(req.headers.authorization, 'Bearer fixture-provider-only');
+    assert.equal(req.headers['x-api-key'], undefined);
+    run.recipient = `http://${req.headers.host}`;
+    assert.equal(JSON.parse(Buffer.concat(chunks).toString()).model, model);
   }
   const body = Buffer.concat(chunks).toString();
   for (const marker of markers) if (body.includes(marker)) run.seen.add(marker);
   const { tools = [], messages: inputMessages = [] } = JSON.parse(body);
   for (const { name } of tools) run.advertised.add(name);
+  if (/"type":"image"/.test(body)) run.sawImage = true;
   const child = inputMessages.some(({ role, content }) => role === 'user' && (typeof content === 'string'
     ? content.includes('FIXTURE_CHILD') : content.some(block => block.type === 'text' && block.text.includes('FIXTURE_CHILD'))));
   if (child) run.childToolSets.push(tools.map(({ name }) => name));
   else run.requests++;
   const call = child ? (run.childToolSets.length === 1 ? { name: 'Read', input: { file_path: `${cwd}/sample` } } : undefined)
     : run.calls[run.requests - 1];
-  await call?.before?.();
+  await call?.before?.(res);
   const id = ++messages;
   const block = call ? { type: 'tool_use', id: `toolu_fixture_${id}`, name: call.name, input: {} } : ok('');
   const delta = call ? { type: 'input_json_delta', partial_json: JSON.stringify(call.input) }
@@ -106,6 +113,15 @@ function fixture(path, contents) {
 
 try {
   mkdirSync(home);
+  if (process.argv.includes('--session') || process.argv.includes('--demo')) {
+    await import('./claude-session.fixture.mjs').then(({ checkSession, serveDemo }) => (process.argv.includes('--demo') ? serveDemo : checkSession)({
+      query, createSdkMcpServer, tool, cwd, env, model,
+      stage(call, before) {
+        run = { fixture: true, calls: [{ ...call, before: before ?? call.before }], requests: 0, seen: new Set(), advertised: new Set() };
+        return run;
+      },
+    }));
+  } else {
   for (const [name, expected, callbacks, options] of [
     ['callback-deny', false, 1, {}],
     ['callback-allow', true, 1, { canUseTool: (_, input) => ({ behavior: 'allow', updatedInput: input }) }],
@@ -242,6 +258,7 @@ try {
       if (run.init || run.requests || !(error instanceof Error)) throw error;
       console.log(JSON.stringify({ alternateStartupError: error.message }));
     }
+  }
   }
 } finally {
   server.closeAllConnections();
